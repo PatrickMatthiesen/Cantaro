@@ -518,7 +518,7 @@ public sealed class MediaProviderSeasonMappingService(
     {
         var provider = observation.SiteIdentifier;
         var observed = GetObservedCoordinates(observation);
-        if (!IsSupported(provider) || !observation.IsCatalogObservation || ranges.Count < 2
+        if (!IsSupported(provider) || !observation.IsCatalogObservation || ranges.Count == 0
             || observation.Episodes.Count > MediaCatalogObservationLimits.MaximumEpisodesPerObservation
             || coordinates.SeriesId is not { } series || coordinates.SeasonId is not { } seasonId
             || observed.SeasonId != seasonId

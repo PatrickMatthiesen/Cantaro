@@ -49,6 +49,8 @@ public sealed class MediaTitleAliasTests
         var longSynonym = string.Concat(Enumerable.Range(1, 100).Select(number =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(BitConverter.GetBytes(number)))));
         title.Synonyms.Add($"\t{longSynonym} Part 3\t");
+        const string mixedWhitespace = "Alias:\tWith\u00A0Wide\u3000Spaces Part 3\n'";
+        title.Synonyms.Add(mixedWhitespace);
         await PostgresTestSchema.InsertLegacyMediaTitlesAsync(db, title);
 
         await db.GetService<IMigrator>().MigrateAsync("20261128164550_AddMediaTitleAliases");
@@ -59,6 +61,10 @@ public sealed class MediaTitleAliasTests
             && alias.NormalizedTitle == normalized);
         Assert.Equal(expectedFamily, oversized.SeasonFamily);
         Assert.Equal(MediaTitleAlias.LookupKey(expectedFamily), oversized.SeasonFamilyKey);
+        var backfilled = await db.MediaTitleAliases.SingleAsync(alias => alias.NormalizedTitle == "alias with wide spaces part 3");
+        Assert.Equal(MediaTitleAlias.Normalize(mixedWhitespace), backfilled.NormalizedTitle);
+        Assert.Equal("alias with wide spaces", backfilled.SeasonFamily);
+        Assert.Equal(MediaTitleAlias.LookupKey(backfilled.SeasonFamily!), backfilled.SeasonFamilyKey);
 
         var tracked = await db.MediaTitles.SingleAsync(item => item.Id == title.Id);
         tracked.OriginalTitle = "Alias (Part 5)";

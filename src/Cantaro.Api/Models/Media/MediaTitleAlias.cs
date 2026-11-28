@@ -33,7 +33,7 @@ public partial class MediaTitleAlias
             .Replace("‘", string.Empty, StringComparison.Ordinal)
             .Replace("\"", string.Empty, StringComparison.Ordinal);
 
-        return string.Join(' ', chars.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        return string.Join(' ', chars.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
     }
 
     public static string LookupKey(string value) =>
@@ -48,6 +48,6 @@ public partial class MediaTitleAlias
             : null;
     }
 
-    [GeneratedRegex(@"^(.+?) \(?(?:part|cour) ([1-9][0-9]*)\)?$")]
+    [GeneratedRegex(@"^(.+?) \(?(?:part|cour) ([1-9][0-9]*)\)?\z")]
     private static partial Regex SeasonPartPattern();
 }

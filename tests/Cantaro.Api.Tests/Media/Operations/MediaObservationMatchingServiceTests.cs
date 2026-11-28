@@ -152,6 +152,38 @@ public class MediaObservationMatchingServiceTests
     }
 
     [Fact]
+    public async Task ProcessObservation_LeavesLibraryTieAmbiguousWhenCapOmitsAnEpisodeEligibleTitle()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string titleName = "Same Series Title";
+        var episodeEligibleTitles = new List<Guid>();
+        for (var index = 1; index <= 51; index++)
+        {
+            var id = new Guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)index);
+            var episodeCount = index < 50 ? 12 : 13;
+            var title = fixture.SeedTitle(titleName, MediaKinds.Anime, episodeCount: episodeCount,
+                format: MediaFormats.Tv, id: id);
+            fixture.SeedLibraryEntry(title);
+            if (episodeCount == 13)
+            {
+                episodeEligibleTitles.Add(id);
+            }
+        }
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, "EPISODE13",
+            titleName, """{"episodeNumber":13}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, persisted.MatchStatus);
+        Assert.Null(persisted.MediaTitleId);
+        Assert.Null(persisted.AcceptedCandidateId);
+        Assert.Equal(episodeEligibleTitles, persisted.Candidates.Select(candidate => candidate.MediaTitleId).Order());
+        Assert.All(persisted.Candidates, candidate => Assert.False(candidate.IsAccepted));
+    }
+
+    [Fact]
     public async Task ProcessObservation_UsesRawSeriesTitle_WhenObservedTitleIncludesEpisodeTitle()
     {
         await using var fixture = await ObservationTestFixture.CreateAsync();
@@ -573,17 +605,44 @@ public class MediaObservationMatchingServiceTests
     // Ambiguous
     // -----------------------------------------------------------------------
 
-    [Fact]
-    public async Task ProcessObservation_SuggestsAliasWithLeadingArticle()
+    [Theory]
+    [InlineData("The Great Adventure", "Great Adventure")]
+    [InlineData("Great Adventure", "The Great Adventure")]
+    [InlineData("The Rising of the Shield Hero", "The Rise of the Shield Hero")]
+    public async Task ProcessObservation_SuggestsAliasWithLeadingArticle(string catalogTitle, string observedTitle)
     {
         await using var fixture = await ObservationTestFixture.CreateAsync();
-        var title = fixture.SeedTitle("The Great Adventure", "anime");
-        var observation = fixture.SeedObservation("crunchyroll", null, "Great Adventure");
+        var title = fixture.SeedTitle(catalogTitle, "anime");
+        var observation = fixture.SeedObservation("crunchyroll", null, observedTitle);
 
         await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
 
         var candidate = await fixture.DbContext.MediaObservationCandidates.SingleAsync();
         Assert.Equal(title.Id, candidate.MediaTitleId);
+        Assert.Equal(MediaObservationCandidateSources.CatalogTitleSearch, candidate.CandidateSource);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_SuggestsFuzzyCatalogTitleWhenExactTitleIsOutOfBounds()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        fixture.SeedTitle("Great Adventure", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var fuzzy = fixture.SeedTitle("The Great Adventure", MediaKinds.Anime, episodeCount: 13, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null, "Great Adventure", """
+            {
+              "seriesTitle": "Great Adventure",
+              "observedEpisodes": [{"episodeNumber": 12}, {"episodeNumber": 13}]
+            }
+            """);
+        observation.IsCatalogObservation = true;
+        await fixture.DbContext.SaveChangesAsync();
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        Assert.Equal(MediaObservationStatuses.Ambiguous, observation.MatchStatus);
+        var candidate = await fixture.DbContext.MediaObservationCandidates.AsNoTracking().SingleAsync();
+        Assert.Equal(fuzzy.Id, candidate.MediaTitleId);
+        Assert.Equal(MediaObservationCandidateSources.CatalogTitleSearch, candidate.CandidateSource);
     }
 
     [Fact]
@@ -786,11 +845,12 @@ public class MediaObservationMatchingServiceTests
             string? aniListId = null,
             IReadOnlyList<string>? synonyms = null,
             int? episodeCount = null,
-            string? format = null)
+            string? format = null,
+            Guid? id = null)
         {
             var title = new MediaTitle
             {
-                Id = Guid.NewGuid(),
+                Id = id ?? Guid.NewGuid(),
                 CanonicalTitle = canonicalTitle,
                 Synonyms = synonyms is null ? [] : [.. synonyms],
                 MediaKind = mediaKind,

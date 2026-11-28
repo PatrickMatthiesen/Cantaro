@@ -107,6 +107,67 @@ public class MediaLibraryLinkServiceTests
         Assert.Equal("old", (await db.MediaProviderLinks.SingleAsync()).ExternalId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RelinkAniList_InvalidatesAffectedRelationsAndDiscardsInFlightGraph(bool unlinkFirst)
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 407);
+        var predecessor = MakeTitle("Predecessor");
+        var successor = MakeTitle("Successor");
+        var rootLink = MakeLink(title, "anilist", "100");
+        var predecessorLink = MakeLink(predecessor, "anilist", "200");
+        var successorLink = MakeLink(successor, "anilist", "300");
+        var snapshotId = Guid.NewGuid();
+        foreach (var link in new[] { rootLink, predecessorLink, successorLink })
+        {
+            link.RelationsLastVerifiedAt = DateTimeOffset.UtcNow;
+            link.RelationsSnapshotId = snapshotId;
+        }
+        rootLink.ExternalUrl = "https://anilist.co/anime/100";
+        var untouchedAniListRelation = MakeRelation(predecessor, successor, "anilist");
+        var otherProviderRelation = MakeRelation(predecessor, title, "simkl");
+        db.AddRange(predecessor, successor, rootLink, predecessorLink, successorLink,
+            MakeRelation(predecessor, title, "anilist"), MakeRelation(title, successor, "anilist"),
+            untouchedAniListRelation, otherProviderRelation);
+        await db.SaveChangesAsync();
+
+        var service = MakeService(db);
+        var provider = new RelinkingRelationProvider(async token =>
+        {
+            if (unlinkFirst)
+            {
+                Assert.Equal(MediaLinkResultKind.Success,
+                    (await service.UnlinkProviderAsync(user.Id, title.Id, "anilist", token)).Kind);
+            }
+
+            Assert.Equal(MediaLinkResultKind.Success,
+                (await service.LinkProviderAsync(user.Id, title.Id, " AniList ", "400", true, token)).Kind);
+        });
+        var sync = new MediaTitleRelationSyncService(db, NullLogger<MediaTitleRelationSyncService>.Instance);
+        var stale = await sync.SyncAsync(user.Id, provider, "100", CancellationToken.None);
+
+        Assert.Null(stale.RootMediaTitleId);
+        var links = await db.MediaProviderLinks.AsNoTracking().ToListAsync();
+        Assert.DoesNotContain(links, link => link.ExternalId == "100");
+        var relinked = Assert.Single(links, link => link.MediaTitleId == title.Id);
+        Assert.Equal("400", relinked.ExternalId);
+        Assert.Null(relinked.ExternalUrl);
+        Assert.Null(relinked.RelationsLastVerifiedAt);
+        Assert.Null(relinked.RelationsSnapshotId);
+        var affectedSource = Assert.Single(links, link => link.MediaTitleId == predecessor.Id);
+        Assert.Null(affectedSource.RelationsLastVerifiedAt);
+        Assert.Null(affectedSource.RelationsSnapshotId);
+        Assert.Equal(snapshotId, Assert.Single(links, link => link.MediaTitleId == successor.Id).RelationsSnapshotId);
+        var relationIds = await db.MediaTitleRelations.Select(relation => relation.Id).ToListAsync();
+        Assert.Equal(2, relationIds.Count);
+        Assert.Contains(untouchedAniListRelation.Id, relationIds);
+        Assert.Contains(otherProviderRelation.Id, relationIds);
+    }
+
     [Fact]
     public async Task UnlinkProviderAsync_RemovesUnusedCanonicalIdentity()
     {
@@ -185,4 +246,40 @@ public class MediaLibraryLinkServiceTests
         CreatedAt = DateTimeOffset.UtcNow,
         UpdatedAt = DateTimeOffset.UtcNow
     };
+
+    private static MediaTitleRelation MakeRelation(MediaTitle source, MediaTitle target, string provider) => new()
+    {
+        Id = Guid.NewGuid(),
+        MediaTitleId = source.Id,
+        RelatedMediaTitleId = target.Id,
+        SourceProvider = provider,
+        RelationType = MediaRelationTypes.Sequel,
+        FirstSeenAt = DateTimeOffset.UtcNow,
+        LastVerifiedAt = DateTimeOffset.UtcNow
+    };
+
+    private sealed class RelinkingRelationProvider(Func<CancellationToken, Task> relink) : IMediaRelationGraphProvider
+    {
+        public string ProviderId => "anilist";
+
+        public async Task<MediaProviderRelationGraphSnapshot> GetRelationGraphAsync(
+            int userId, string providerMediaId, CancellationToken cancellationToken)
+        {
+            await relink(cancellationToken);
+            return new MediaProviderRelationGraphSnapshot
+            {
+                ProviderId = ProviderId,
+                RootProviderMediaId = providerMediaId,
+                Nodes = [new MediaProviderRelationGraphNode
+                {
+                    ProviderMediaId = providerMediaId,
+                    Title = "Old AniList identity",
+                    MediaKind = MediaKinds.Anime
+                }],
+                Edges = [],
+                RefreshedProviderMediaIds = [providerMediaId],
+                IsComplete = true
+            };
+        }
+    }
 }

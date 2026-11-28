@@ -1,8 +1,10 @@
+using System.Data.Common;
 using System.Threading.Channels;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -12,6 +14,121 @@ namespace Cantaro.Api.Tests;
 
 public sealed class MediaRelationGraphRefreshWorkerTests
 {
+    [PostgresFact]
+    public async Task SyncWaitsForMappingLockAfterFetchingProviderSnapshot()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lockAttempt = new MappingLockInterceptor();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString()).AddInterceptors(lockAttempt).Options;
+        await using var writer = new ApplicationDbContext(options);
+        var hold = MediaProviderSeasonMappingService.WithWriteAsync(schema.Db, async () =>
+        {
+            held.SetResult();
+            await release.Task.WaitAsync(token);
+            return true;
+        }, token);
+        await held.Task.WaitAsync(token);
+        var fetched = false;
+        var provider = new StubRelationGraphProvider((_, _) =>
+        {
+            fetched = true;
+            return Task.CompletedTask;
+        });
+        var sync = new MediaTitleRelationSyncService(writer, NullLogger<MediaTitleRelationSyncService>.Instance);
+        var refresh = sync.SyncAsync(42, provider, "100", token);
+        try
+        {
+            Assert.Same(lockAttempt.Started.Task, await Task.WhenAny(refresh, lockAttempt.Started.Task).WaitAsync(token));
+            Assert.True(fetched);
+            Assert.False(refresh.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await hold;
+        }
+        Assert.True((await refresh).IsComplete);
+    }
+
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SyncAsync_DiscardsSnapshotWhenAnotherRootRefreshesSharedNode(bool sharedNodeIsOnlyTarget)
+    {
+        const string firstRootId = "100";
+        const string secondRootId = "200";
+        const string sharedNodeId = "300";
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString()).Options;
+        await using var firstWriter = new ApplicationDbContext(options);
+        var firstSync = new MediaTitleRelationSyncService(firstWriter, NullLogger<MediaTitleRelationSyncService>.Instance);
+        var secondSync = new MediaTitleRelationSyncService(schema.Db, NullLogger<MediaTitleRelationSyncService>.Instance);
+
+        await secondSync.PersistAsync(CreateSnapshot(firstRootId), token);
+        var firstRoot = schema.Db.MediaProviderLinks.AsNoTracking().Where(link => link.ExternalId == firstRootId)
+            .Select(link => new { link.RelationsSnapshotId, link.RelationsLastVerifiedAt, link.MediaTitle!.CanonicalTitle });
+        var originalRoot = await firstRoot.SingleAsync(token);
+
+        var fetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstProvider = new StubRelationGraphProvider(async (_, cancellationToken) =>
+        {
+            fetchStarted.SetResult();
+            await releaseFetch.Task.WaitAsync(cancellationToken);
+        }, CreateOverlappingSnapshot(firstRootId, sharedNodeId, "Older", sharedNodeIsOnlyTarget));
+        var secondProvider = new StubRelationGraphProvider((_, _) => Task.CompletedTask,
+            CreateOverlappingSnapshot(secondRootId, sharedNodeId, "Newer"));
+
+        var staleRefresh = firstSync.SyncAsync(42, firstProvider, firstRootId, token);
+        try
+        {
+            await fetchStarted.Task.WaitAsync(token);
+            Assert.True((await secondSync.SyncAsync(42, secondProvider, secondRootId, token)).IsComplete);
+        }
+        finally
+        {
+            releaseFetch.TrySetResult();
+            await staleRefresh;
+        }
+
+        Assert.False((await staleRefresh).IsComplete);
+        Assert.Equal(originalRoot, await firstRoot.SingleAsync(token));
+        var secondRoot = await schema.Db.MediaProviderLinks.AsNoTracking()
+            .SingleAsync(link => link.ExternalId == secondRootId, token);
+        var sharedNode = await schema.Db.MediaProviderLinks.AsNoTracking().Include(link => link.MediaTitle)
+            .SingleAsync(link => link.ExternalId == sharedNodeId, token);
+        Assert.NotNull(secondRoot.RelationsSnapshotId);
+        Assert.Equal(secondRoot.RelationsSnapshotId, sharedNode.RelationsSnapshotId);
+        Assert.Equal(secondRoot.RelationsLastVerifiedAt, sharedNode.RelationsLastVerifiedAt);
+        Assert.Equal("Newer shared title", sharedNode.MediaTitle!.CanonicalTitle);
+        var edge = Assert.Single(await schema.Db.MediaTitleRelations.AsNoTracking().ToListAsync(token));
+        Assert.Equal((sharedNode.MediaTitleId, secondRoot.MediaTitleId, MediaRelationTypes.Sequel),
+            (edge.MediaTitleId, edge.RelatedMediaTitleId, edge.RelationType));
+    }
+
+    private sealed class MappingLockInterceptor : DbCommandInterceptor
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("pg_advisory_xact_lock", StringComparison.Ordinal))
+            {
+                Started.TrySetResult();
+            }
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
     [Fact]
     public async Task Worker_RefreshesFreshSnapshotWhenQueuedRoutineIsUpgraded()
     {
@@ -19,6 +136,7 @@ public sealed class MediaRelationGraphRefreshWorkerTests
         var requests = Channel.CreateUnbounded<string>();
         await using var services = CreateServices((id, token) => requests.Writer.WriteAsync(id, token).AsTask());
         var snapshot = await RecordSnapshotAsync(services, timeout.Token);
+        await RecordSnapshotAsync(services, timeout.Token, "200", verified: false);
         var queue = new MediaRelationGraphRefreshQueue();
         queue.Enqueue(42, "anilist", "100");
         queue.Enqueue(42, "anilist", "100", repairSnapshot: true, expectedSnapshotId: snapshot);
@@ -61,6 +179,7 @@ public sealed class MediaRelationGraphRefreshWorkerTests
             }
         });
         var previous = await RecordSnapshotAsync(services, timeout.Token);
+        await RecordSnapshotAsync(services, timeout.Token, "200", verified: false);
         var queue = new MediaRelationGraphRefreshQueue();
         queue.Enqueue(42, "anilist", "100", repairSnapshot: true, expectedSnapshotId: previous);
 
@@ -84,6 +203,47 @@ public sealed class MediaRelationGraphRefreshWorkerTests
         }
     }
 
+    [Fact]
+    public async Task Worker_DiscardsRepairWhenSnapshotChangesDuringFetch()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var requests = Channel.CreateUnbounded<string>();
+        var finishRepair = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var services = CreateServices(async (id, token) =>
+        {
+            await requests.Writer.WriteAsync(id, token);
+            if (id == "100")
+            {
+                await finishRepair.Task.WaitAsync(token);
+            }
+        });
+        var previous = await RecordSnapshotAsync(services, timeout.Token);
+        await RecordSnapshotAsync(services, timeout.Token, "200", verified: false);
+        var queue = new MediaRelationGraphRefreshQueue();
+        queue.Enqueue(42, "anilist", "100", repairSnapshot: true, expectedSnapshotId: previous);
+        queue.Enqueue(42, "anilist", "200");
+
+        using var worker = CreateWorker(queue, services);
+        await worker.StartAsync(timeout.Token);
+        try
+        {
+            Assert.Equal("100", await requests.Reader.ReadAsync(timeout.Token));
+            var newer = await RecordSnapshotAsync(services, timeout.Token);
+            Assert.NotEqual(previous, newer);
+            finishRepair.SetResult();
+
+            Assert.Equal("200", await requests.Reader.ReadAsync(timeout.Token));
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var current = await db.MediaProviderLinks.SingleAsync(link => link.ExternalId == "100", timeout.Token);
+            Assert.Equal(newer, current.RelationsSnapshotId);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
     private static ServiceProvider CreateServices(Func<string, CancellationToken, Task> onRequest)
     {
         var databaseName = Guid.NewGuid().ToString();
@@ -98,14 +258,21 @@ public sealed class MediaRelationGraphRefreshWorkerTests
     private static MediaRelationGraphRefreshWorker CreateWorker(MediaRelationGraphRefreshQueue queue, ServiceProvider services)
         => new(queue, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<MediaRelationGraphRefreshWorker>.Instance);
 
-    private static async Task<Guid?> RecordSnapshotAsync(ServiceProvider services, CancellationToken cancellationToken)
+    private static async Task<Guid?> RecordSnapshotAsync(
+        ServiceProvider services, CancellationToken cancellationToken, string mediaId = "100", bool verified = true)
     {
         using var scope = services.CreateScope();
         var sync = scope.ServiceProvider.GetRequiredService<MediaTitleRelationSyncService>();
-        await sync.PersistAsync(CreateSnapshot("100"), cancellationToken);
+        var snapshot = CreateSnapshot(mediaId);
+        if (!verified)
+        {
+            snapshot.RefreshedProviderMediaIds = [];
+        }
+        await sync.PersistAsync(snapshot, cancellationToken);
 
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        return (await db.MediaProviderLinks.SingleAsync(cancellationToken)).RelationsSnapshotId;
+        return (await db.MediaProviderLinks.SingleAsync(link => link.ExternalId == mediaId, cancellationToken))
+            .RelationsSnapshotId;
     }
 
     private static MediaProviderRelationGraphSnapshot CreateSnapshot(string id) => new()
@@ -118,7 +285,27 @@ public sealed class MediaRelationGraphRefreshWorkerTests
         IsComplete = true
     };
 
-    private sealed class StubRelationGraphProvider(Func<string, CancellationToken, Task> onRequest)
+    private static MediaProviderRelationGraphSnapshot CreateOverlappingSnapshot(
+        string rootId, string sharedNodeId, string version, bool sharedNodeIsOnlyTarget = false)
+    {
+        var snapshot = CreateSnapshot(rootId);
+        snapshot.Nodes[0].Title = $"{version} root title";
+        snapshot.Nodes = [snapshot.Nodes[0], new MediaProviderRelationGraphNode
+        {
+            ProviderMediaId = sharedNodeId, Title = $"{version} shared title", MediaKind = MediaKinds.Anime
+        }];
+        snapshot.Edges = [new MediaProviderRelationGraphEdge
+        {
+            MediaProviderMediaId = sharedNodeIsOnlyTarget ? rootId : sharedNodeId,
+            RelatedProviderMediaId = sharedNodeIsOnlyTarget ? sharedNodeId : rootId,
+            RelationType = MediaRelationTypes.Sequel
+        }];
+        snapshot.RefreshedProviderMediaIds = sharedNodeIsOnlyTarget ? [rootId] : [rootId, sharedNodeId];
+        return snapshot;
+    }
+
+    private sealed class StubRelationGraphProvider(
+        Func<string, CancellationToken, Task> onRequest, MediaProviderRelationGraphSnapshot? snapshot = null)
         : IMediaProvider, IMediaRelationGraphProvider
     {
         public string ProviderId => "anilist";
@@ -127,7 +314,7 @@ public sealed class MediaRelationGraphRefreshWorkerTests
             int userId, string providerMediaId, CancellationToken cancellationToken)
         {
             await onRequest(providerMediaId, cancellationToken);
-            return CreateSnapshot(providerMediaId);
+            return snapshot ?? CreateSnapshot(providerMediaId);
         }
 
         public Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId, CancellationToken cancellationToken)
