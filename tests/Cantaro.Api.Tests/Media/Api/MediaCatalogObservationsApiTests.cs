@@ -1834,12 +1834,14 @@ public class MediaCatalogObservationsApiTests
     [InlineData("ordinal only")]
     [InlineData("ambiguous three-part numbering")]
     [InlineData("disconnected third part")]
+    [InlineData("disconnected third part with second-part alias")]
     [InlineData("conflicting explicit season IDs")]
     public Task Submit_DoesNotInferCumulativeSplitSeasonWithoutCompleteEvidence(string missingEvidence) =>
         MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(async db =>
         {
             var request = CreateCumulativeSplitSeasonRequest();
-            var ambiguous = missingEvidence is "ambiguous three-part numbering" or "disconnected third part";
+            var ambiguous = missingEvidence == "ambiguous three-part numbering"
+                || missingEvidence.StartsWith("disconnected third part", StringComparison.Ordinal);
             var (ova, seasonTwo, partTwo, seasonThree) = await SeedCumulativeSplitSeasonAsync(db, request,
                 thirdPart: ambiguous);
             var queue = new MediaRelationGraphRefreshQueue();
@@ -1869,13 +1871,17 @@ public class MediaCatalogObservationsApiTests
                     break;
                 case "ambiguous three-part numbering":
                 case "disconnected third part":
+                case "disconnected third part with second-part alias":
                     foreach (var episode in request.Episodes)
                         episode.EpisodeNumber -= 12;
-                    if (missingEvidence == "disconnected third part")
+                    if (missingEvidence.StartsWith("disconnected third part", StringComparison.Ordinal))
                     {
                         const string alternateSeasonTitle = "例のシリーズ 第2期";
-                        seasonTwo.OriginalTitle = alternateSeasonTitle;
-                        seasonThree.CanonicalTitle = $"{alternateSeasonTitle} Part 3";
+                        if (missingEvidence == "disconnected third part")
+                            seasonTwo.OriginalTitle = alternateSeasonTitle;
+                        else
+                            partTwo.Synonyms.Add($"{alternateSeasonTitle} Part 2");
+                        seasonThree.CanonicalTitle = $"\t{alternateSeasonTitle} Part 3\t";
                         db.MediaTitleRelations.Remove(await db.MediaTitleRelations.SingleAsync(row =>
                             row.MediaTitleId == partTwo.Id && row.RelatedMediaTitleId == seasonThree.Id));
                     }
@@ -2038,6 +2044,47 @@ public class MediaCatalogObservationsApiTests
         Assert.Equal(title.Id.ToString(), response.MatchedMediaTitleId);
         Assert.Null(response.ObservationId);
     }
+
+    [Fact]
+    public Task Submit_UnnumberedTitleDoesNotAssignCumulativeTvEpisodeToOva() =>
+        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(async db =>
+        {
+            var request = CreateCumulativeSplitSeasonRequest();
+            var (_, seasonTwo, _, _) = await SeedCumulativeSplitSeasonAsync(db, request);
+            request.SeasonTitle = null;
+            request.Episodes.RemoveRange(1, request.Episodes.Count - 1);
+
+            var response = GetResponse(await CatalogFixture.CreateController(db, SplitSeasonViewerId).Submit(request, default));
+            Assert.Equal(seasonTwo.Id.ToString(), response.MatchedMediaTitleId);
+        });
+
+    [Fact]
+    public Task Submit_DoesNotShareGraphExpansionBudgetAcrossFranchises() =>
+        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(async db =>
+        {
+            var request = CreateCumulativeSplitSeasonRequest();
+            await SeedCumulativeSplitSeasonAsync(db, request);
+            var unrelated = CreateRegressionTitle($"{request.SeriesTitle} Companion");
+            unrelated.Format = MediaFormats.Tv;
+            db.MediaTitles.Add(unrelated);
+            db.MediaLibraryEntries.Add(new MediaLibraryEntry
+            {
+                Id = Guid.NewGuid(), UserId = SplitSeasonViewerId,
+                MediaTitleId = unrelated.Id, Status = MediaLibraryStatuses.Current
+            });
+            foreach (var number in Enumerable.Range(1, 52))
+            {
+                var sequel = CreateRegressionTitle($"Companion {number}");
+                sequel.Format = MediaFormats.Tv;
+                db.MediaTitles.Add(sequel);
+                db.MediaTitleRelations.Add(CreateSplitSeasonSequel(unrelated, sequel, request.ObservedAt!.Value));
+            }
+            await db.SaveChangesAsync();
+
+            var response = GetResponse(await CatalogFixture.CreateController(db, SplitSeasonViewerId).Submit(request, default));
+            Assert.Equal(MediaCatalogObservationStatuses.Accepted, response.Status);
+            Assert.Equal(2, await db.MediaProviderSeasonMappings.CountAsync());
+        });
 
     [Fact]
     public Task Submit_InfersLocalSplitSeasonWithoutPrecedingEpisodeCount() =>

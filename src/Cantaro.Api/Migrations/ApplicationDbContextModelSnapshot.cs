@@ -1286,6 +1286,7 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("CanonicalTitle")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasColumnType("text");
 
@@ -1318,6 +1319,7 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("OriginalTitle")
+                        .IsConcurrencyToken()
                         .HasColumnType("text");
 
                     b.Property<string>("PosterUrl")
@@ -1350,6 +1352,7 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("boolean");
 
                     b.PrimitiveCollection<List<string>>("Synonyms")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasColumnType("text[]");
 
@@ -1371,30 +1374,43 @@ namespace Cantaro.Api.Migrations
 
                     b.HasIndex("MediaKind", "CanonicalTitle");
 
-                    b.ToTable("MediaTitles", t =>
-                        {
-                            t.HasTrigger("SyncMediaTitleAliases");
-                        });
+                    b.ToTable("MediaTitles");
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAlias", b =>
                 {
-                    b.Property<string>("NormalizedTitle")
-                        .HasColumnType("text")
-                        .UseCollation("C");
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
 
                     b.Property<Guid>("MediaTitleId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("NormalizedKey")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("NormalizedTitle")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .UseCollation("C");
 
                     b.Property<string>("SeasonFamily")
                         .HasColumnType("text")
                         .UseCollation("C");
 
-                    b.HasKey("NormalizedTitle", "MediaTitleId");
+                    b.Property<string>("SeasonFamilyKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
 
                     b.HasIndex("MediaTitleId");
 
-                    b.HasIndex("SeasonFamily");
+                    b.HasIndex("NormalizedKey");
+
+                    b.HasIndex("SeasonFamilyKey");
 
                     b.ToTable("MediaTitleAliases");
                 });

@@ -40,24 +40,36 @@ public sealed class MediaTitleAliasTests
     }
 
     [PostgresFact]
-    public async Task PostgresMigrationBackfillsAliasesAndTriggerHandlesBulkTitleEdits()
+    public async Task PostgresMigrationAndSaveChangesPreserveOversizedAliases()
     {
         await using var schema = await PostgresTestSchema.CreateAsync(createTables: false);
         var db = schema.Db;
         await db.GetService<IMigrator>().MigrateAsync("20261123070044_AddAioStreamsProgressReset");
         var title = CreateTitle();
-        db.MediaTitles.Add(title);
-        await db.SaveChangesAsync();
+        var longSynonym = string.Concat(Enumerable.Range(1, 100).Select(number =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(BitConverter.GetBytes(number)))));
+        title.Synonyms.Add($"\t{longSynonym} Part 3\t");
+        await PostgresTestSchema.InsertLegacyMediaTitlesAsync(db, title);
 
         await db.GetService<IMigrator>().MigrateAsync("20261128164550_AddMediaTitleAliases");
-        await AssertOriginalAliasesAsync(db, title);
+        var expectedFamily = MediaTitleAlias.Normalize(longSynonym);
+        var normalized = $"{expectedFamily} part 3";
+        var key = MediaTitleAlias.LookupKey(normalized);
+        var oversized = await db.MediaTitleAliases.SingleAsync(alias => alias.NormalizedKey == key
+            && alias.NormalizedTitle == normalized);
+        Assert.Equal(expectedFamily, oversized.SeasonFamily);
+        Assert.Equal(MediaTitleAlias.LookupKey(expectedFamily), oversized.SeasonFamilyKey);
 
-        await db.MediaTitles.Where(item => item.Id == title.Id).ExecuteUpdateAsync(setters => setters
-            .SetProperty(item => item.OriginalTitle, "Alias (Part 5)")
-            .SetProperty(item => item.Synonyms, new List<string> { "Title Part 2147483648", "Name Cour 7\n" }));
-        Assert.Equal(
-            [("alias (part 5)", "alias"), ("name cour 7\n", "name"), ("title part 2147483648", null), ("étoile season 2", null)],
-            await ReadAliasesAsync(db, title.Id));
+        var tracked = await db.MediaTitles.SingleAsync(item => item.Id == title.Id);
+        tracked.OriginalTitle = "Alias (Part 5)";
+        tracked.Synonyms = ["Title Part 2147483648", "Name Cour 7\n", $"\t{longSynonym} Part 4\t"];
+        await db.SaveChangesAsync();
+        var aliases = await ReadAliasesAsync(db, title.Id);
+        Assert.Contains(($"{expectedFamily} part 4", expectedFamily), aliases);
+        Assert.Contains(("alias (part 5)", "alias"), aliases);
+        Assert.Contains(("name cour 7", "name"), aliases);
+        Assert.Contains(("title part 2147483648", null), aliases);
+        Assert.DoesNotContain((normalized, expectedFamily), aliases);
 
         var inserted = CreateTitle();
         db.MediaTitles.Add(inserted);

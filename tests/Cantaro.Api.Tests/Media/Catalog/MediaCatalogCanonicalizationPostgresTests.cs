@@ -41,8 +41,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
             IsCompletionOnly = true, PrimaryProgressDimension = MediaProgressDimensions.CompletionOnly,
             ReleaseStatusDimension = MediaProgressDimensions.CompletionOnly
         };
-        db.MediaTitles.AddRange(first, second, movie);
-        await db.SaveChangesAsync();
+        await PostgresTestSchema.InsertLegacyMediaTitlesAsync(db, first, second, movie);
         var firstEpisode = Guid.NewGuid();
         var secondEpisode = Guid.NewGuid();
         var movieEpisode = Guid.NewGuid();
@@ -140,13 +139,12 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
         var future = now.AddYears(73);
         var viewer = TestUserFactory.Create(713, "migrated-episode-viewer@example.test");
         db.Users.Add(viewer);
-        db.MediaTitles.Add(new MediaTitle
+        await PostgresTestSchema.InsertLegacyMediaTitlesAsync(db, new MediaTitle
         {
             Id = titleId, CanonicalTitle = "Legacy title", MediaKind = MediaKinds.Anime,
             SupportsEpisodeProgress = true, PrimaryProgressDimension = MediaProgressDimensions.Episode,
             ReleaseStatusDimension = MediaProgressDimensions.Episode, CreatedAt = now, UpdatedAt = now
-        });
-        db.MediaTitles.Add(new MediaTitle
+        }, new MediaTitle
         {
             Id = mangaTitleId, CanonicalTitle = "Legacy manga", MediaKind = MediaKinds.Manga,
             SupportsChapterProgress = true, PrimaryProgressDimension = MediaProgressDimensions.Chapter,
@@ -1196,7 +1194,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
                 // EnsureCreated checks for tables database-wide and may skip this schema.
                 if (createTables)
                 {
-                    await PostgresTestSchema.CreateTablesWithMediaTitleAliasesAsync(db);
+                    await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
                 }
                 return context;
             }

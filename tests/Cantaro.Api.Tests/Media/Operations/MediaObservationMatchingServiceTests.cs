@@ -59,8 +59,8 @@ public class MediaObservationMatchingServiceTests
             UserId = 812,
             SiteIdentifier = MediaObservationSiteIdentifiers.Crunchyroll,
             ObservedUrl = "https://www.crunchyroll.com/series/EXAMPLE/example",
-            ObservedTitle = "Example",
-            SeriesTitle = "Example",
+            ObservedTitle = "Example Season",
+            SeriesTitle = "Example Season",
             Episodes = [new MediaObservationEpisode
             {
                 Id = Guid.NewGuid(),
@@ -572,6 +572,19 @@ public class MediaObservationMatchingServiceTests
     // -----------------------------------------------------------------------
     // Ambiguous
     // -----------------------------------------------------------------------
+
+    [Fact]
+    public async Task ProcessObservation_SuggestsAliasWithLeadingArticle()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        var title = fixture.SeedTitle("The Great Adventure", "anime");
+        var observation = fixture.SeedObservation("crunchyroll", null, "Great Adventure");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var candidate = await fixture.DbContext.MediaObservationCandidates.SingleAsync();
+        Assert.Equal(title.Id, candidate.MediaTitleId);
+    }
 
     [Fact]
     public async Task ProcessObservation_ReturnsAmbiguous_WhenMultipleLowConfidenceCandidatesExist()

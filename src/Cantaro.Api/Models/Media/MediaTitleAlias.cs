@@ -1,13 +1,18 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Cantaro.Api.Models;
 
 public partial class MediaTitleAlias
 {
+    public Guid Id { get; set; }
     public Guid MediaTitleId { get; set; }
     public required string NormalizedTitle { get; set; }
+    public required string NormalizedKey { get; set; }
     public string? SeasonFamily { get; set; }
+    public string? SeasonFamilyKey { get; set; }
     public MediaTitle MediaTitle { get; set; } = null!;
 
     public static string Normalize(string? title)
@@ -17,7 +22,7 @@ public partial class MediaTitleAlias
             return string.Empty;
         }
 
-        var chars = title.ToLowerInvariant()
+        var chars = title.Trim().Replace('İ', 'i').ToLowerInvariant()
             .Replace(":", " ", StringComparison.Ordinal)
             .Replace(".", " ", StringComparison.Ordinal)
             .Replace("-", " ", StringComparison.Ordinal)
@@ -30,6 +35,9 @@ public partial class MediaTitleAlias
 
         return string.Join(' ', chars.Split(' ', StringSplitOptions.RemoveEmptyEntries));
     }
+
+    public static string LookupKey(string value) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     public static (string Season, int Number)? ReadSeasonPart(string normalizedTitle)
     {

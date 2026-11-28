@@ -1,6 +1,4 @@
-﻿using System;
-using System.Linq;
-using System.Text;
+using System;
 using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
@@ -17,13 +15,16 @@ namespace Cantaro.Api.Migrations
                 name: "MediaTitleAliases",
                 columns: table => new
                 {
+                    Id = table.Column<Guid>(type: "uuid", nullable: false),
                     MediaTitleId = table.Column<Guid>(type: "uuid", nullable: false),
                     NormalizedTitle = table.Column<string>(type: "text", nullable: false, collation: "C"),
-                    SeasonFamily = table.Column<string>(type: "text", nullable: true, collation: "C")
+                    NormalizedKey = table.Column<string>(type: "character varying(64)", maxLength: 64, nullable: false),
+                    SeasonFamily = table.Column<string>(type: "text", nullable: true, collation: "C"),
+                    SeasonFamilyKey = table.Column<string>(type: "character varying(64)", maxLength: 64, nullable: true)
                 },
                 constraints: table =>
                 {
-                    table.PrimaryKey("PK_MediaTitleAliases", x => new { x.NormalizedTitle, x.MediaTitleId });
+                    table.PrimaryKey("PK_MediaTitleAliases", x => x.Id);
                     table.ForeignKey(
                         name: "FK_MediaTitleAliases_MediaTitles_MediaTitleId",
                         column: x => x.MediaTitleId,
@@ -32,110 +33,44 @@ namespace Cantaro.Api.Migrations
                         onDelete: ReferentialAction.Cascade);
                 });
 
-            migrationBuilder.CreateIndex(
-                name: "IX_MediaTitleAliases_MediaTitleId",
-                table: "MediaTitleAliases",
-                column: "MediaTitleId");
-
-            migrationBuilder.CreateIndex(
-                name: "IX_MediaTitleAliases_SeasonFamily",
-                table: "MediaTitleAliases",
-                column: "SeasonFamily");
-
-            migrationBuilder.Sql(InstallTriggerSql);
+            // Use PostgreSQL's locale-independent simple Unicode lowercase for the legacy rows.
+            // Ongoing writes use the shared .NET normalization in ApplicationDbContext.
             migrationBuilder.Sql("""
-                INSERT INTO "MediaTitleAliases" ("MediaTitleId", "NormalizedTitle", "SeasonFamily")
-                SELECT t."Id", alias.normalized, alias.season_family
-                FROM "MediaTitles" t
-                CROSS JOIN LATERAL "ProjectMediaTitleAliases"(t."CanonicalTitle", t."OriginalTitle", t."Synonyms") alias;
+                CREATE COLLATION "MediaTitleAliasBackfill" (provider = builtin, locale = 'C.UTF-8');
+                WITH aliases AS (
+                    SELECT DISTINCT t."Id", btrim(regexp_replace(
+                        translate(
+                            lower(btrim(input.raw_title, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') COLLATE "MediaTitleAliasBackfill"),
+                            $punctuation$:.-—–"'’‘$punctuation$, '     '),
+                        ' +', ' ', 'g')) COLLATE "C" AS normalized
+                    FROM "MediaTitles" t
+                    CROSS JOIN LATERAL unnest(ARRAY[t."CanonicalTitle", t."OriginalTitle"] || t."Synonyms") input(raw_title)
+                ), parts AS (
+                    SELECT "Id", normalized, regexp_match(normalized,
+                        $part$^([^\n]+?) \(?(?:part|cour) ([1-9][0-9]*)\)?$$part$) AS part
+                    FROM aliases WHERE normalized <> ''
+                ), families AS (
+                    SELECT "Id", normalized, CASE
+                        WHEN length(part[2]) < 10 OR (length(part[2]) = 10 AND part[2] COLLATE "C" <= '2147483647')
+                        THEN part[1] END AS family
+                    FROM parts
+                )
+                INSERT INTO "MediaTitleAliases" ("Id", "MediaTitleId", "NormalizedTitle", "NormalizedKey", "SeasonFamily", "SeasonFamilyKey")
+                SELECT gen_random_uuid(), "Id", normalized, encode(sha256(convert_to(normalized, 'UTF8')), 'hex'),
+                    family, encode(sha256(convert_to(family, 'UTF8')), 'hex')
+                FROM families;
+                DROP COLLATION "MediaTitleAliasBackfill";
                 """);
+
+            migrationBuilder.CreateIndex("IX_MediaTitleAliases_MediaTitleId", "MediaTitleAliases", "MediaTitleId");
+            migrationBuilder.CreateIndex("IX_MediaTitleAliases_NormalizedKey", "MediaTitleAliases", "NormalizedKey");
+            migrationBuilder.CreateIndex("IX_MediaTitleAliases_SeasonFamilyKey", "MediaTitleAliases", "SeasonFamilyKey");
         }
 
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.Sql("""
-                DROP TRIGGER "SyncMediaTitleAliases" ON "MediaTitles";
-                DROP FUNCTION "SyncMediaTitleAliases"();
-                DROP FUNCTION "ProjectMediaTitleAliases"(text, text, text[]);
-                DROP FUNCTION "NormalizeMediaTitleAlias"(text);
-                """);
-
-            migrationBuilder.DropTable(
-                name: "MediaTitleAliases");
-        }
-
-        internal static string InstallTriggerSql { get; } = CreateAliasTriggerSql();
-
-        private static string CreateAliasTriggerSql()
-        {
-            // PostgreSQL lower() depends on database collation and can disagree with
-            // ToLowerInvariant(). Use the .NET Unicode mapping when installing the function.
-            var uppercase = new StringBuilder();
-            var lowercase = new StringBuilder();
-            for (var codepoint = 0; codepoint <= 0x10FFFF; codepoint++)
-            {
-                if (!Rune.TryCreate(codepoint, out var character)) continue;
-                var lower = Rune.ToLowerInvariant(character);
-                if (lower == character) continue;
-                uppercase.Append(character.ToString());
-                lowercase.Append(lower.ToString());
-            }
-
-            var whitespace = new string(Enumerable.Range(0, char.MaxValue + 1)
-                .Select(value => (char)value).Where(char.IsWhiteSpace).ToArray());
-
-            return $$"""
-                CREATE FUNCTION "NormalizeMediaTitleAlias"(value text) RETURNS text
-                LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $function$
-                    SELECT CASE WHEN btrim(value, $whitespace${{whitespace}}$whitespace$) = '' THEN ''
-                        ELSE btrim(regexp_replace(
-                            translate(value, $from${{uppercase}}:.-—–"'’‘$from$, $to${{lowercase}}     $to$),
-                            ' +', ' ', 'g'))
-                        END;
-                $function$;
-
-                CREATE FUNCTION "ProjectMediaTitleAliases"(canonical text, original text, synonyms text[])
-                RETURNS TABLE (normalized text, season_family text)
-                LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $function$
-                    WITH aliases AS (
-                        SELECT DISTINCT "NormalizeMediaTitleAlias"(raw_title) COLLATE "C" AS normalized
-                        FROM unnest(ARRAY[canonical, original] || synonyms) input(raw_title)
-                    ), parts AS (
-                        SELECT normalized, regexp_match(normalized COLLATE "C",
-                            $part$^([^\n]+?) \(?(?:part|cour) ([1-9][0-9]*)\)?\n?$$part$) AS part
-                        FROM aliases WHERE normalized <> ''
-                    )
-                    SELECT normalized,
-                        CASE WHEN length(part[2]) < 10
-                            OR (length(part[2]) = 10 AND part[2] COLLATE "C" <= '2147483647') THEN part[1]
-                        END
-                    FROM parts;
-                $function$;
-
-                CREATE FUNCTION "SyncMediaTitleAliases"() RETURNS trigger
-                LANGUAGE plpgsql AS $function$
-                BEGIN
-                    IF TG_OP = 'UPDATE' THEN
-                        IF ROW(NEW."CanonicalTitle", NEW."OriginalTitle", NEW."Synonyms")
-                            IS NOT DISTINCT FROM ROW(OLD."CanonicalTitle", OLD."OriginalTitle", OLD."Synonyms") THEN
-                            RETURN NEW;
-                        END IF;
-
-                        DELETE FROM "MediaTitleAliases" WHERE "MediaTitleId" = NEW."Id";
-                    END IF;
-
-                    INSERT INTO "MediaTitleAliases" ("MediaTitleId", "NormalizedTitle", "SeasonFamily")
-                    SELECT NEW."Id", alias.normalized, alias.season_family
-                    FROM "ProjectMediaTitleAliases"(NEW."CanonicalTitle", NEW."OriginalTitle", NEW."Synonyms") alias;
-                    RETURN NEW;
-                END;
-                $function$;
-
-                CREATE TRIGGER "SyncMediaTitleAliases"
-                    AFTER INSERT OR UPDATE OF "CanonicalTitle", "OriginalTitle", "Synonyms" ON "MediaTitles"
-                    FOR EACH ROW EXECUTE FUNCTION "SyncMediaTitleAliases"();
-                """;
+            migrationBuilder.DropTable(name: "MediaTitleAliases");
         }
     }
 }

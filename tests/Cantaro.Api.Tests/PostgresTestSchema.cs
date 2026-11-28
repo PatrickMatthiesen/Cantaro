@@ -1,5 +1,5 @@
 using Cantaro.Api.Data;
-using Cantaro.Api.Migrations;
+using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -55,7 +55,8 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         {
             if (createTables)
             {
-                await CreateTablesWithMediaTitleAliasesAsync(db);
+                // CreateTables keeps otherwise independent test schemas isolated.
+                await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
             }
             return context;
         }
@@ -66,12 +67,23 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         }
     }
 
-    internal static async Task CreateTablesWithMediaTitleAliasesAsync(ApplicationDbContext db)
+    internal static async Task InsertLegacyMediaTitlesAsync(ApplicationDbContext db, params MediaTitle[] titles)
     {
-        // EnsureCreated checks for tables database-wide and can skip this
-        // private schema when another PostgreSQL fixture runs concurrently.
-        await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
-        await db.Database.ExecuteSqlRawAsync(AddMediaTitleAliases.InstallTriggerSql);
+        // A current EF model also writes aliases, which do not exist on these historical schemas.
+        foreach (var title in titles)
+        {
+            var createdAt = title.CreatedAt == default ? DateTimeOffset.UtcNow : title.CreatedAt;
+            var updatedAt = title.UpdatedAt == default ? createdAt : title.UpdatedAt;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "MediaTitles" ("Id", "CanonicalTitle", "OriginalTitle", "MediaKind", "Format", "EpisodeCount",
+                    "PrimaryProgressDimension", "ReleaseStatusDimension", "Synonyms", "IsCompletionOnly",
+                    "SupportsChapterProgress", "SupportsEpisodeProgress", "SupportsVolumeProgress", "CreatedAt", "UpdatedAt")
+                VALUES ({title.Id}, {title.CanonicalTitle}, {title.OriginalTitle}, {title.MediaKind}, {title.Format},
+                    {title.EpisodeCount}, {title.PrimaryProgressDimension}, {title.ReleaseStatusDimension},
+                    {title.Synonyms.ToArray()}, {title.IsCompletionOnly}, {title.SupportsChapterProgress},
+                    {title.SupportsEpisodeProgress}, {title.SupportsVolumeProgress}, {createdAt}, {updatedAt})
+                """);
+        }
     }
 
     public async ValueTask DisposeAsync()

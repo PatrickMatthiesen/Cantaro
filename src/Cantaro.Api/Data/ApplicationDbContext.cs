@@ -621,24 +621,19 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
 
             entity.HasIndex(e => new { e.MediaKind, e.CanonicalTitle });
 
-            if (Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite")
-            {
-                // The aliases are calculated before saving. Reject stale title inputs
-                // so concurrent edits cannot leave aliases for values no longer stored.
-                entity.Property(e => e.CanonicalTitle).IsConcurrencyToken();
-                entity.Property(e => e.OriginalTitle).IsConcurrencyToken();
-                entity.Property(e => e.Synonyms).IsConcurrencyToken();
-            }
-            else if (Database.IsNpgsql())
-            {
-                entity.ToTable(table => table.HasTrigger("SyncMediaTitleAliases"));
-            }
+            // A stale title update must not commit aliases for another title version.
+            entity.Property(e => e.CanonicalTitle).IsConcurrencyToken();
+            entity.Property(e => e.OriginalTitle).IsConcurrencyToken();
+            entity.Property(e => e.Synonyms).IsConcurrencyToken();
         });
 
         modelBuilder.Entity<MediaTitleAlias>(entity =>
         {
-            entity.HasKey(e => new { e.NormalizedTitle, e.MediaTitleId });
-            entity.HasIndex(e => e.SeasonFamily);
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.NormalizedKey).HasMaxLength(64);
+            entity.Property(e => e.SeasonFamilyKey).HasMaxLength(64);
+            entity.HasIndex(e => e.NormalizedKey);
+            entity.HasIndex(e => e.SeasonFamilyKey);
             entity.HasOne(e => e.MediaTitle)
                 .WithMany()
                 .HasForeignKey(e => e.MediaTitleId)
@@ -1066,12 +1061,6 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
 
     private EntityEntry<MediaTitle>[] GetTitlesWithAliasChanges()
     {
-        // PostgreSQL maintains aliases in the title-writing statement.
-        if (Database.IsNpgsql())
-        {
-            return [];
-        }
-
         return ChangeTracker.Entries<MediaTitle>()
             .Where(entry => entry.State == EntityState.Added
                 || (entry.State == EntityState.Modified
@@ -1121,12 +1110,15 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
 
             foreach (var alias in desiredAliases)
             {
+                var family = MediaTitleAlias.ReadSeasonPart(alias)?.Season;
                 MediaTitleAliases.Add(new MediaTitleAlias
                 {
                     MediaTitle = title,
                     MediaTitleId = title.Id,
                     NormalizedTitle = alias,
-                    SeasonFamily = MediaTitleAlias.ReadSeasonPart(alias)?.Season
+                    NormalizedKey = MediaTitleAlias.LookupKey(alias),
+                    SeasonFamily = family,
+                    SeasonFamilyKey = family is null ? null : MediaTitleAlias.LookupKey(family)
                 });
             }
         }
