@@ -251,21 +251,21 @@ public class MediaLibraryLinkService(
             .Where(relation => relation.SourceProvider == AniListProvider
                 && (relation.MediaTitleId == titleId || relation.RelatedMediaTitleId == titleId))
             .ToListAsync(cancellationToken);
-        var incomingSourceIds = staleRelations
-            .Where(relation => relation.RelatedMediaTitleId == titleId)
-            .Select(relation => relation.MediaTitleId)
+        var neighborTitleIds = staleRelations
+            .Select(relation => relation.MediaTitleId == titleId ? relation.RelatedMediaTitleId : relation.MediaTitleId)
+            .Where(neighborId => neighborId != titleId)
             .Distinct()
             .ToArray();
-        if (incomingSourceIds.Length > 0)
+        if (neighborTitleIds.Length > 0)
         {
-            // Removing an incoming edge also invalidates the source's outgoing snapshot.
-            var sourceLinks = await db.MediaProviderLinks
-                .Where(source => source.Provider == AniListProvider && incomingSourceIds.Contains(source.MediaTitleId))
+            // A detached component must refresh before its new starting title can establish episode ranges.
+            var neighborLinks = await db.MediaProviderLinks
+                .Where(neighbor => neighbor.Provider == AniListProvider && neighborTitleIds.Contains(neighbor.MediaTitleId))
                 .ToListAsync(cancellationToken);
-            foreach (var source in sourceLinks)
+            foreach (var neighbor in neighborLinks)
             {
-                source.RelationsLastVerifiedAt = null;
-                source.RelationsSnapshotId = null;
+                neighbor.RelationsLastVerifiedAt = null;
+                neighbor.RelationsSnapshotId = null;
             }
         }
 

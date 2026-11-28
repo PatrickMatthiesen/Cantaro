@@ -152,6 +152,77 @@ public class MediaObservationMatchingServiceTests
     }
 
     [Fact]
+    public async Task ProcessObservation_PrefersExactAliasOverReorderedWords()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        var exact = fixture.SeedTitle("City Hunter", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        fixture.SeedTitle("Hunter City", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            "City Hunter", """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Matched, persisted.MatchStatus);
+        Assert.Equal(exact.Id, persisted.MediaTitleId);
+        var accepted = Assert.Single(persisted.Candidates, candidate => candidate.IsAccepted);
+        Assert.Equal(exact.Id, accepted.MediaTitleId);
+        Assert.Equal(accepted.Id, persisted.AcceptedCandidateId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_FindsFuzzyWatchMatchWhenOnlySeasonFamilyAliasMatches()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string observedTitle = "Very Long Title of This Anime";
+        fixture.SeedTitle($"{observedTitle} Part 2", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var fuzzy = fixture.SeedTitle($"The {observedTitle}", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            observedTitle, """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Matched, persisted.MatchStatus);
+        Assert.Equal(fuzzy.Id, persisted.MediaTitleId);
+        var accepted = Assert.Single(persisted.Candidates, candidate => candidate.IsAccepted);
+        Assert.Equal(fuzzy.Id, accepted.MediaTitleId);
+        Assert.Equal(accepted.Id, persisted.AcceptedCandidateId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_LeavesFuzzyCatalogMatchAmbiguousWhenCapOmitsAnEpisodeEligibleTie()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string observedTitle = "Very Long Title of This Anime";
+        var titleIds = Enumerable.Range(1, 51)
+            .Select(index => new Guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)index))
+            .ToArray();
+        const int firstEligibleIndex = 49;
+        for (var index = 0; index < titleIds.Length; index++)
+        {
+            fixture.SeedTitle($"{observedTitle} {index + 1}", MediaKinds.Anime,
+                episodeCount: index < firstEligibleIndex ? 12 : 13, format: MediaFormats.Tv, id: titleIds[index]);
+        }
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            observedTitle, """{"episodeNumber":13}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, persisted.MatchStatus);
+        Assert.Null(persisted.MediaTitleId);
+        Assert.Null(persisted.AcceptedCandidateId);
+        var candidate = Assert.Single(persisted.Candidates);
+        Assert.Equal(titleIds[firstEligibleIndex], candidate.MediaTitleId);
+        Assert.Equal(0.8571m, candidate.Score);
+        Assert.False(candidate.IsAccepted);
+    }
+
+    [Fact]
     public async Task ProcessObservation_LeavesLibraryTieAmbiguousWhenCapOmitsAnEpisodeEligibleTitle()
     {
         await using var fixture = await ObservationTestFixture.CreateAsync();

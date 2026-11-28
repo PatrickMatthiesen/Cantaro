@@ -118,19 +118,22 @@ public class MediaLibraryLinkServiceTests
         var (user, title) = await SeedAsync(db, 407);
         var predecessor = MakeTitle("Predecessor");
         var successor = MakeTitle("Successor");
+        var otherProviderNeighbor = MakeTitle("Other provider neighbor");
         var rootLink = MakeLink(title, "anilist", "100");
         var predecessorLink = MakeLink(predecessor, "anilist", "200");
         var successorLink = MakeLink(successor, "anilist", "300");
+        var unaffectedLink = MakeLink(otherProviderNeighbor, "anilist", "500");
         var snapshotId = Guid.NewGuid();
-        foreach (var link in new[] { rootLink, predecessorLink, successorLink })
+        var verifiedAt = DateTimeOffset.UtcNow;
+        foreach (var link in new[] { rootLink, predecessorLink, successorLink, unaffectedLink })
         {
-            link.RelationsLastVerifiedAt = DateTimeOffset.UtcNow;
+            link.RelationsLastVerifiedAt = verifiedAt;
             link.RelationsSnapshotId = snapshotId;
         }
         rootLink.ExternalUrl = "https://anilist.co/anime/100";
         var untouchedAniListRelation = MakeRelation(predecessor, successor, "anilist");
-        var otherProviderRelation = MakeRelation(predecessor, title, "simkl");
-        db.AddRange(predecessor, successor, rootLink, predecessorLink, successorLink,
+        var otherProviderRelation = MakeRelation(otherProviderNeighbor, title, "simkl");
+        db.AddRange(predecessor, successor, otherProviderNeighbor, rootLink, predecessorLink, successorLink, unaffectedLink,
             MakeRelation(predecessor, title, "anilist"), MakeRelation(title, successor, "anilist"),
             untouchedAniListRelation, otherProviderRelation);
         await db.SaveChangesAsync();
@@ -158,10 +161,15 @@ public class MediaLibraryLinkServiceTests
         Assert.Null(relinked.ExternalUrl);
         Assert.Null(relinked.RelationsLastVerifiedAt);
         Assert.Null(relinked.RelationsSnapshotId);
-        var affectedSource = Assert.Single(links, link => link.MediaTitleId == predecessor.Id);
-        Assert.Null(affectedSource.RelationsLastVerifiedAt);
-        Assert.Null(affectedSource.RelationsSnapshotId);
-        Assert.Equal(snapshotId, Assert.Single(links, link => link.MediaTitleId == successor.Id).RelationsSnapshotId);
+        foreach (var neighbor in new[] { predecessor, successor })
+        {
+            var affected = Assert.Single(links, link => link.MediaTitleId == neighbor.Id);
+            Assert.Null(affected.RelationsLastVerifiedAt);
+            Assert.Null(affected.RelationsSnapshotId);
+        }
+        var unaffected = Assert.Single(links, link => link.MediaTitleId == otherProviderNeighbor.Id);
+        Assert.Equal(verifiedAt, unaffected.RelationsLastVerifiedAt);
+        Assert.Equal(snapshotId, unaffected.RelationsSnapshotId);
         var relationIds = await db.MediaTitleRelations.Select(relation => relation.Id).ToListAsync();
         Assert.Equal(2, relationIds.Count);
         Assert.Contains(untouchedAniListRelation.Id, relationIds);

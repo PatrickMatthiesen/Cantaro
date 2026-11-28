@@ -1415,6 +1415,22 @@ namespace Cantaro.Api.Migrations
                     b.ToTable("MediaTitleAliases");
                 });
 
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAliasWord", b =>
+                {
+                    b.Property<string>("WordKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("MediaTitleId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("WordKey", "MediaTitleId");
+
+                    b.HasIndex("MediaTitleId");
+
+                    b.ToTable("MediaTitleAliasWords");
+                });
+
             modelBuilder.Entity("Cantaro.Api.Models.MediaTitleRelation", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2982,6 +2998,15 @@ namespace Cantaro.Api.Migrations
                         .IsRequired();
 
                     b.Navigation("MediaTitle");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAliasWord", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.MediaTitle", null)
+                        .WithMany()
+                        .HasForeignKey("MediaTitleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.MediaTitleRelation", b =>

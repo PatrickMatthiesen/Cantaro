@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Npgsql;
 
 namespace Cantaro.Api.Data;
 
@@ -40,6 +41,7 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     public DbSet<MusicSyncJob> MusicSyncJobs => Set<MusicSyncJob>();
     public DbSet<MediaTitle> MediaTitles => Set<MediaTitle>();
     public DbSet<MediaTitleAlias> MediaTitleAliases => Set<MediaTitleAlias>();
+    public DbSet<MediaTitleAliasWord> MediaTitleAliasWords => Set<MediaTitleAliasWord>();
     public DbSet<MediaTitleRelation> MediaTitleRelations => Set<MediaTitleRelation>();
     public DbSet<MediaProviderSeasonMapping> MediaProviderSeasonMappings => Set<MediaProviderSeasonMapping>();
     public DbSet<MediaProviderLink> MediaProviderLinks => Set<MediaProviderLink>();
@@ -69,12 +71,24 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     {
         PrepareChanges();
         var changedTitles = GetTitlesWithAliasChanges();
-        var existingAliases = QueryExistingTitleAliases(changedTitles);
-        existingAliases?.Load();
+        DetachTrackedTitleAliasProjections(changedTitles);
+        var existingTitleIds = GetExistingTitleIds(changedTitles);
+        if (existingTitleIds.Length > 0)
+        {
+            MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId)).Load();
+            MediaTitleAliasWords.AsTracking().Where(word => existingTitleIds.Contains(word.MediaTitleId)).Load();
+        }
         UpdateTitleAliases(changedTitles);
-        var count = base.SaveChanges(acceptAllChangesOnSuccess);
-        ArtistReconciliationRetry.Clear();
-        return count;
+        try
+        {
+            var count = base.SaveChanges(acceptAllChangesOnSuccess);
+            ArtistReconciliationRetry.Clear();
+            return count;
+        }
+        catch (DbUpdateException exception) when (IsAliasWordConcurrencyConflict(exception))
+        {
+            throw new DbUpdateConcurrencyException("A concurrent update changed the media title word index.", exception);
+        }
     }
 
     public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
@@ -86,10 +100,14 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
         {
             PrepareChanges();
             var changedTitles = GetTitlesWithAliasChanges();
-            var existingAliases = QueryExistingTitleAliases(changedTitles);
-            if (existingAliases is not null)
+            DetachTrackedTitleAliasProjections(changedTitles);
+            var existingTitleIds = GetExistingTitleIds(changedTitles);
+            if (existingTitleIds.Length > 0)
             {
-                await existingAliases.LoadAsync(cancellationToken);
+                await MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId))
+                    .LoadAsync(cancellationToken);
+                await MediaTitleAliasWords.AsTracking().Where(word => existingTitleIds.Contains(word.MediaTitleId))
+                    .LoadAsync(cancellationToken);
             }
             UpdateTitleAliases(changedTitles);
             try
@@ -102,8 +120,18 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
             {
                 await ArtistReconciliationRetry.ReplayAsync(cancellationToken);
             }
+            catch (DbUpdateException exception) when (IsAliasWordConcurrencyConflict(exception))
+            {
+                throw new DbUpdateConcurrencyException("A concurrent update changed the media title word index.", exception);
+            }
         }
     }
+
+    private static bool IsAliasWordConcurrencyConflict(DbUpdateException exception) => exception.InnerException is PostgresException
+    {
+        SqlState: PostgresErrorCodes.UniqueViolation,
+        ConstraintName: "PK_MediaTitleAliasWords"
+    };
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -646,6 +674,16 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
             }
         });
 
+        modelBuilder.Entity<MediaTitleAliasWord>(entity =>
+        {
+            entity.HasKey(e => new { e.WordKey, e.MediaTitleId });
+            entity.Property(e => e.WordKey).HasMaxLength(64);
+            entity.HasOne<MediaTitle>()
+                .WithMany()
+                .HasForeignKey(e => e.MediaTitleId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
         modelBuilder.Entity<MediaTitleRelation>(entity =>
         {
             entity.HasKey(e => e.Id);
@@ -1070,14 +1108,31 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
             .ToArray();
     }
 
-    private IQueryable<MediaTitleAlias>? QueryExistingTitleAliases(EntityEntry<MediaTitle>[] changedTitles)
-    {
-        var existingTitleIds = changedTitles.Where(entry => entry.State == EntityState.Modified)
+    private static Guid[] GetExistingTitleIds(EntityEntry<MediaTitle>[] changedTitles) =>
+        changedTitles.Where(entry => entry.State == EntityState.Modified)
             .Select(entry => entry.Entity.Id)
             .ToArray();
-        return existingTitleIds.Length == 0
-            ? null
-            : MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId));
+
+    private void DetachTrackedTitleAliasProjections(EntityEntry<MediaTitle>[] changedTitles)
+    {
+        if (changedTitles.Length == 0)
+        {
+            return;
+        }
+
+        // After a reload or retry, only the current database rows can be used as the baseline.
+        var titleIds = changedTitles.Select(entry => entry.Entity.Id).ToHashSet();
+        foreach (var entry in ChangeTracker.Entries<MediaTitleAlias>()
+            .Where(entry => titleIds.Contains(entry.Entity.MediaTitleId)).ToArray())
+        {
+            entry.State = EntityState.Detached;
+        }
+
+        foreach (var entry in ChangeTracker.Entries<MediaTitleAliasWord>()
+            .Where(entry => titleIds.Contains(entry.Entity.MediaTitleId)).ToArray())
+        {
+            entry.State = EntityState.Detached;
+        }
     }
 
     private void UpdateTitleAliases(EntityEntry<MediaTitle>[] changedTitles)
@@ -1088,6 +1143,7 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
         }
 
         var trackedAliases = ChangeTracker.Entries<MediaTitleAlias>().ToLookup(entry => entry.Entity.MediaTitleId);
+        var trackedWords = ChangeTracker.Entries<MediaTitleAliasWord>().ToLookup(entry => entry.Entity.MediaTitleId);
         foreach (var entry in changedTitles)
         {
             var title = entry.Entity;
@@ -1095,16 +1151,16 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
                 .Select(MediaTitleAlias.Normalize)
                 .Where(alias => alias.Length > 0)
                 .ToHashSet(StringComparer.Ordinal);
+            var desiredWordKeys = desiredAliases.SelectMany(alias => alias.Split(' '))
+                .Distinct(StringComparer.Ordinal)
+                .Select(MediaTitleAlias.LookupKey)
+                .ToHashSet(StringComparer.Ordinal);
 
             foreach (var aliasEntry in trackedAliases[title.Id])
             {
                 if (!desiredAliases.Remove(aliasEntry.Entity.NormalizedTitle))
                 {
                     MediaTitleAliases.Remove(aliasEntry.Entity);
-                }
-                else if (aliasEntry.State == EntityState.Deleted)
-                {
-                    aliasEntry.State = EntityState.Unchanged;
                 }
             }
 
@@ -1120,6 +1176,19 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
                     SeasonFamily = family,
                     SeasonFamilyKey = family is null ? null : MediaTitleAlias.LookupKey(family)
                 });
+            }
+
+            foreach (var wordEntry in trackedWords[title.Id])
+            {
+                if (!desiredWordKeys.Remove(wordEntry.Entity.WordKey))
+                {
+                    MediaTitleAliasWords.Remove(wordEntry.Entity);
+                }
+            }
+
+            foreach (var wordKey in desiredWordKeys)
+            {
+                MediaTitleAliasWords.Add(new MediaTitleAliasWord { WordKey = wordKey, MediaTitleId = title.Id });
             }
         }
     }

@@ -1705,6 +1705,64 @@ public class MediaCatalogObservationsApiTests
     }
 
 
+    [Fact]
+    public async Task Submit_RemainsAmbiguousAfterUnlinkingAniListBridge()
+    {
+        await using var fixture = await CatalogFixture.CreateAsync();
+        var db = fixture.Db;
+        var request = CreateCumulativeSplitSeasonRequest(precedingEpisodeCount: 12);
+        request.Episodes.RemoveRange(12, 12);
+        var seasonOne = fixture.AddTitle(request.SeriesTitle, 12, 2020, MediaFormats.Tv);
+        var ova = fixture.AddTitle($"{request.SeriesTitle} OVA", 3, 2021, MediaFormats.Ova);
+        var seasonTwo = fixture.AddTitle($"{request.SeriesTitle} Season 2", 12, 2022, MediaFormats.Tv);
+        var partTwo = fixture.AddTitle($"{request.SeriesTitle} Season 2 Part 2", 12, 2023, MediaFormats.Tv);
+        fixture.AddLibraryEntry(seasonOne, "100");
+        fixture.AddLibraryEntry(ova, "101");
+        fixture.AddLibraryEntry(seasonTwo, "102");
+        fixture.AddLibraryEntry(partTwo, "103");
+        await db.SaveChangesAsync();
+
+        var beforeLinks = await db.MediaProviderLinks.AsNoTracking().ToDictionaryAsync(link => link.MediaTitleId);
+        var retainedRelationVerifiedAt = beforeLinks[seasonTwo.Id].RelationsLastVerifiedAt!.Value;
+        var retainedRelation = CreateSplitSeasonSequel(seasonTwo, partTwo, retainedRelationVerifiedAt);
+        db.MediaTitleRelations.AddRange(retainedRelation,
+            CreateSplitSeasonSequel(seasonOne, ova, beforeLinks[seasonOne.Id].RelationsLastVerifiedAt!.Value),
+            CreateSplitSeasonSequel(ova, seasonTwo, beforeLinks[ova.Id].RelationsLastVerifiedAt!.Value));
+        await db.SaveChangesAsync();
+
+        var initial = GetResponse(await fixture.Controller.Submit(request, default));
+        Assert.Equal(MediaObservationStatuses.Ambiguous, initial.MatchStatus);
+        Assert.Null(initial.MatchedMediaTitleId);
+        Assert.Empty(await db.MediaProviderSeasonMappings.ToListAsync());
+
+        var linkService = new MediaLibraryLinkService(db, NullLogger<MediaLibraryLinkService>.Instance);
+        var unlink = await linkService.UnlinkProviderAsync(
+            fixture.UserId, ova.Id, MediaObservationSiteIdentifiers.AniList, default);
+        Assert.Equal(MediaLinkResultKind.Success, unlink.Kind);
+
+        request.ObservedAt = request.ObservedAt!.Value.AddMinutes(1);
+        var resubmitted = GetResponse(await fixture.Controller.Submit(request, default));
+        Assert.Equal(MediaObservationStatuses.Ambiguous, resubmitted.MatchStatus);
+        Assert.Null(resubmitted.MatchedMediaTitleId);
+        Assert.Empty(await db.MediaProviderSeasonMappings.ToListAsync());
+        var observation = await db.MediaObservations.AsNoTracking().SingleAsync();
+        Assert.Equal(request.ObservedAt.Value, observation.ObservedAt);
+
+        var savedRelation = await db.MediaTitleRelations.AsNoTracking().SingleAsync();
+        Assert.Equal(retainedRelation.Id, savedRelation.Id);
+        Assert.Equal(retainedRelationVerifiedAt, savedRelation.LastVerifiedAt);
+        var remainingLinks = await db.MediaProviderLinks.AsNoTracking().ToDictionaryAsync(link => link.MediaTitleId);
+        Assert.Equal(3, remainingLinks.Count);
+        Assert.DoesNotContain(ova.Id, remainingLinks.Keys);
+        foreach (var neighbor in new[] { seasonOne, seasonTwo })
+        {
+            Assert.Null(remainingLinks[neighbor.Id].RelationsLastVerifiedAt);
+            Assert.Null(remainingLinks[neighbor.Id].RelationsSnapshotId);
+        }
+        Assert.Equal(beforeLinks[partTwo.Id].RelationsLastVerifiedAt, remainingLinks[partTwo.Id].RelationsLastVerifiedAt);
+        Assert.Equal(beforeLinks[partTwo.Id].RelationsSnapshotId, remainingLinks[partTwo.Id].RelationsSnapshotId);
+    }
+
     [Theory]
     [InlineData(false, "Example Series")]
     [InlineData(true, "Example Series")]
@@ -2028,6 +2086,27 @@ public class MediaCatalogObservationsApiTests
             Assert.Equal(((int?)25, (int?)36, -24),
                 (mapping.ProviderEpisodeStart, mapping.ProviderEpisodeEnd, mapping.EpisodeOffset));
             Assert.Equal(MediaProviderSeasonMappingSources.Automatic, mapping.MappingSource);
+        });
+
+    [Fact]
+    public Task Submit_DoesNotInferSingleCumulativePartAcrossTvShort() =>
+        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(async db =>
+        {
+            var request = CreateCumulativeSplitSeasonRequest();
+            var (bridge, _, _, _) = await SeedCumulativeSplitSeasonAsync(db, request);
+            bridge.Format = "tv_short";
+            bridge.EpisodeCount = 12;
+            await db.SaveChangesAsync();
+
+            // If the provider includes the TV short in its numbering, Part 1 starts at E37.
+            request.Episodes.RemoveRange(0, 12);
+            var response = GetResponse(await CatalogFixture.CreateController(db, SplitSeasonViewerId).Submit(request, default));
+
+            Assert.Equal(MediaCatalogObservationStatuses.PendingMatch, response.Status);
+            Assert.Equal(MediaObservationStatuses.Ambiguous, response.MatchStatus);
+            Assert.Null(response.MatchedMediaTitleId);
+            Assert.Empty(await db.MediaProviderSeasonMappings.ToListAsync());
+            Assert.Empty(await db.MediaProviderEpisodeMappings.ToListAsync());
         });
 
     [Theory]

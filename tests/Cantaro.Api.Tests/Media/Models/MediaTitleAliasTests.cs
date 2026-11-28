@@ -23,6 +23,7 @@ public sealed class MediaTitleAliasTests
             seed.MediaTitles.Add(title);
             seed.SaveChanges();
             await AssertOriginalAliasesAsync(seed, title);
+            await AssertWordsAsync(seed, title.Id, "star", "season", "2", "(cour", "3)", "étoile");
         }
 
         await using var update = new ApplicationDbContext(options);
@@ -34,9 +35,42 @@ public sealed class MediaTitleAliasTests
         Assert.Equal(
             [("star season 2 (part 4)", "star season 2"), ("étoile alternate", null), ("étoile season 2", null)],
             await ReadAliasesAsync(update, title.Id));
+        await AssertWordsAsync(update, title.Id, "star", "season", "2", "(part", "4)", "étoile", "alternate");
 
         await update.MediaTitles.ExecuteDeleteAsync();
         Assert.Empty(await ReadAliasesAsync(update, title.Id));
+        Assert.Empty(await update.MediaTitleAliasWords.ToListAsync());
+    }
+
+    [Fact]
+    public async Task SqliteTitleEditRebuildsProjectionsAfterConcurrencyRetry()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options;
+        await using var retrying = new ApplicationDbContext(options);
+        await retrying.Database.EnsureCreatedAsync();
+        var title = CreateTitle();
+        title.CanonicalTitle = "Original";
+        retrying.MediaTitles.Add(title);
+        await retrying.SaveChangesAsync();
+
+        await using var winner = new ApplicationDbContext(options);
+        var currentTitle = await winner.MediaTitles.SingleAsync();
+        currentTitle.CanonicalTitle = "Current";
+        winner.SaveChanges();
+
+        title.CanonicalTitle = "Stale";
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => retrying.SaveChangesAsync());
+        await AssertWordsAsync(winner, title.Id, "current", "star", "season", "2", "(cour", "3)", "étoile");
+
+        await retrying.Entry(title).ReloadAsync();
+        title.CanonicalTitle = "Original";
+        await retrying.SaveChangesAsync();
+        await AssertWordsAsync(retrying, title.Id, "original", "star", "season", "2", "(cour", "3)", "étoile");
+        Assert.Equal(
+            [("original", null), ("star season 2 (cour 3)", "star season 2"), ("étoile season 2", null)],
+            await ReadAliasesAsync(retrying, title.Id));
     }
 
     [PostgresFact]
@@ -66,6 +100,10 @@ public sealed class MediaTitleAliasTests
         Assert.Equal("alias with wide spaces", backfilled.SeasonFamily);
         Assert.Equal(MediaTitleAlias.LookupKey(backfilled.SeasonFamily!), backfilled.SeasonFamilyKey);
 
+        await db.GetService<IMigrator>().MigrateAsync();
+        await AssertWordsAsync(db, title.Id,
+            "étoile", "season", "2", "star", "(cour", "3)", expectedFamily, "part", "3", "alias", "with", "wide", "spaces");
+
         var tracked = await db.MediaTitles.SingleAsync(item => item.Id == title.Id);
         tracked.OriginalTitle = "Alias (Part 5)";
         tracked.Synonyms = ["Title Part 2147483648", "Name Cour 7\n", $"\t{longSynonym} Part 4\t"];
@@ -76,14 +114,26 @@ public sealed class MediaTitleAliasTests
         Assert.Contains(("name cour 7", "name"), aliases);
         Assert.Contains(("title part 2147483648", null), aliases);
         Assert.DoesNotContain((normalized, expectedFamily), aliases);
+        await AssertWordsAsync(db, title.Id,
+            "étoile", "season", "2", "alias", "(part", "5)", "title", "part", "2147483648", "name", "cour", "7", expectedFamily, "4");
 
         var inserted = CreateTitle();
         db.MediaTitles.Add(inserted);
         await db.SaveChangesAsync();
         await AssertOriginalAliasesAsync(db, inserted);
+        await AssertWordsAsync(db, inserted.Id, "star", "season", "2", "(cour", "3)", "étoile");
+
+        var seasonKey = MediaTitleAlias.LookupKey("season");
+        var matchingTitles = await db.MediaTitleAliasWords.Where(word => word.WordKey == seasonKey)
+            .OrderBy(word => word.MediaTitleId)
+            .Select(word => word.MediaTitleId)
+            .Take(3)
+            .ToListAsync();
+        Assert.Equal(new[] { title.Id, inserted.Id }.Order(), matchingTitles);
 
         await db.MediaTitles.ExecuteDeleteAsync();
         Assert.Empty(await db.MediaTitleAliases.ToListAsync());
+        Assert.Empty(await db.MediaTitleAliasWords.ToListAsync());
     }
 
     private static MediaTitle CreateTitle() => new()
@@ -109,5 +159,13 @@ public sealed class MediaTitleAliasTests
             .Select(alias => new { alias.NormalizedTitle, alias.SeasonFamily })
             .ToListAsync();
         return aliases.Select(alias => (alias.NormalizedTitle, alias.SeasonFamily)).ToArray();
+    }
+
+    private static async Task AssertWordsAsync(ApplicationDbContext db, Guid titleId, params string[] words)
+    {
+        var keys = await db.MediaTitleAliasWords.Where(word => word.MediaTitleId == titleId)
+            .Select(word => word.WordKey)
+            .ToListAsync();
+        Assert.Equal(words.Select(MediaTitleAlias.LookupKey).Order(StringComparer.Ordinal), keys.Order(StringComparer.Ordinal));
     }
 }
