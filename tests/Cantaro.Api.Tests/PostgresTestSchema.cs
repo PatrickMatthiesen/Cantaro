@@ -1,4 +1,5 @@
 using Cantaro.Api.Data;
+using Cantaro.Api.Migrations;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -23,7 +24,7 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
 
     public ApplicationDbContext Db { get; }
 
-    public static async Task<PostgresTestSchema> CreateAsync()
+    public static async Task<PostgresTestSchema> CreateAsync(bool createTables = true)
     {
         var raw = Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES");
         if (string.IsNullOrWhiteSpace(raw)) throw new InvalidOperationException("CANTARO_TEST_POSTGRES is required.");
@@ -52,9 +53,10 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         var context = new PostgresTestSchema(adminConnectionString, schema, db);
         try
         {
-            // EnsureCreated checks for tables database-wide and can skip this
-            // private schema when another PostgreSQL fixture runs concurrently.
-            await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
+            if (createTables)
+            {
+                await CreateTablesWithMediaTitleAliasesAsync(db);
+            }
             return context;
         }
         catch
@@ -62,6 +64,14 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
             await context.DisposeAsync();
             throw;
         }
+    }
+
+    internal static async Task CreateTablesWithMediaTitleAliasesAsync(ApplicationDbContext db)
+    {
+        // EnsureCreated checks for tables database-wide and can skip this
+        // private schema when another PostgreSQL fixture runs concurrently.
+        await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
+        await db.Database.ExecuteSqlRawAsync(AddMediaTitleAliases.InstallTriggerSql);
     }
 
     public async ValueTask DisposeAsync()

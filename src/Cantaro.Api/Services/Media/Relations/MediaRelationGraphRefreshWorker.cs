@@ -95,13 +95,15 @@ public sealed class MediaRelationGraphRefreshWorker(
     {
         using var scope = _serviceScopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var verifiedAt = await dbContext.MediaProviderLinks
+        var relation = await dbContext.MediaProviderLinks
             .AsNoTracking()
             .Where(link => link.Provider == workItem.ProviderId
                 && link.ExternalId == workItem.ProviderMediaId)
-            .Select(link => link.RelationsLastVerifiedAt)
+            .Select(link => new { link.RelationsLastVerifiedAt, link.RelationsSnapshotId })
             .SingleOrDefaultAsync(cancellationToken);
-        if (verifiedAt >= DateTimeOffset.UtcNow - Freshness)
+        var repairCurrentSnapshot = workItem.RepairSnapshot && relation is not null
+            && workItem.ExpectedSnapshotId == relation.RelationsSnapshotId;
+        if (!repairCurrentSnapshot && relation?.RelationsLastVerifiedAt >= DateTimeOffset.UtcNow - Freshness)
         {
             return;
         }

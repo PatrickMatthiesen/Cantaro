@@ -717,7 +717,7 @@ public sealed class ArtistReconciliationPostgresTests
             try
             {
                 await using var db = new ApplicationDbContext(options);
-                await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
+                await PostgresTestSchema.CreateTablesWithMediaTitleAliasesAsync(db);
                 db.Users.Add(TestUserFactory.Create(9002, "artist-reconciliation-owner@example.test"));
                 await db.SaveChangesAsync();
                 return schema;

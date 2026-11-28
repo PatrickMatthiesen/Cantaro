@@ -1371,7 +1371,32 @@ namespace Cantaro.Api.Migrations
 
                     b.HasIndex("MediaKind", "CanonicalTitle");
 
-                    b.ToTable("MediaTitles");
+                    b.ToTable("MediaTitles", t =>
+                        {
+                            t.HasTrigger("SyncMediaTitleAliases");
+                        });
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAlias", b =>
+                {
+                    b.Property<string>("NormalizedTitle")
+                        .HasColumnType("text")
+                        .UseCollation("C");
+
+                    b.Property<Guid>("MediaTitleId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("SeasonFamily")
+                        .HasColumnType("text")
+                        .UseCollation("C");
+
+                    b.HasKey("NormalizedTitle", "MediaTitleId");
+
+                    b.HasIndex("MediaTitleId");
+
+                    b.HasIndex("SeasonFamily");
+
+                    b.ToTable("MediaTitleAliases");
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.MediaTitleRelation", b =>
@@ -2925,6 +2950,17 @@ namespace Cantaro.Api.Migrations
                 {
                     b.HasOne("Cantaro.Api.Models.MediaTitle", "MediaTitle")
                         .WithMany("ProviderSeasonMappings")
+                        .HasForeignKey("MediaTitleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("MediaTitle");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAlias", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.MediaTitle", "MediaTitle")
+                        .WithMany()
                         .HasForeignKey("MediaTitleId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();

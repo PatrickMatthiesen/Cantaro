@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 
 namespace Cantaro.Api.Data;
 
@@ -38,6 +39,7 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     public DbSet<SpotifySearchCacheEntry> SpotifySearchCacheEntries => Set<SpotifySearchCacheEntry>();
     public DbSet<MusicSyncJob> MusicSyncJobs => Set<MusicSyncJob>();
     public DbSet<MediaTitle> MediaTitles => Set<MediaTitle>();
+    public DbSet<MediaTitleAlias> MediaTitleAliases => Set<MediaTitleAlias>();
     public DbSet<MediaTitleRelation> MediaTitleRelations => Set<MediaTitleRelation>();
     public DbSet<MediaProviderSeasonMapping> MediaProviderSeasonMappings => Set<MediaProviderSeasonMapping>();
     public DbSet<MediaProviderLink> MediaProviderLinks => Set<MediaProviderLink>();
@@ -66,6 +68,10 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
         PrepareChanges();
+        var changedTitles = GetTitlesWithAliasChanges();
+        var existingAliases = QueryExistingTitleAliases(changedTitles);
+        existingAliases?.Load();
+        UpdateTitleAliases(changedTitles);
         var count = base.SaveChanges(acceptAllChangesOnSuccess);
         ArtistReconciliationRetry.Clear();
         return count;
@@ -79,6 +85,13 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
         for (var attempt = 0; ; attempt++)
         {
             PrepareChanges();
+            var changedTitles = GetTitlesWithAliasChanges();
+            var existingAliases = QueryExistingTitleAliases(changedTitles);
+            if (existingAliases is not null)
+            {
+                await existingAliases.LoadAsync(cancellationToken);
+            }
+            UpdateTitleAliases(changedTitles);
             try
             {
                 var count = await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
@@ -607,6 +620,35 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
 
             entity.HasIndex(e => new { e.MediaKind, e.CanonicalTitle });
+
+            if (Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite")
+            {
+                // The aliases are calculated before saving. Reject stale title inputs
+                // so concurrent edits cannot leave aliases for values no longer stored.
+                entity.Property(e => e.CanonicalTitle).IsConcurrencyToken();
+                entity.Property(e => e.OriginalTitle).IsConcurrencyToken();
+                entity.Property(e => e.Synonyms).IsConcurrencyToken();
+            }
+            else if (Database.IsNpgsql())
+            {
+                entity.ToTable(table => table.HasTrigger("SyncMediaTitleAliases"));
+            }
+        });
+
+        modelBuilder.Entity<MediaTitleAlias>(entity =>
+        {
+            entity.HasKey(e => new { e.NormalizedTitle, e.MediaTitleId });
+            entity.HasIndex(e => e.SeasonFamily);
+            entity.HasOne(e => e.MediaTitle)
+                .WithMany()
+                .HasForeignKey(e => e.MediaTitleId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            if (Database.IsNpgsql())
+            {
+                entity.Property(e => e.NormalizedTitle).UseCollation("C");
+                entity.Property(e => e.SeasonFamily).UseCollation("C");
+            }
         });
 
         modelBuilder.Entity<MediaTitleRelation>(entity =>
@@ -1022,4 +1064,71 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
         }
     }
 
+    private EntityEntry<MediaTitle>[] GetTitlesWithAliasChanges()
+    {
+        // PostgreSQL maintains aliases in the title-writing statement.
+        if (Database.IsNpgsql())
+        {
+            return [];
+        }
+
+        return ChangeTracker.Entries<MediaTitle>()
+            .Where(entry => entry.State == EntityState.Added
+                || (entry.State == EntityState.Modified
+                    && (entry.Property(title => title.CanonicalTitle).IsModified
+                        || entry.Property(title => title.OriginalTitle).IsModified
+                        || entry.Property(title => title.Synonyms).IsModified)))
+            .ToArray();
+    }
+
+    private IQueryable<MediaTitleAlias>? QueryExistingTitleAliases(EntityEntry<MediaTitle>[] changedTitles)
+    {
+        var existingTitleIds = changedTitles.Where(entry => entry.State == EntityState.Modified)
+            .Select(entry => entry.Entity.Id)
+            .ToArray();
+        return existingTitleIds.Length == 0
+            ? null
+            : MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId));
+    }
+
+    private void UpdateTitleAliases(EntityEntry<MediaTitle>[] changedTitles)
+    {
+        if (changedTitles.Length == 0)
+        {
+            return;
+        }
+
+        var trackedAliases = ChangeTracker.Entries<MediaTitleAlias>().ToLookup(entry => entry.Entity.MediaTitleId);
+        foreach (var entry in changedTitles)
+        {
+            var title = entry.Entity;
+            var desiredAliases = title.Synonyms.Append(title.CanonicalTitle).Append(title.OriginalTitle)
+                .Select(MediaTitleAlias.Normalize)
+                .Where(alias => alias.Length > 0)
+                .ToHashSet(StringComparer.Ordinal);
+
+            foreach (var aliasEntry in trackedAliases[title.Id])
+            {
+                if (!desiredAliases.Remove(aliasEntry.Entity.NormalizedTitle))
+                {
+                    MediaTitleAliases.Remove(aliasEntry.Entity);
+                }
+                else if (aliasEntry.State == EntityState.Deleted)
+                {
+                    aliasEntry.State = EntityState.Unchanged;
+                }
+            }
+
+            foreach (var alias in desiredAliases)
+            {
+                MediaTitleAliases.Add(new MediaTitleAlias
+                {
+                    MediaTitle = title,
+                    MediaTitleId = title.Id,
+                    NormalizedTitle = alias,
+                    SeasonFamily = MediaTitleAlias.ReadSeasonPart(alias)?.Season
+                });
+            }
+        }
+    }
 }

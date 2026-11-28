@@ -1196,7 +1196,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
                 // EnsureCreated checks for tables database-wide and may skip this schema.
                 if (createTables)
                 {
-                    await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
+                    await PostgresTestSchema.CreateTablesWithMediaTitleAliasesAsync(db);
                 }
                 return context;
             }

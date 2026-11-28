@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -72,11 +73,10 @@ public class MediaObservationMatchingService(
         {
             var mapping = await _seasonMappingService.ResolveAsync(observation, cancellationToken);
             var coverage = await MediaProviderSeasonMappingService.GetCatalogCoverageAsync(_dbContext, observation, cancellationToken);
-            if (coverage is not null && (mapping is null || coverage.Any(item => item.MediaTitleId != mapping.Title.Id)))
+            if (coverage is not null && coverage.All(item => item.MappingSource == MediaProviderSeasonMappingSources.Manual)
+                && (mapping is null || coverage.Any(item => item.MediaTitleId != mapping.Title.Id)))
             {
-                observation.ResetMatch();
-                observation.MatchStatus = MediaObservationStatuses.Matched;
-                ReplaceCandidates(observation, []);
+                MarkCatalogMatched();
                 await SaveMatchAsync();
                 return observation;
             }
@@ -89,7 +89,39 @@ public class MediaObservationMatchingService(
             else
             {
                 var coordinates = await _seasonMappingService.GetCoordinatesAsync(observation, cancellationToken);
-                var independent = await GenerateIndependentCandidatesAsync(observation, coordinates, cancellationToken);
+                var evaluation = await GenerateIndependentCandidatesAsync(observation, coordinates, cancellationToken);
+                var independent = evaluation.Candidates;
+                if (evaluation.SeasonRanges is { Count: not 1 } ranges)
+                {
+                    if (ranges.Count > 1 && await _seasonMappingService.EstablishSplitSeasonAsync(
+                            observation, coordinates, ranges, cancellationToken))
+                    {
+                        MarkCatalogMatched();
+                    }
+                    else
+                    {
+                        SetAmbiguousSeason(independent);
+                    }
+                    await SaveMatchAsync();
+                    return observation;
+                }
+
+                if (evaluation.SeasonRanges is null && coverage is not null
+                    && (mapping is null || coverage.Any(item => item.MediaTitleId != mapping.Title.Id)))
+                {
+                    MarkCatalogMatched();
+                    await SaveMatchAsync();
+                    return observation;
+                }
+
+                if (evaluation.SeasonRanges is [{ } single] && mapping is not null
+                    && (mapping.Title.Id != single.MediaTitleId || mapping.EpisodeOffset != single.Offset))
+                {
+                    SetAmbiguousSeason(independent);
+                    await SaveMatchAsync();
+                    return observation;
+                }
+
                 var orderedIndependent = OrderCandidates(independent);
                 var top = orderedIndependent.FirstOrDefault();
                 var independentlyMatched = top?.Score >= HighConfidenceThreshold
@@ -102,7 +134,9 @@ public class MediaObservationMatchingService(
                 else
                 {
                     var library = independentlyMatched || top?.CandidateSource == MediaObservationCandidateSources.ProviderLinkExact
-                        ? [] : OrderCandidates(await FindByUserLibraryTitleAsync(observation, coordinates, cancellationToken));
+                        ? [] : OrderCandidates(ScoreTitleCandidates(observation, coordinates, evaluation.LibraryTitles,
+                            GetCandidateQueryTitles(observation), MediaObservationCandidateSources.LibraryTitleSearch,
+                            evaluation.Continuities));
                     var privateMatch = library.FirstOrDefault();
                     if (observation.IsCatalogObservation || privateMatch?.Score < HighConfidenceThreshold
                         || privateMatch?.Score < top?.Score
@@ -126,7 +160,13 @@ public class MediaObservationMatchingService(
                     {
                         var title = await _dbContext.MediaTitles.FindAsync([titleId], cancellationToken);
                         observation.MediaTitle = title;
-                        observation.EpisodeOffset = await InferCumulativeEpisodeOffsetAsync(observation, coordinates, titleId, cancellationToken);
+                        observation.EpisodeOffset = evaluation.Continuities.TryGetValue(titleId, out var component)
+                            ? GetCandidateEpisodeOffset(component, titleId, ReadEpisodeEvidence(observation, coordinates))?.EpisodeOffset
+                            : null;
+                        if (evaluation.SeasonRanges is [{ } provenRange])
+                        {
+                            observation.EpisodeOffset = provenRange.Offset;
+                        }
                         var rawNumber = coordinates.EpisodeNumber;
                         if (rawNumber is null && MediaObservationProgressService.TryParseProgressHint(observation.ProgressHint, out var hint))
                         {
@@ -157,6 +197,21 @@ public class MediaObservationMatchingService(
 
             await SaveMatchAsync();
             return observation;
+        }
+
+        void MarkCatalogMatched()
+        {
+            observation.ResetMatch();
+            observation.MatchStatus = MediaObservationStatuses.Matched;
+            ReplaceCandidates(observation, []);
+        }
+
+        void SetAmbiguousSeason(List<MediaObservationCandidate> candidates)
+        {
+            observation.ResetMatch();
+            observation.MatchStatus = MediaObservationStatuses.Ambiguous;
+            observation.ResolutionNotes = "The catalog evidence does not establish one set of episode ranges for this season.";
+            ReplaceCandidates(observation, OrderCandidates(candidates));
         }
 
         Task SaveMatchAsync()
@@ -356,7 +411,7 @@ public class MediaObservationMatchingService(
         _dbContext.MediaObservationCandidates.AddRange(candidates);
     }
 
-    private async Task<List<MediaObservationCandidate>> GenerateIndependentCandidatesAsync(
+    private async Task<CandidateEvaluation> GenerateIndependentCandidatesAsync(
         MediaObservation observation,
         ProviderEpisodeCoordinates coordinates, CancellationToken cancellationToken)
     {
@@ -365,11 +420,90 @@ public class MediaObservationMatchingService(
             var exact = await FindByProviderLinkAsync(observation, observation.SiteMediaId, cancellationToken);
             if (exact.Count > 0)
             {
-                return exact;
+                return new(exact, [], new Dictionary<Guid, ContinuityComponent>(), null);
             }
         }
 
-        return await FindByCatalogTitleAsync(observation, coordinates, cancellationToken);
+        var queryTitles = GetCandidateQueryTitles(observation);
+        var seasonAliases = GetSplitSeasonAliases(observation, coordinates);
+        var variants = queryTitles.Select(NormalizeTitle).Concat(seasonAliases).ToHashSet(StringComparer.Ordinal);
+        if (coordinates.SeasonNumber is > 0 && !string.IsNullOrWhiteSpace(observation.SeriesTitle))
+        {
+            var series = NormalizeTitle(observation.SeriesTitle);
+            variants.Add(FormattableString.Invariant($"{series} season {coordinates.SeasonNumber}"));
+            variants.Add(FormattableString.Invariant($"{series} {coordinates.SeasonNumber}"));
+        }
+        variants.Remove(string.Empty);
+
+        var aliases = variants.ToArray();
+        var catalog = await _dbContext.MediaTitleAliases.AsNoTracking()
+            .Where(alias => aliases.Contains(alias.NormalizedTitle)
+                || (alias.SeasonFamily != null && aliases.Contains(alias.SeasonFamily)))
+            .Select(alias => alias.MediaTitle).Distinct().ToListAsync(cancellationToken);
+        catalog = catalog.Where(title => IsCompatibleWithObservationSource(observation, title)).ToList();
+        var anchors = observation.IsCatalogObservation && MediaProviderSeasonMappingService.IsSupported(observation.SiteIdentifier)
+            ? catalog.Where(title => IsTvAnime(title) && GetNormalizedTitles(title).Any(alias =>
+                    seasonAliases.Contains(alias) || ReadSplitPart(alias) is (var family, 1) && seasonAliases.Contains(family))
+                && !GetSplitPartNumbers(title, seasonAliases).Any(number => number > 1)).ToList()
+            : [];
+        var families = anchors.ToDictionary(title => title.Id, title => GetSeasonFamilyAliases(title, observation, seasonAliases));
+        var allFamilies = families.Values.SelectMany(names => names).Distinct().ToArray();
+        var parts = allFamilies.Length == 0 ? [] : await _dbContext.MediaTitleAliases.AsNoTracking()
+            .Where(alias => alias.SeasonFamily != null && allFamilies.Contains(alias.SeasonFamily))
+            .Select(alias => alias.MediaTitle).Distinct().ToListAsync(cancellationToken);
+
+        if (catalog.Count == 0)
+        {
+            catalog = await FindCatalogSuggestionsAsync(observation, queryTitles, cancellationToken);
+        }
+
+        var library = await FindLibraryTitlesAsync(observation, queryTitles, cancellationToken);
+        var seeds = catalog.Concat(library).Select(title => title.Id).Distinct().ToArray();
+        var evidence = ReadEpisodeEvidence(observation, coordinates);
+        var continuities = seeds.Length > 0 && (evidence is not null || anchors.Count > 0)
+            ? await LoadContinuitiesAsync(seeds, cancellationToken)
+            : new Dictionary<Guid, ContinuityComponent>();
+        if (continuities.Count > 0)
+        {
+            await QueueMissingRelationGraphsAsync(observation.UserId, seeds, cancellationToken);
+        }
+        var related = catalog.Where(title => continuities.ContainsKey(title.Id))
+            .SelectMany(title => continuities[title.Id].Titles.Values);
+        var candidates = ScoreTitleCandidates(observation, coordinates, catalog.Concat(related), queryTitles,
+            MediaObservationCandidateSources.CatalogTitleSearch, continuities);
+        var seasonRanges = await EvaluateSeasonRangesAsync(observation, anchors, families, parts, continuities, cancellationToken);
+        if (seasonRanges is [{ } single])
+        {
+            var title = continuities[single.MediaTitleId].Titles[single.MediaTitleId];
+            candidates =
+            [
+                new MediaObservationCandidate
+                {
+                    Id = Guid.NewGuid(), MediaObservationId = observation.Id, MediaTitleId = title.Id,
+                    CandidateSource = MediaObservationCandidateSources.CatalogTitleSearch, Title = title.CanonicalTitle,
+                    MediaKind = title.MediaKind, Score = 0.95m, Explanation = "Verified season and episode range.",
+                    CreatedAt = DateTimeOffset.UtcNow
+                }
+            ];
+        }
+        return new(candidates, library, continuities, seasonRanges);
+    }
+
+    private async Task<List<MediaTitle>> FindCatalogSuggestionsAsync(
+        MediaObservation observation, IReadOnlyList<string> queryTitles, CancellationToken cancellationToken)
+    {
+        var titles = new List<MediaTitle>();
+        var firstWords = queryTitles.Select(title => NormalizeTitle(title).Split(' ', 2)[0])
+            .Where(word => word.Length > 0).Distinct(StringComparer.Ordinal);
+        foreach (var word in firstWords)
+        {
+            var prefix = word + " ";
+            titles.AddRange(await _dbContext.MediaTitleAliases.AsNoTracking()
+                .Where(alias => alias.NormalizedTitle == word || alias.NormalizedTitle.StartsWith(prefix))
+                .Select(alias => alias.MediaTitle).Distinct().ToListAsync(cancellationToken));
+        }
+        return titles.Where(title => IsCompatibleWithObservationSource(observation, title))
+            .DistinctBy(title => title.Id).ToList();
     }
 
     private static List<MediaObservationCandidate> OrderCandidates(IEnumerable<MediaObservationCandidate> candidates) =>
@@ -459,123 +593,239 @@ public class MediaObservationMatchingService(
         return [$"anime:{normalizedId}", $"manga:{normalizedId}"];
     }
 
-    private async Task<List<MediaObservationCandidate>> FindByUserLibraryTitleAsync(
-        MediaObservation observation,
-        ProviderEpisodeCoordinates coordinates,
-        CancellationToken cancellationToken)
+    private async Task<List<MediaTitle>> FindLibraryTitlesAsync(
+        MediaObservation observation, IReadOnlyList<string> queryTitles, CancellationToken cancellationToken)
     {
-        var queryTitles = GetCandidateQueryTitles(observation);
         if (queryTitles.Count == 0)
         {
             return [];
         }
 
-        // Load the user's library entries with their titles for in-memory scoring.
-        var libraryTitles = await _dbContext.MediaLibraryEntries
-            .Where(e => e.UserId == observation.UserId)
-            .Include(e => e.MediaTitle)
-            .Select(e => e.MediaTitle!)
-            .Distinct()
-            .ToListAsync(cancellationToken);
-        libraryTitles = libraryTitles
-            .Where(title => IsCompatibleWithObservationSource(observation, title))
-            .Select(title => new
-            {
-                Title = title,
-                Score = queryTitles.Select(NormalizeTitle)
-                    .Select(query => ComputeTitleScore(query, title))
-                    .DefaultIfEmpty(0m)
-                    .Max()
-            })
+        var titles = await _dbContext.MediaLibraryEntries.Where(entry => entry.UserId == observation.UserId)
+            .Select(entry => entry.MediaTitle!).Distinct().ToListAsync(cancellationToken);
+        var aliases = queryTitles.Select(NormalizeTitle).ToArray();
+        return titles.Where(title => IsCompatibleWithObservationSource(observation, title))
+            .Select(title => (Title: title, Score: aliases.Max(alias => ComputeTitleScore(alias, title))))
             .Where(item => item.Score >= LowConfidenceThreshold)
             .OrderByDescending(item => item.Score)
-            .Take(50)
-            .Select(item => item.Title)
-            .ToList();
-
-        return await ScoreTitleCandidatesAsync(
-            observation,
-            coordinates,
-            libraryTitles,
-            queryTitles,
-            MediaObservationCandidateSources.LibraryTitleSearch,
-            cancellationToken);
+            .Select(item => item.Title).ToList();
     }
 
-    private async Task<List<MediaObservationCandidate>> FindByCatalogTitleAsync(
-        MediaObservation observation,
-        ProviderEpisodeCoordinates coordinates,
-        CancellationToken cancellationToken)
+    private static HashSet<string> GetSplitSeasonAliases(MediaObservation observation, ProviderEpisodeCoordinates coordinates)
     {
-        var queryTitles = GetCandidateQueryTitles(observation);
-        if (queryTitles.Count == 0)
+        var aliases = new HashSet<string>(StringComparer.Ordinal);
+        if (coordinates.SeriesId is null
+            || MediaProviderSeasonMappingService.SeasonKey(coordinates.SeasonId, coordinates.SeasonNumber) is null)
+        {
+            return aliases;
+        }
+
+        var series = NormalizeTitle(observation.SeriesTitle ?? string.Empty);
+        var observed = NormalizeTitle(observation.ObservedTitle);
+        var season = NormalizeTitle(observation.SeasonTitle ?? string.Empty);
+        if (ReadSplitPart(observed) is not null || ReadSplitPart(season) is not null)
+        {
+            return aliases;
+        }
+
+        if (observed.Length > 0 && (series.Length > 0 ? observed != series : HasExplicitSeasonQualifier(observed)))
+        {
+            aliases.Add(observed);
+        }
+
+        if (series.Length > 0 && season.StartsWith(series + " ", StringComparison.Ordinal))
+        {
+            aliases.Add(season);
+        }
+
+        if (series.Length > 0 && coordinates.SeasonNumber is > 0)
+        {
+            var qualifier = FormattableString.Invariant($"season {coordinates.SeasonNumber}");
+            var numberedTitle = $"{series} {qualifier}";
+            if (season == qualifier || season == numberedTitle || observed == numberedTitle)
+            {
+                aliases.Remove(qualifier);
+                aliases.Add(numberedTitle);
+                aliases.Add(coordinates.SeasonNumber == 1
+                    ? series : FormattableString.Invariant($"{series} {coordinates.SeasonNumber}"));
+            }
+            else if (coordinates.SeasonNumber == 1 && (season.Length == 0 || season == series))
+            {
+                aliases.Add(series);
+            }
+        }
+
+        return aliases;
+    }
+
+    private static HashSet<string> GetSeasonFamilyAliases(
+        MediaTitle title, MediaObservation observation, IReadOnlySet<string> seasonAliases)
+    {
+        var series = NormalizeTitle(observation.SeriesTitle ?? string.Empty);
+        return GetNormalizedTitles(title)
+            .Select(alias => ReadSplitPart(alias) is (var family, 1) ? family : alias)
+            .Where(alias => alias != series || seasonAliases.Contains(alias))
+            .ToHashSet(StringComparer.Ordinal);
+    }
+
+    private async Task<IReadOnlyList<SplitSeasonRange>?> EvaluateSeasonRangesAsync(
+        MediaObservation observation, List<MediaTitle> anchors, Dictionary<Guid, HashSet<string>> families,
+        List<MediaTitle> parts, Dictionary<Guid, ContinuityComponent> continuities, CancellationToken cancellationToken)
+    {
+        var hasParts = false;
+        foreach (var anchor in anchors)
+        {
+            if (!continuities.TryGetValue(anchor.Id, out var component))
+            {
+                continue;
+            }
+
+            var family = families[anchor.Id];
+            var laterParts = component.Titles.Values.Concat(parts)
+                .Where(title => title.Id != anchor.Id && IsTvAnime(title)
+                    && GetSplitPartNumbers(title, family).Any(number => number > 1))
+                .Select(title => title.Id).Distinct().ToArray();
+            if (laterParts.Length == 0)
+            {
+                continue;
+            }
+
+            hasParts = true;
+            if (!component.IsVerified || laterParts.Any(id => !component.Titles.ContainsKey(id)))
+            {
+                await QueueMissingRelationGraphsAsync(observation.UserId,
+                    component.Titles.Keys.Union(laterParts).ToArray(), cancellationToken,
+                    component.NeedsSnapshotRefresh ? anchor.Id : null);
+            }
+            else if (anchors.Count == 1)
+            {
+                return FitSeasonRanges(observation, component, anchor.Id, family);
+            }
+        }
+
+        return hasParts ? [] : null;
+    }
+
+    private static long? GetSplitAbsoluteStart(ContinuityComponent component, Guid anchorId)
+    {
+        if (!component.IsComplete || !component.OrderedTitleIds.Contains(anchorId))
+        {
+            return null;
+        }
+
+        var preceding = component.OrderedTitleIds.TakeWhile(id => id != anchorId)
+            .Select(id => component.Titles[id]).Where(IsTvAnime).ToList();
+        return preceding.All(title => title.EpisodeCount is > 0)
+            ? 1L + preceding.Sum(title => (long)title.EpisodeCount!.Value) : null;
+    }
+
+    private static IReadOnlyList<SplitSeasonRange> FitSeasonRanges(MediaObservation observation,
+        ContinuityComponent component, Guid anchorId, IReadOnlySet<string> familyAliases)
+    {
+        var tvTitles = component.OrderedTitleIds.Select(id => component.Titles[id]).Where(IsTvAnime).ToList();
+        var anchorIndex = tvTitles.FindIndex(title => title.Id == anchorId);
+        var partNumbers = tvTitles.Select(title => GetSplitPartNumbers(title, familyAliases)).ToList();
+        if (anchorIndex < 0 || partNumbers.Take(anchorIndex).Any(parts => parts.Count > 0))
         {
             return [];
         }
 
-        // Simple substring pre-filter at the database level, then score in-memory.
-        // For MVP this is acceptable; a full-text index can replace this later.
-        var leadWords = queryTitles
-            .Select(title => NormalizeTitle(title).Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault())
-            .Where(word => !string.IsNullOrWhiteSpace(word))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-
-        var candidates = new List<MediaTitle>();
-        foreach (var leadWord in leadWords)
+        var lastPartIndex = anchorIndex;
+        while (lastPartIndex + 1 < tvTitles.Count
+            && partNumbers[lastPartIndex + 1].SetEquals([lastPartIndex - anchorIndex + 2]))
         {
-            candidates.AddRange(await _dbContext.MediaTitles
-                .Where(t =>
-                    EF.Functions.Like(t.CanonicalTitle.ToLower(), $"%{leadWord}%") ||
-                    (t.OriginalTitle != null && EF.Functions.Like(t.OriginalTitle.ToLower(), $"%{leadWord}%")) ||
-                    t.Synonyms.Any(synonym => EF.Functions.Like(synonym.ToLower(), $"%{leadWord}%")))
-                .Take(50)
-                .ToListAsync(cancellationToken));
+            lastPartIndex++;
         }
 
-        var distinctCandidates = candidates
-            .DistinctBy(title => title.Id)
-            .Where(title => IsCompatibleWithObservationSource(observation, title))
-            .ToList();
-        var anchorIds = distinctCandidates
-            .Select(title => new
+        if (lastPartIndex == anchorIndex || partNumbers.Skip(lastPartIndex + 1).Any(parts => parts.Count > 0)
+            || observation.Episodes.Any(episode => !IsRegularCatalogEpisode(observation.SiteIdentifier, episode)))
+        {
+            return [];
+        }
+
+        var numbers = observation.Episodes.Select(episode => episode.EpisodeNumber).ToHashSet();
+        if (numbers.Count == 0)
+        {
+            return [];
+        }
+
+        var first = numbers.Min();
+        var last = numbers.Max();
+        if ((long)last - first + 1 != numbers.Count)
+        {
+            return [];
+        }
+
+        var season = tvTitles.GetRange(anchorIndex, lastPartIndex - anchorIndex + 1);
+        if (season.Any(title => title.EpisodeCount is not > 0
+            || !MediaProviderSeasonMappingService.IsCompatibleTarget(title, numbered: true)))
+        {
+            return [];
+        }
+
+        var local = FindSlice(1);
+        var absoluteStart = GetSplitAbsoluteStart(component, anchorId);
+        if (absoluteStart is null && first != 1)
+        {
+            return [];
+        }
+        var absolute = absoluteStart is > 1 ? FindSlice(absoluteStart.Value) : [];
+        if (local.Count > 0 && absolute.Count > 0)
+        {
+            return [];
+        }
+
+        var slice = local.Count > 0 ? local : absolute;
+        return slice.Count == 1 || (slice.Count > 1 && slice[0].Start == first && slice[^1].End == last) ? slice : [];
+
+        List<SplitSeasonRange> FindSlice(long start)
+        {
+            if (first < start)
             {
-                title.Id,
-                Score = queryTitles.Select(NormalizeTitle)
-                    .Select(query => ComputeTitleScore(query, title))
-                    .DefaultIfEmpty(0m)
-                    .Max()
-            })
-            .Where(item => item.Score >= LowConfidenceThreshold)
-            .OrderByDescending(item => item.Score)
-            .Take(5)
-            .Select(item => item.Id)
-            .ToList();
-        if (anchorIds.Count > 0)
-        {
-            var relatedComponents = await LoadContinuitiesAsync(anchorIds, cancellationToken);
-            distinctCandidates = distinctCandidates
-                .Concat(relatedComponents.Values.SelectMany(component => component.Titles.Values))
-                .DistinctBy(title => title.Id)
-                .Take(50)
-                .ToList();
+                return [];
+            }
+
+            var result = new List<SplitSeasonRange>();
+            foreach (var title in season)
+            {
+                var end = start + title.EpisodeCount!.Value - 1;
+                if (end >= first && start <= last && end <= int.MaxValue)
+                {
+                    result.Add(new(title.Id, (int)start, (int)end));
+                }
+                if (end >= last)
+                {
+                    return result;
+                }
+                start = end + 1;
+            }
+            return [];
         }
-        return await ScoreTitleCandidatesAsync(
-            observation,
-            coordinates,
-            distinctCandidates,
-            queryTitles,
-            MediaObservationCandidateSources.CatalogTitleSearch,
-            cancellationToken);
     }
 
-    private async Task<List<MediaObservationCandidate>> ScoreTitleCandidatesAsync(
+    private static bool IsRegularCatalogEpisode(string provider, MediaObservationEpisode episode) =>
+        episode.EpisodeNumber > 0
+        && MediaDestinationUrlPolicy.TryNormalizePath(provider, episode.ProviderUrl,
+            MediaProviderSeasonMappingService.NormalizeId(episode.ProviderEpisodeId), out _)
+        && !Regex.IsMatch(episode.EpisodeTitle ?? string.Empty, @"\brecap\b|\b(?:episode|ep|e)[\s_-]*\d+\.\d+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static HashSet<int> GetSplitPartNumbers(MediaTitle title, IReadOnlySet<string> seasonAliases) =>
+        GetNormalizedTitles(title).Select(ReadSplitPart)
+            .Where(part => part.HasValue && seasonAliases.Contains(part.Value.Season))
+            .Select(part => part!.Value.Number)
+            .ToHashSet();
+
+    private static (string Season, int Number)? ReadSplitPart(string normalizedTitle) =>
+        MediaTitleAlias.ReadSeasonPart(normalizedTitle);
+
+    private static List<MediaObservationCandidate> ScoreTitleCandidates(
         MediaObservation observation,
         ProviderEpisodeCoordinates coordinates,
         IEnumerable<MediaTitle> titles,
         IReadOnlyList<string> queryTitles,
         string source,
-        CancellationToken cancellationToken)
+        IReadOnlyDictionary<Guid, ContinuityComponent> continuities)
     {
         var result = new List<MediaObservationCandidate>();
         var candidateTitles = titles.DistinctBy(title => title.Id).ToList();
@@ -605,15 +855,6 @@ public class MediaObservationMatchingService(
                 catalogEvidence))
             .Select(title => title.Id)
             .ToHashSet();
-        var candidateOffsets = await FindCandidateEpisodeOffsetsAsync(
-            observation.UserId,
-            candidateTitles.Select(title => title.Id).ToList(),
-            catalogEvidence,
-            cancellationToken);
-        var ambiguousContinuityTitleIds = candidateOffsets
-            .Where(item => item.Value.IsAmbiguous)
-            .Select(item => item.Key)
-            .ToHashSet();
         foreach (var title in candidateTitles)
         {
             if (!IsCompatibleWithObservationSource(observation, title))
@@ -621,9 +862,11 @@ public class MediaObservationMatchingService(
                 continue;
             }
 
+            var offsetEvidence = continuities.TryGetValue(title.Id, out var component)
+                ? GetCandidateEpisodeOffset(component, title.Id, catalogEvidence)
+                : null;
             if (catalogEvidence?.HighestEpisodeNumber is > 0
-                && title.EpisodeCount is > 0
-                && !candidateOffsets.ContainsKey(title.Id))
+                && title.EpisodeCount is > 0 && offsetEvidence is null)
             {
                 continue;
             }
@@ -643,14 +886,13 @@ public class MediaObservationMatchingService(
             }
 
             if (catalogEvidence?.HighestEpisodeNumber is > 0
-                && candidateOffsets.TryGetValue(title.Id, out var offsetEvidence)
-                && offsetEvidence.EpisodeOffset < 0
+                && offsetEvidence is { EpisodeOffset: < 0 }
                 && score >= LowConfidenceThreshold)
             {
                 score = Math.Max(score, Math.Min(0.94m, score + 0.45m));
             }
 
-            if (ambiguousContinuityTitleIds.Contains(title.Id)
+            if (offsetEvidence?.IsAmbiguous == true
                 && !hasStrongSeasonTitleEvidence)
             {
                 // Title text may discover a franchise candidate, but it cannot
@@ -693,7 +935,7 @@ public class MediaObservationMatchingService(
                 Title = title.CanonicalTitle,
                 MediaKind = title.MediaKind,
                 Score = score,
-                Explanation = candidateOffsets.TryGetValue(title.Id, out var episodeEvidence)
+                Explanation = offsetEvidence is { } episodeEvidence
                     ? $"Title and episode-range evidence ({source}, offset {episodeEvidence.EpisodeOffset}): {score:P0}"
                     : $"Title similarity ({source}): {score:P0}",
                 CreatedAt = DateTimeOffset.UtcNow
@@ -737,113 +979,45 @@ public class MediaObservationMatchingService(
             : null;
     }
 
-    private async Task<int?> InferCumulativeEpisodeOffsetAsync(
-        MediaObservation observation,
-        ProviderEpisodeCoordinates coordinates,
-        Guid matchedMediaTitleId,
-        CancellationToken cancellationToken)
+    private static CandidateOffsetEvidence? GetCandidateEpisodeOffset(
+        ContinuityComponent continuity, Guid candidateId, CatalogEvidence? evidence)
     {
-        var evidence = ReadEpisodeEvidence(observation, coordinates);
-        if (evidence?.LowestEpisodeNumber is not > 0
-            || evidence.HighestEpisodeNumber is not > 0)
+        if (evidence?.LowestEpisodeNumber is not > 0 || evidence.HighestEpisodeNumber is not > 0
+            || !continuity.Titles.TryGetValue(candidateId, out var title) || title.EpisodeCount is not > 0)
         {
             return null;
         }
 
-        var continuity = await LoadContinuityAsync([matchedMediaTitleId], cancellationToken);
-        if (!continuity.IsComplete
-            || !continuity.OrderedTitleIds.Contains(matchedMediaTitleId)
-            || !continuity.Titles.TryGetValue(matchedMediaTitleId, out var matchedTitle)
-            || matchedTitle.EpisodeCount is not > 0)
+        var directFits = evidence.HighestEpisodeNumber.Value <= title.EpisodeCount.Value;
+        var offset = directFits ? 0 : TryGetCumulativeOffset(continuity, candidateId, evidence);
+        if (offset is null)
         {
             return null;
         }
 
-        var matchedIndex = continuity.OrderedTitleIds.ToList().IndexOf(matchedMediaTitleId);
-        var previousEpisodeCounts = continuity.OrderedTitleIds
-            .Take(matchedIndex)
-            .Select(titleId => continuity.Titles[titleId].EpisodeCount)
-            .ToList();
-        if (previousEpisodeCounts.Any(count => count is not > 0))
-        {
-            return null;
-        }
-
-        var precedingEpisodeCount = previousEpisodeCounts.Sum(count => count!.Value);
-        var targetEpisodeCount = matchedTitle.EpisodeCount.Value;
-        if (evidence.HighestEpisodeNumber <= targetEpisodeCount)
-        {
-            return 0;
-        }
-
-        var localLowest = evidence.LowestEpisodeNumber.Value - precedingEpisodeCount;
-        var localHighest = evidence.HighestEpisodeNumber.Value - precedingEpisodeCount;
-        return localLowest > 0 && localHighest <= targetEpisodeCount
-            ? -precedingEpisodeCount
-            : null;
-    }
-
-    private async Task<Dictionary<Guid, CandidateOffsetEvidence>> FindCandidateEpisodeOffsetsAsync(
-        int userId,
-        IReadOnlyCollection<Guid> candidateTitleIds,
-        CatalogEvidence? evidence,
-        CancellationToken cancellationToken)
-    {
-        var result = new Dictionary<Guid, CandidateOffsetEvidence>();
-        if (evidence?.LowestEpisodeNumber is not > 0
-            || evidence.HighestEpisodeNumber is not > 0
-            || candidateTitleIds.Count == 0)
-        {
-            return result;
-        }
-
-        await QueueMissingRelationGraphsAsync(userId, candidateTitleIds, cancellationToken);
-        var continuities = await LoadContinuitiesAsync(candidateTitleIds, cancellationToken);
-        foreach (var candidateId in candidateTitleIds)
-        {
-            if (!continuities.TryGetValue(candidateId, out var continuity)
-                || !continuity.Titles.TryGetValue(candidateId, out var title)
-                || title.EpisodeCount is not > 0)
-            {
-                continue;
-            }
-
-            var directFits = evidence.LowestEpisodeNumber.Value > 0
-                && evidence.HighestEpisodeNumber.Value <= title.EpisodeCount.Value;
-            var offset = directFits
-                ? 0
-                : TryGetCumulativeOffset(continuity, candidateId, evidence);
-            if (offset is null)
-            {
-                continue;
-            }
-
-            var viableInComponent = continuity.Titles.Keys.Count(titleId =>
-                continuity.Titles[titleId].EpisodeCount is > 0
-                && evidence.HighestEpisodeNumber.Value <= continuity.Titles[titleId].EpisodeCount!.Value);
-            result[candidateId] = new CandidateOffsetEvidence(
-                offset.Value,
-                !continuity.IsComplete || (directFits && viableInComponent > 1));
-        }
-
-        return result;
+        var multipleViableTitles = continuity.Titles.Values.Count(item =>
+            item.EpisodeCount is > 0 && evidence.HighestEpisodeNumber.Value <= item.EpisodeCount.Value) > 1;
+        return new(offset.Value, !continuity.IsComplete || (directFits && multipleViableTitles));
     }
 
     private async Task QueueMissingRelationGraphsAsync(
         int userId,
         IReadOnlyCollection<Guid> mediaTitleIds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? repairAnchor = null)
     {
         var missingLinks = await _dbContext.MediaProviderLinks
             .AsNoTracking()
             .Where(link => mediaTitleIds.Contains(link.MediaTitleId)
                 && link.Provider == "anilist"
-                && link.RelationsLastVerifiedAt == null)
-            .Select(link => link.ExternalId)
+                && (link.RelationsLastVerifiedAt == null || link.MediaTitleId == repairAnchor))
+            .Select(link => new { link.ExternalId, link.MediaTitleId, link.RelationsSnapshotId })
             .ToListAsync(cancellationToken);
-        foreach (var providerMediaId in missingLinks)
+        foreach (var link in missingLinks)
         {
-            _relationGraphRefreshQueue.Enqueue(userId, "anilist", providerMediaId);
+            _relationGraphRefreshQueue.Enqueue(userId, "anilist", link.ExternalId,
+                repairSnapshot: link.MediaTitleId == repairAnchor,
+                expectedSnapshotId: link.RelationsSnapshotId);
         }
     }
 
@@ -865,7 +1039,8 @@ public class MediaObservationMatchingService(
 
         var precedingCounts = continuity.OrderedTitleIds
             .Take(index)
-            .Select(titleId => continuity.Titles[titleId].EpisodeCount)
+            .Select(titleId => continuity.Titles[titleId]).Where(IsTvAnime)
+            .Select(title => title.EpisodeCount)
             .ToList();
         if (precedingCounts.Any(count => count is not > 0))
         {
@@ -879,21 +1054,12 @@ public class MediaObservationMatchingService(
         return localLowest > 0 && localHighest <= candidateCount ? -precedingCount : null;
     }
 
-    private async Task<ContinuityComponent> LoadContinuityAsync(
-        IReadOnlyCollection<Guid> seedTitleIds,
-        CancellationToken cancellationToken)
-    {
-        var components = await LoadContinuitiesAsync(seedTitleIds, cancellationToken);
-        return seedTitleIds.Select(id => components.GetValueOrDefault(id)).FirstOrDefault(component => component is not null)
-            ?? new ContinuityComponent([], new Dictionary<Guid, MediaTitle>(), false);
-    }
-
     private async Task<Dictionary<Guid, ContinuityComponent>> LoadContinuitiesAsync(
         IReadOnlyCollection<Guid> seedTitleIds,
         CancellationToken cancellationToken)
     {
-        var maxTitles = Math.Min(100, Math.Max(50, seedTitleIds.Count + 50));
-        var titleIds = seedTitleIds.Take(maxTitles).ToHashSet();
+        var maxTitles = seedTitleIds.Count + 50;
+        var titleIds = seedTitleIds.ToHashSet();
         var frontier = titleIds.ToHashSet();
         var relationsById = new Dictionary<Guid, MediaTitleRelation>();
 
@@ -939,9 +1105,11 @@ public class MediaObservationMatchingService(
             })
             .ToListAsync(cancellationToken);
         var linkedTitleIds = aniListLinks.Select(link => link.MediaTitleId).ToHashSet();
-        var edges = relationsById.Values
-            .Where(relation => IsTvAnime(titles.GetValueOrDefault(relation.MediaTitleId))
-                && IsTvAnime(titles.GetValueOrDefault(relation.RelatedMediaTitleId)))
+        var selectedRelations = relationsById.Values
+            .Where(relation => IsContinuityTitle(titles.GetValueOrDefault(relation.MediaTitleId))
+                && IsContinuityTitle(titles.GetValueOrDefault(relation.RelatedMediaTitleId)))
+            .ToList();
+        var edges = selectedRelations
             .Select(relation => relation.RelationType == MediaRelationTypes.Prequel
                 ? (Earlier: relation.RelatedMediaTitleId, Later: relation.MediaTitleId)
                 : (Earlier: relation.MediaTitleId, Later: relation.RelatedMediaTitleId))
@@ -972,22 +1140,35 @@ public class MediaObservationMatchingService(
             var componentTitles = titles
                 .Where(item => componentIds.Contains(item.Key))
                 .ToDictionary(item => item.Key, item => item.Value);
-            var componentSnapshotIds = aniListLinks
-                .Where(link => componentIds.Contains(link.MediaTitleId)
-                    && link.RelationsLastVerifiedAt is not null
-                    && link.RelationsSnapshotId is not null)
+            var componentLinks = aniListLinks.Where(link => componentIds.Contains(link.MediaTitleId)).ToList();
+            var componentSnapshotIds = componentLinks
+                .Where(link => link.RelationsLastVerifiedAt is not null && link.RelationsSnapshotId is not null)
                 .Select(link => link.RelationsSnapshotId!.Value)
                 .Distinct()
                 .ToList();
             var sourcesShareSnapshot = componentSnapshotIds.Count == 1
                 && componentIds.All(id => !linkedTitleIds.Contains(id)
-                    || aniListLinks.Any(link => link.MediaTitleId == id
+                    || componentLinks.Any(link => link.MediaTitleId == id
                         && link.RelationsSnapshotId == componentSnapshotIds[0]));
+            var linksByTitle = componentLinks.ToLookup(link => link.MediaTitleId);
+            var hasAllLinks = componentLinks.Count == componentIds.Count
+                && componentIds.All(id => linksByTitle[id].Count() == 1)
+                && componentLinks.All(link => link.RelationsLastVerifiedAt is not null);
+            var edgesMatchSnapshot = hasAllLinks && selectedRelations
+                .Where(relation => componentIds.Contains(relation.MediaTitleId))
+                .All(relation => relation.LastVerifiedAt == linksByTitle[relation.MediaTitleId].Single().RelationsLastVerifiedAt);
+            var verified = sourcesShareSnapshot && edgesMatchSnapshot && titleIds.Count < maxTitles;
+            var usesBridge = componentEdges.Count > 0 && componentTitles.Values.Any(title => !IsTvAnime(title));
             var component = BuildContinuityComponent(
                 componentIds,
                 componentEdges,
                 componentTitles,
-                titleIds.Count < maxTitles && sourcesShareSnapshot);
+                titleIds.Count < maxTitles && sourcesShareSnapshot && (!usesBridge || verified));
+            component = component with
+            {
+                IsVerified = component.IsComplete && verified,
+                NeedsSnapshotRefresh = hasAllLinks && (!sourcesShareSnapshot || !edgesMatchSnapshot)
+            };
             foreach (var id in componentIds)
             {
                 result[id] = component;
@@ -1046,6 +1227,11 @@ public class MediaObservationMatchingService(
         => title is not null
             && string.Equals(title.MediaKind, MediaKinds.Anime, StringComparison.Ordinal)
             && string.Equals(title.Format, "TV", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMovie(MediaTitle? title) =>
+        title?.MediaKind == MediaKinds.Movie || string.Equals(title?.Format, MediaFormats.Movie, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsContinuityTitle(MediaTitle? title) => title?.MediaKind == MediaKinds.Anime && !IsMovie(title);
 
     private static void AddTitle(List<string> titles, string? title)
     {
@@ -1285,28 +1471,7 @@ public class MediaObservationMatchingService(
         return union == 0 ? 0m : (decimal)intersection / union;
     }
 
-    private static string NormalizeTitle(string title)
-    {
-        if (string.IsNullOrWhiteSpace(title))
-        {
-            return string.Empty;
-        }
-
-        // Lowercase, collapse whitespace, strip punctuation commonly used in
-        // anime/manga titles to improve matching across romanization variants.
-        var chars = title.ToLowerInvariant()
-            .Replace(":", " ", StringComparison.Ordinal)
-            .Replace(".", " ", StringComparison.Ordinal)
-            .Replace("-", " ", StringComparison.Ordinal)
-            .Replace("—", " ", StringComparison.Ordinal)
-            .Replace("–", " ", StringComparison.Ordinal)
-            .Replace("'", string.Empty, StringComparison.Ordinal)
-            .Replace("’", string.Empty, StringComparison.Ordinal)
-            .Replace("‘", string.Empty, StringComparison.Ordinal)
-            .Replace("\"", string.Empty, StringComparison.Ordinal);
-
-        return string.Join(' ', chars.Split(' ', StringSplitOptions.RemoveEmptyEntries));
-    }
+    private static string NormalizeTitle(string title) => MediaTitleAlias.Normalize(title);
 
     private static IEnumerable<MediaObservationCandidate> MergeCandidates(
         IEnumerable<MediaObservationCandidate> independent, IEnumerable<MediaObservationCandidate> library)
@@ -1373,8 +1538,16 @@ public class MediaObservationMatchingService(
 
     private sealed record CandidateOffsetEvidence(int EpisodeOffset, bool IsAmbiguous);
 
+    private sealed record CandidateEvaluation(
+        List<MediaObservationCandidate> Candidates,
+        List<MediaTitle> LibraryTitles,
+        Dictionary<Guid, ContinuityComponent> Continuities,
+        IReadOnlyList<SplitSeasonRange>? SeasonRanges);
+
     private sealed record ContinuityComponent(
         IReadOnlyList<Guid> OrderedTitleIds,
         IReadOnlyDictionary<Guid, MediaTitle> Titles,
-        bool IsComplete);
+        bool IsComplete,
+        bool IsVerified = false,
+        bool NeedsSnapshotRefresh = false);
 }

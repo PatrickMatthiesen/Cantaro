@@ -513,6 +513,287 @@ public sealed class MediaProviderSeasonMappingService(
         }, cancellationToken);
     }
 
+    internal Task<bool> EstablishSplitSeasonAsync(MediaObservation observation, ProviderEpisodeCoordinates coordinates,
+        IReadOnlyList<SplitSeasonRange> ranges, CancellationToken cancellationToken) => WithWriteAsync(async () =>
+    {
+        var provider = observation.SiteIdentifier;
+        var observed = GetObservedCoordinates(observation);
+        if (!IsSupported(provider) || !observation.IsCatalogObservation || ranges.Count < 2
+            || observation.Episodes.Count > MediaCatalogObservationLimits.MaximumEpisodesPerObservation
+            || coordinates.SeriesId is not { } series || coordinates.SeasonId is not { } seasonId
+            || observed.SeasonId != seasonId
+            || MediaDestinationUrlPolicy.BuildSeriesUrl(provider, series) is null
+            || !MatchesSplitSeason(observed, coordinates))
+        {
+            return false;
+        }
+
+        var key = SeasonKey(seasonId, null)!;
+        var submitted = new Dictionary<string, int>();
+        foreach (var episode in observation.Episodes)
+        {
+            var id = NormalizeId(episode.ProviderEpisodeId);
+            if (id is null || episode.EpisodeNumber <= 0
+                || !MediaDestinationUrlPolicy.TryNormalizePath(provider, episode.ProviderUrl, id, out _)
+                || (submitted.TryGetValue(id, out var number) && number != episode.EpisodeNumber))
+            {
+                return false;
+            }
+            submitted[id] = episode.EpisodeNumber;
+        }
+
+        var ordered = ranges.OrderBy(range => range.Start).ToArray();
+        var submittedNumbers = submitted.Values.ToHashSet();
+        if (ordered.Any(range => range.Start <= 0 || range.End < range.Start)
+            || ordered.Zip(ordered.Skip(1)).Any(pair => pair.First.End >= pair.Second.Start)
+            || ordered.Sum(range => (long)range.End - range.Start + 1) != submittedNumbers.Count)
+        {
+            return false;
+        }
+
+        var planned = ordered.SelectMany(range => Enumerable.Range(range.Start, range.End - range.Start + 1)
+                .Select(number => (Number: number, Range: range)))
+            .ToDictionary(item => item.Number, item => item.Range);
+        if (!submittedNumbers.SetEquals(planned.Keys))
+        {
+            return false;
+        }
+
+        var titleIds = ordered.Select(range => range.MediaTitleId).Distinct().ToArray();
+        var titles = await dbContext.MediaTitles.AsNoTracking().Where(title => titleIds.Contains(title.Id))
+            .ToDictionaryAsync(title => title.Id, cancellationToken);
+        if (ordered.Any(range => !titles.TryGetValue(range.MediaTitleId, out var title)
+                || !IsCompatibleTarget(title, numbered: true)
+                || !MediaObservationMatchingService.IsCanonicalEpisodeNumber(title, (long)range.End + range.Offset)))
+        {
+            return false;
+        }
+
+        var ids = submitted.Keys.ToArray();
+        var episodes = await dbContext.MediaProviderEpisodes.AsNoTracking()
+            .Where(row => row.Provider == provider && ids.Contains(row.ProviderEpisodeId))
+            .ToListAsync(cancellationToken);
+        if (episodes.Count != submitted.Count || episodes.Any(row =>
+                row.ProviderEpisodeNumber != submitted[row.ProviderEpisodeId]
+                || !MatchesSplitSeason(Coordinates(row), coordinates)))
+        {
+            return false;
+        }
+
+        var effective = await GetEffectiveCoordinatesAsync(provider, episodes, cancellationToken);
+        if (effective.Values.Any(value => value.SeasonId != seasonId || !MatchesSplitSeason(value, coordinates)))
+        {
+            return false;
+        }
+
+        var seasonRows = dbContext.MediaProviderSeasonMappings.Where(row => row.Provider == provider && row.ProviderSeriesId == series);
+        var existing = await seasonRows.AsNoTracking().Include(row => row.MediaTitle).ToListAsync(cancellationToken);
+        // Compare evidence at the same precision PostgreSQL uses to store it.
+        var evidenceTicks = observation.ObservedAt.UtcTicks;
+        var observedAt = new DateTimeOffset(evidenceTicks - evidenceTicks % TimeSpan.TicksPerMicrosecond, TimeSpan.Zero);
+        var seasonNumbers = effective.Values.Select(value => value.SeasonNumber).Append(coordinates.SeasonNumber)
+            .Where(number => number is > 0).ToHashSet();
+        var removeIds = new HashSet<Guid>();
+        var refreshIds = new List<Guid>();
+        foreach (var row in existing.Where(row => IsCompatibleSeasonTarget(row)
+                     && (row.ProviderSeasonKey == key
+                         || (row.ProviderSeasonId is null && seasonNumbers.Contains(row.ProviderSeasonNumber)))))
+        {
+            var (start, end) = GetEffectiveBounds(row);
+            var overlap = planned.Where(item => item.Key >= start && item.Key <= end).ToArray();
+            if (overlap.Length == 0)
+            {
+                continue;
+            }
+
+            var canReplace = row.MappingSource == MediaProviderSeasonMappingSources.Automatic
+                && row.ProviderSeasonId == seasonId && row.ProviderSeasonKey == key
+                && (row.ProviderSeasonNumber is null || row.ProviderSeasonNumber == coordinates.SeasonNumber)
+                && overlap.Length == end - start + 1 && !(row.LastObservedAt >= observedAt);
+            if (overlap.All(item => MatchesSplitRange(row, item.Value)))
+            {
+                if (canReplace)
+                {
+                    refreshIds.Add(row.Id);
+                }
+                continue;
+            }
+
+            if (!canReplace)
+            {
+                return false;
+            }
+            removeIds.Add(row.Id);
+        }
+
+        var retained = existing.Where(row => !removeIds.Contains(row.Id)).ToList();
+        var coordinatesByNumber = submitted.ToLookup(item => item.Value, item => effective[item.Key]);
+        var inserts = new List<MediaProviderSeasonMapping>();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var range in ordered)
+        {
+            MediaProviderSeasonMapping? pending = null;
+            foreach (var number in Enumerable.Range(range.Start, range.End - range.Start + 1))
+            {
+                if (coordinatesByNumber[number].All(value => MatchesSplitRange(SelectSplitSeason(retained, value), range)))
+                {
+                    pending = null;
+                    continue;
+                }
+
+                if (pending is null)
+                {
+                    pending = new MediaProviderSeasonMapping
+                    {
+                        Id = Guid.NewGuid(), Provider = provider, ProviderSeriesId = series,
+                        ProviderSeasonId = seasonId, ProviderSeasonKey = key,
+                        ProviderSeasonNumber = coordinates.SeasonNumber, NormalizedSeasonTitle = coordinates.SeasonTitle,
+                        ProviderEpisodeStart = number, MediaTitleId = range.MediaTitleId, MediaTitle = titles[range.MediaTitleId],
+                        EpisodeOffset = range.Offset, MappingSource = MediaProviderSeasonMappingSources.Automatic,
+                        Confidence = 1m, FirstSeenAt = now, LastVerifiedAt = now, LastObservedAt = observedAt
+                    };
+                    inserts.Add(pending);
+                }
+                pending.ProviderEpisodeEnd = number;
+            }
+        }
+
+        if (inserts.Any(insert => retained.Any(row => row.ProviderSeasonKey == key
+                && row.ProviderEpisodeStart == insert.ProviderEpisodeStart && row.ProviderEpisodeEnd == insert.ProviderEpisodeEnd)))
+        {
+            return false;
+        }
+
+        var proposed = retained.Concat(inserts).ToList();
+        if (submitted.Any(item => !MatchesSplitRange(
+                SelectSplitSeason(proposed, effective[item.Key]), planned[item.Value]))
+            || await HasConflictingSplitDirectMappingsAsync(provider, series, seasonId, planned, proposed,
+                observedAt, cancellationToken))
+        {
+            return false;
+        }
+
+        if (removeIds.Count == 0 && inserts.Count == 0 && refreshIds.Count == 0)
+        {
+            return await ResolvesExpectedAsync();
+        }
+
+        if (dbContext.Database.CurrentTransaction is not { SupportsSavepoints: true } transaction)
+        {
+            return false;
+        }
+
+        var savepoint = "split_season_" + Guid.NewGuid().ToString("N");
+        await transaction.CreateSavepointAsync(savepoint, cancellationToken);
+        bool valid;
+        try
+        {
+            if (removeIds.Count > 0)
+            {
+                await seasonRows.Where(row => removeIds.Contains(row.Id)).ExecuteDeleteAsync(cancellationToken);
+            }
+            if (refreshIds.Count > 0)
+            {
+                await seasonRows.Where(row => refreshIds.Contains(row.Id)).ExecuteUpdateAsync(setters => setters
+                    .SetProperty(row => row.LastObservedAt, observedAt)
+                    .SetProperty(row => row.LastVerifiedAt, now), cancellationToken);
+            }
+            foreach (var row in inserts)
+            {
+                await InsertSeasonAsync(row, cancellationToken);
+            }
+
+            valid = await ResolvesExpectedAsync();
+        }
+        catch
+        {
+            await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+            await transaction.ReleaseSavepointAsync(savepoint, CancellationToken.None);
+            throw;
+        }
+
+        if (!valid)
+        {
+            await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+        }
+        await transaction.ReleaseSavepointAsync(savepoint, CancellationToken.None);
+        return valid;
+
+        async Task<bool> ResolvesExpectedAsync()
+        {
+            var resolved = await ResolveMappedEpisodesAsync(dbContext, episodes, cancellationToken);
+            return resolved.Count == submitted.Count && resolved.All(episode =>
+            {
+                var number = submitted[episode.Episode.ProviderEpisodeId];
+                var range = planned[number];
+                return episode.MediaTitleId == range.MediaTitleId && episode.EpisodeNumber == number + range.Offset;
+            });
+        }
+    }, cancellationToken);
+
+    private async Task<bool> HasConflictingSplitDirectMappingsAsync(string provider, string series, string seasonId,
+        IReadOnlyDictionary<int, SplitSeasonRange> planned, List<MediaProviderSeasonMapping> proposed,
+        DateTimeOffset observedAt, CancellationToken cancellationToken)
+    {
+        var raw = dbContext.MediaProviderEpisodes.AsNoTracking().Where(row => row.Provider == provider);
+        var keys = raw.Where(row => row.ProviderSeriesId == series && row.ContentKey != null).Select(row => row.ContentKey);
+        var candidates = await raw.Where(row => row.ProviderSeriesId == series || (row.ProviderSeriesId == null
+                    && row.ContentKey != null && keys.Contains(row.ContentKey)))
+            .Join(dbContext.MediaProviderEpisodeMappings.AsNoTracking().Where(row => row.Provider == provider
+                    && (row.MappingSource == MediaProviderSeasonMappingSources.Manual || row.LastObservedAt != null)),
+                episode => episode.ProviderEpisodeId, direct => direct.ProviderEpisodeId, (episode, direct) => new { episode, direct })
+            .Select(item => new { item.episode, item.direct, item.direct.MediaTitle })
+            .ToListAsync(cancellationToken);
+        var protectedMappings = candidates.Where(item => item.direct.MappingSource == MediaProviderSeasonMappingSources.Manual
+            || item.direct.LastObservedAt >= observedAt).ToList();
+        if (protectedMappings.Count == 0)
+        {
+            return false;
+        }
+        var knownSeasons = await raw.Where(row => row.ProviderSeriesId == series
+                && (row.ProviderSeasonId != null || row.ProviderSeasonNumber > 0))
+            .Select(row => new ObservedSeason(row.ProviderSeasonId, row.ProviderSeasonNumber))
+            .Distinct().ToListAsync(cancellationToken);
+        var allowFallback = !HasMultipleObservedSeasons(knownSeasons);
+        var effective = await GetEffectiveCoordinatesAsync(provider,
+            protectedMappings.Select(item => item.episode).ToList(), cancellationToken);
+        foreach (var item in protectedMappings)
+        {
+            item.direct.MediaTitle = item.MediaTitle;
+            var coordinates = effective[item.episode.ProviderEpisodeId];
+            if (coordinates.SeriesId != series || coordinates.EpisodeNumber is not { } number
+                || (coordinates.SeasonId is not null && coordinates.SeasonId != seasonId)
+                || !planned.TryGetValue(number, out var range)
+                || GetCompatibleDirectMapping(item.direct) is not { } direct)
+            {
+                continue;
+            }
+
+            if ((direct.MediaTitleId != range.MediaTitleId || direct.CanonicalEpisodeNumber != number + range.Offset)
+                && SelectSplitSeason(proposed, coordinates, allowFallback) is { } season
+                && (season.ProviderSeasonId is null || season.ProviderSeasonId == seasonId)
+                && MatchesSplitRange(season, range))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool MatchesSplitSeason(ProviderEpisodeCoordinates candidate, ProviderEpisodeCoordinates scope) =>
+        candidate.SeriesId == scope.SeriesId && !candidate.ConflictsWithContainer(scope)
+        && (candidate.SeasonId == scope.SeasonId
+            || (scope.SeasonNumber is > 0 && candidate.SeasonNumber == scope.SeasonNumber));
+
+    private static bool MatchesSplitRange(MediaProviderSeasonMapping? row, SplitSeasonRange range) =>
+        row is not null && row.MediaTitleId == range.MediaTitleId && row.EpisodeOffset == range.Offset;
+
+    private static MediaProviderSeasonMapping? SelectSplitSeason(
+        IEnumerable<MediaProviderSeasonMapping> rows, ProviderEpisodeCoordinates coordinates,
+        bool allowSingleSeasonFallback = false) =>
+        SelectSeason(rows, coordinates, allowSingleSeasonFallback,
+            row => CanonicalNumber(row, coordinates.EpisodeNumber).HasValue);
+
     private Task<int> InsertSeasonAsync(MediaProviderSeasonMapping row, CancellationToken cancellationToken) =>
         dbContext.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "MediaProviderSeasonMappings"
@@ -530,9 +811,7 @@ public sealed class MediaProviderSeasonMappingService(
         CancellationToken cancellationToken)
     {
         var query = dbContext.MediaProviderSeasonMappings.Where(mapping => mapping.Id == row.Id);
-        var maximum = row.MediaTitle?.EpisodeCount is > 0 ? row.MediaTitle.EpisodeCount.Value : int.MaxValue;
-        var effectiveStart = Math.Max(row.ProviderEpisodeStart ?? 1, 1L - row.EpisodeOffset);
-        var effectiveEnd = Math.Min(row.ProviderEpisodeEnd ?? int.MaxValue, (long)maximum - row.EpisodeOffset);
+        var (effectiveStart, effectiveEnd) = GetEffectiveBounds(row);
         var leftEnd = Math.Min(effectiveEnd, (long)manualStart - 1);
         var rightStart = Math.Max(effectiveStart, (long)manualEnd + 1);
         var keepLeft = effectiveStart <= leftEnd;
@@ -562,6 +841,13 @@ public sealed class MediaProviderSeasonMappingService(
         {
             await query.ExecuteDeleteAsync(cancellationToken);
         }
+    }
+
+    private static (long Start, long End) GetEffectiveBounds(MediaProviderSeasonMapping row)
+    {
+        var maximum = row.MediaTitle?.EpisodeCount is > 0 ? row.MediaTitle.EpisodeCount.Value : int.MaxValue;
+        return (Math.Max(row.ProviderEpisodeStart ?? 1, 1L - row.EpisodeOffset),
+            Math.Min(row.ProviderEpisodeEnd ?? int.MaxValue, (long)maximum - row.EpisodeOffset));
     }
 
     private async Task<(MediaProviderSeasonMapping? Existing, List<(Guid Id, int End)> Narrowings,
@@ -814,13 +1100,13 @@ public sealed class MediaProviderSeasonMappingService(
             var direct = GetCompatibleDirectMapping(allDirects.GetValueOrDefault(episode.ProviderEpisodeId));
             if (WinsOverSeason(direct, season is not null))
             {
-                result.Add(new(direct!.MediaTitleId, direct.CanonicalEpisodeNumber, episode));
+                result.Add(new(direct!.MediaTitleId, direct.CanonicalEpisodeNumber, episode, direct.MappingSource));
                 continue;
             }
 
             if (season is not null)
             {
-                result.Add(new(season.Mapping.MediaTitleId, season.EpisodeNumber, episode));
+                result.Add(new(season.Mapping.MediaTitleId, season.EpisodeNumber, episode, season.Mapping.MappingSource));
             }
         }
 
@@ -873,6 +1159,11 @@ public sealed class MediaProviderSeasonMappingService(
     }
 }
 
+internal sealed record SplitSeasonRange(Guid MediaTitleId, int Start, int End)
+{
+    internal int Offset => 1 - Start;
+}
+
 internal sealed record ProviderEpisodeCoordinates(
     string? SeriesId, string? SeasonId, int? SeasonNumber, int? EpisodeNumber, string? SeasonTitle)
 {
@@ -891,4 +1182,4 @@ internal sealed record ProviderEpisodeCoordinates(
 internal sealed record ProviderEpisodeResolution(
     MediaTitle Title, int? EpisodeNumber, int? EpisodeOffset, string Source, bool Direct);
 
-internal sealed record MappedProviderEpisode(Guid MediaTitleId, int? EpisodeNumber, MediaProviderEpisode Episode);
+internal sealed record MappedProviderEpisode(Guid MediaTitleId, int? EpisodeNumber, MediaProviderEpisode Episode, string MappingSource);
