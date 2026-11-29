@@ -1,4 +1,5 @@
 using Cantaro.Api.Data;
+using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -23,7 +24,7 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
 
     public ApplicationDbContext Db { get; }
 
-    public static async Task<PostgresTestSchema> CreateAsync()
+    public static async Task<PostgresTestSchema> CreateAsync(bool createTables = true)
     {
         var raw = Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES");
         if (string.IsNullOrWhiteSpace(raw)) throw new InvalidOperationException("CANTARO_TEST_POSTGRES is required.");
@@ -52,15 +53,36 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         var context = new PostgresTestSchema(adminConnectionString, schema, db);
         try
         {
-            // EnsureCreated checks for tables database-wide and can skip this
-            // private schema when another PostgreSQL fixture runs concurrently.
-            await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
+            if (createTables)
+            {
+                // CreateTables keeps otherwise independent test schemas isolated.
+                await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
+            }
             return context;
         }
         catch
         {
             await context.DisposeAsync();
             throw;
+        }
+    }
+
+    internal static async Task InsertLegacyMediaTitlesAsync(ApplicationDbContext db, params MediaTitle[] titles)
+    {
+        // A current EF model also writes aliases, which do not exist on these historical schemas.
+        foreach (var title in titles)
+        {
+            var createdAt = title.CreatedAt == default ? DateTimeOffset.UtcNow : title.CreatedAt;
+            var updatedAt = title.UpdatedAt == default ? createdAt : title.UpdatedAt;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "MediaTitles" ("Id", "CanonicalTitle", "OriginalTitle", "MediaKind", "Format", "EpisodeCount",
+                    "PrimaryProgressDimension", "ReleaseStatusDimension", "Synonyms", "IsCompletionOnly",
+                    "SupportsChapterProgress", "SupportsEpisodeProgress", "SupportsVolumeProgress", "CreatedAt", "UpdatedAt")
+                VALUES ({title.Id}, {title.CanonicalTitle}, {title.OriginalTitle}, {title.MediaKind}, {title.Format},
+                    {title.EpisodeCount}, {title.PrimaryProgressDimension}, {title.ReleaseStatusDimension},
+                    {title.Synonyms.ToArray()}, {title.IsCompletionOnly}, {title.SupportsChapterProgress},
+                    {title.SupportsEpisodeProgress}, {title.SupportsVolumeProgress}, {createdAt}, {updatedAt})
+                """);
         }
     }
 

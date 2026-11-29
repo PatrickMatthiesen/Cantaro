@@ -1286,6 +1286,7 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("CanonicalTitle")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasColumnType("text");
 
@@ -1318,6 +1319,7 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("OriginalTitle")
+                        .IsConcurrencyToken()
                         .HasColumnType("text");
 
                     b.Property<string>("PosterUrl")
@@ -1350,6 +1352,7 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("boolean");
 
                     b.PrimitiveCollection<List<string>>("Synonyms")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasColumnType("text[]");
 
@@ -1372,6 +1375,60 @@ namespace Cantaro.Api.Migrations
                     b.HasIndex("MediaKind", "CanonicalTitle");
 
                     b.ToTable("MediaTitles");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAlias", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("MediaTitleId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("NormalizedKey")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("NormalizedTitle")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .UseCollation("C");
+
+                    b.Property<string>("SeasonFamily")
+                        .HasColumnType("text")
+                        .UseCollation("C");
+
+                    b.Property<string>("SeasonFamilyKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("MediaTitleId");
+
+                    b.HasIndex("NormalizedKey");
+
+                    b.HasIndex("SeasonFamilyKey");
+
+                    b.ToTable("MediaTitleAliases");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAliasWord", b =>
+                {
+                    b.Property<string>("WordKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("MediaTitleId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("WordKey", "MediaTitleId");
+
+                    b.HasIndex("MediaTitleId");
+
+                    b.ToTable("MediaTitleAliasWords");
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.MediaTitleRelation", b =>
@@ -2930,6 +2987,26 @@ namespace Cantaro.Api.Migrations
                         .IsRequired();
 
                     b.Navigation("MediaTitle");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAlias", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.MediaTitle", "MediaTitle")
+                        .WithMany()
+                        .HasForeignKey("MediaTitleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("MediaTitle");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.MediaTitleAliasWord", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.MediaTitle", null)
+                        .WithMany()
+                        .HasForeignKey("MediaTitleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.MediaTitleRelation", b =>

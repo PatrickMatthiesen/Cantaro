@@ -220,16 +220,19 @@ public sealed class MediaCatalogCanonicalizationTests
 
         counter.Commands = 0;
         var ids = await Canonicalizer(options).CanonicalizeAsync(candidates, default);
-        // SQLite emits separate INSERT commands; only preloading reads must
-        // remain bounded independently of the number of discovered titles.
+        // SQLite emits one INSERT each for a title, provider link, alias and projected word.
+        // Preloading reads remain bounded independently of the number of titles.
         var persistenceCommands = counter.Commands;
 
         Assert.Equal(20, ids.Values.Distinct().Count());
         Assert.Equal(20, await db.MediaTitles.CountAsync());
         Assert.Equal(20, await db.MediaProviderLinks.CountAsync());
+        Assert.Equal(20, await db.MediaTitleAliases.CountAsync());
+        var aliasWordCount = await db.MediaTitleAliasWords.CountAsync();
+        Assert.Equal(40, aliasWordCount);
         Assert.Empty(await db.MediaLibraryEntries.ToListAsync());
         Assert.Empty(await db.MediaLibraryProviderBindings.ToListAsync());
-        Assert.InRange(persistenceCommands, 40, 42);
+        Assert.InRange(persistenceCommands - aliasWordCount, 60, 62);
         counter.Commands = 0;
         await Canonicalizer(options).CanonicalizeAsync(candidates, default);
         Assert.InRange(counter.Commands, 1, 2);

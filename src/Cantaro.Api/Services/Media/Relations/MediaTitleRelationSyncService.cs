@@ -11,12 +11,37 @@ public sealed class MediaTitleRelationSyncService(
     private readonly ApplicationDbContext _dbContext = dbContext;
     private readonly ILogger<MediaTitleRelationSyncService> _logger = logger;
 
+    internal sealed record RefreshRoot(Guid LinkId, Guid MediaTitleId, Guid? SnapshotId, DateTimeOffset? LastVerifiedAt);
+
+    internal Task<RefreshRoot?> FindRootAsync(
+        string providerId,
+        string providerMediaId,
+        CancellationToken cancellationToken) =>
+        _dbContext.MediaProviderLinks
+            .AsNoTracking()
+            .Where(link => link.Provider == providerId && link.ExternalId == providerMediaId)
+            .Select(link => new RefreshRoot(
+                link.Id, link.MediaTitleId, link.RelationsSnapshotId, link.RelationsLastVerifiedAt))
+            .SingleOrDefaultAsync(cancellationToken);
+
     public async Task<MediaTitleRelationSyncResult> SyncAsync(
         int userId,
         IMediaRelationGraphProvider provider,
         string providerMediaId,
         CancellationToken cancellationToken)
     {
+        var root = await FindRootAsync(provider.ProviderId, providerMediaId, cancellationToken);
+        return await SyncAsync(userId, provider, providerMediaId, root, cancellationToken);
+    }
+
+    internal async Task<MediaTitleRelationSyncResult> SyncAsync(
+        int userId,
+        IMediaRelationGraphProvider provider,
+        string providerMediaId,
+        RefreshRoot? expectedRoot,
+        CancellationToken cancellationToken)
+    {
+        var fetchStartedAt = MediaObservationLifecycleService.NormalizeObservedAt(null, DateTimeOffset.UtcNow);
         var snapshot = await provider.GetRelationGraphAsync(
             userId,
             providerMediaId,
@@ -27,10 +52,36 @@ public sealed class MediaTitleRelationSyncService(
                 $"Relation graph provider '{provider.ProviderId}' returned a '{snapshot.ProviderId}' snapshot.");
         }
 
-        return await PersistAsync(snapshot, cancellationToken);
+        return await MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, async () =>
+        {
+            var currentRoot = await FindRootAsync(provider.ProviderId, providerMediaId, cancellationToken);
+            if (currentRoot != expectedRoot)
+            {
+                return new MediaTitleRelationSyncResult();
+            }
+
+            // Persistence also updates metadata for nodes seen only as relation targets.
+            var nodeIds = snapshot.Nodes.Select(node => node.ProviderMediaId).Distinct().ToArray();
+            var verificationTimes = await _dbContext.MediaProviderLinks
+                .Where(link => link.Provider == snapshot.ProviderId && nodeIds.Contains(link.ExternalId))
+                .Select(link => new { link.LastVerifiedAt, link.RelationsLastVerifiedAt }).ToListAsync(cancellationToken);
+            if (verificationTimes.Any(link => link.LastVerifiedAt >= fetchStartedAt
+                    || link.RelationsLastVerifiedAt >= fetchStartedAt))
+            {
+                return new MediaTitleRelationSyncResult();
+            }
+
+            return await PersistSnapshotAsync(snapshot, cancellationToken);
+        }, cancellationToken);
     }
 
-    internal async Task<MediaTitleRelationSyncResult> PersistAsync(
+    internal Task<MediaTitleRelationSyncResult> PersistAsync(
+        MediaProviderRelationGraphSnapshot snapshot,
+        CancellationToken cancellationToken) =>
+        MediaProviderSeasonMappingService.WithWriteAsync(_dbContext,
+            () => PersistSnapshotAsync(snapshot, cancellationToken), cancellationToken);
+
+    private async Task<MediaTitleRelationSyncResult> PersistSnapshotAsync(
         MediaProviderRelationGraphSnapshot snapshot,
         CancellationToken cancellationToken)
     {

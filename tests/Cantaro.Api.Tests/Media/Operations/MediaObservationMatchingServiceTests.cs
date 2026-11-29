@@ -59,8 +59,8 @@ public class MediaObservationMatchingServiceTests
             UserId = 812,
             SiteIdentifier = MediaObservationSiteIdentifiers.Crunchyroll,
             ObservedUrl = "https://www.crunchyroll.com/series/EXAMPLE/example",
-            ObservedTitle = "Example",
-            SeriesTitle = "Example",
+            ObservedTitle = "Example Season",
+            SeriesTitle = "Example Season",
             Episodes = [new MediaObservationEpisode
             {
                 Id = Guid.NewGuid(),
@@ -149,6 +149,181 @@ public class MediaObservationMatchingServiceTests
 
         var topCandidate = persisted.Candidates.OrderByDescending(c => c.Score).First();
         Assert.Equal(title.Id, topCandidate.MediaTitleId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_PrefersExactAliasOverRelatedTitleWithReorderedWords()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        var exact = fixture.SeedTitle("City Hunter", MediaKinds.Anime, format: MediaFormats.Tv);
+        var reordered = fixture.SeedTitle("Hunter City", MediaKinds.Anime, format: MediaFormats.Tv);
+        fixture.SeedSequel(exact, reordered);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            "City Hunter", """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Matched, persisted.MatchStatus);
+        Assert.Equal(exact.Id, persisted.MediaTitleId);
+        var accepted = Assert.Single(persisted.Candidates, candidate => candidate.IsAccepted);
+        Assert.Equal(exact.Id, accepted.MediaTitleId);
+        Assert.Equal(accepted.Id, persisted.AcceptedCandidateId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_FindsFuzzyWatchMatchWhenOnlySeasonFamilyAliasMatches()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string observedTitle = "Very Long Title of This Anime";
+        fixture.SeedTitle($"{observedTitle} Part 2", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var fuzzy = fixture.SeedTitle($"The {observedTitle}", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            observedTitle, """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Matched, persisted.MatchStatus);
+        Assert.Equal(fuzzy.Id, persisted.MediaTitleId);
+        var accepted = Assert.Single(persisted.Candidates, candidate => candidate.IsAccepted);
+        Assert.Equal(fuzzy.Id, accepted.MediaTitleId);
+        Assert.Equal(accepted.Id, persisted.AcceptedCandidateId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_UsesFuzzyMatchWhenOnlyGeneratedSeasonAliasIsEligible()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string seriesTitle = "The Silver Lantern Guides Travelers Home";
+        fixture.SeedTitle(seriesTitle, MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        fixture.SeedTitle($"{seriesTitle} 2", MediaKinds.Anime, episodeCount: 24, format: MediaFormats.Tv);
+        var fuzzy = fixture.SeedTitle("The Silver Lantern Guides Home Travelers", MediaKinds.Anime,
+            episodeCount: 24, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, "EPISODE13",
+            seriesTitle, """
+            {"seriesTitle":"The Silver Lantern Guides Travelers Home","seasonNumber":2,
+             "providerSeriesId":"SERIES1","providerSeasonId":"SEASON2","episodeNumber":13}
+            """);
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        Assert.Equal(MediaObservationStatuses.Matched, observation.MatchStatus);
+        Assert.Equal(fuzzy.Id, observation.MediaTitleId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_DoesNotResolveExactAliasTieUsingFuzzyPrivateLibraryTitle()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        var first = fixture.SeedTitle("City Hunter", MediaKinds.Anime, format: MediaFormats.Tv);
+        var second = fixture.SeedTitle("City Hunter", MediaKinds.Anime, format: MediaFormats.Tv);
+        var reordered = fixture.SeedTitle("Hunter City", MediaKinds.Anime, format: MediaFormats.Tv);
+        fixture.SeedLibraryEntry(reordered);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            "City Hunter", """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        Assert.Equal(MediaObservationStatuses.Ambiguous, observation.MatchStatus);
+        Assert.Null(observation.MediaTitleId);
+        Assert.Equal(new[] { first.Id, second.Id }.Order(),
+            observation.Candidates.Select(candidate => candidate.MediaTitleId).Order());
+    }
+
+    [Fact]
+    public async Task ProcessObservation_LeavesFuzzyTieAmbiguousWhenCandidateOmitsLeadingSearchWords()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string observedTitle = "The Silver Lantern Guides Travelers Across Silent Mountains Beyond Hidden Rivers Under Winter Skies";
+        var titleWithoutLeadingWords = fixture.SeedTitle(
+            "The Guides Travelers Across Silent Mountains Beyond Hidden Rivers Under Winter Skies",
+            MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var titleWithoutTrailingWords = fixture.SeedTitle(
+            "The Silver Lantern Guides Travelers Across Silent Mountains Beyond Hidden Rivers Under",
+            MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            observedTitle, """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, persisted.MatchStatus);
+        Assert.Null(persisted.MediaTitleId);
+        Assert.Null(persisted.AcceptedCandidateId);
+        Assert.Equal(2, persisted.Candidates.Count);
+        Assert.Contains(persisted.Candidates, candidate => candidate.MediaTitleId == titleWithoutLeadingWords.Id);
+        Assert.Contains(persisted.Candidates, candidate => candidate.MediaTitleId == titleWithoutTrailingWords.Id);
+        Assert.All(persisted.Candidates, candidate =>
+        {
+            Assert.Equal(0.8571m, candidate.Score);
+            Assert.False(candidate.IsAccepted);
+        });
+    }
+
+    [Fact]
+    public async Task ProcessObservation_LeavesFuzzyCatalogMatchAmbiguousWhenCapOmitsAnEpisodeEligibleTie()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string observedTitle = "Very Long Title of This Anime";
+        var titleIds = Enumerable.Range(1, 51)
+            .Select(index => new Guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)index))
+            .ToArray();
+        const int firstEligibleIndex = 49;
+        for (var index = 0; index < titleIds.Length; index++)
+        {
+            fixture.SeedTitle($"{observedTitle} {index + 1}", MediaKinds.Anime,
+                episodeCount: index < firstEligibleIndex ? 12 : 13, format: MediaFormats.Tv, id: titleIds[index]);
+        }
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            observedTitle, """{"episodeNumber":13}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, persisted.MatchStatus);
+        Assert.Null(persisted.MediaTitleId);
+        Assert.Null(persisted.AcceptedCandidateId);
+        var candidate = Assert.Single(persisted.Candidates);
+        Assert.Equal(titleIds[firstEligibleIndex], candidate.MediaTitleId);
+        Assert.Equal(0.8571m, candidate.Score);
+        Assert.False(candidate.IsAccepted);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_LeavesLibraryTieAmbiguousWhenCapOmitsAnEpisodeEligibleTitle()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string titleName = "Same Series Title";
+        var episodeEligibleTitles = new List<Guid>();
+        for (var index = 1; index <= 51; index++)
+        {
+            var id = new Guid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)index);
+            var episodeCount = index < 50 ? 12 : 13;
+            var title = fixture.SeedTitle(titleName, MediaKinds.Anime, episodeCount: episodeCount,
+                format: MediaFormats.Tv, id: id);
+            fixture.SeedLibraryEntry(title);
+            if (episodeCount == 13)
+            {
+                episodeEligibleTitles.Add(id);
+            }
+        }
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, "EPISODE13",
+            titleName, """{"episodeNumber":13}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, persisted.MatchStatus);
+        Assert.Null(persisted.MediaTitleId);
+        Assert.Null(persisted.AcceptedCandidateId);
+        Assert.Equal(episodeEligibleTitles, persisted.Candidates.Select(candidate => candidate.MediaTitleId).Order());
+        Assert.All(persisted.Candidates, candidate => Assert.False(candidate.IsAccepted));
     }
 
     [Fact]
@@ -573,6 +748,46 @@ public class MediaObservationMatchingServiceTests
     // Ambiguous
     // -----------------------------------------------------------------------
 
+    [Theory]
+    [InlineData("The Great Adventure", "Great Adventure")]
+    [InlineData("Great Adventure", "The Great Adventure")]
+    [InlineData("The Rising of the Shield Hero", "The Rise of the Shield Hero")]
+    public async Task ProcessObservation_SuggestsAliasWithLeadingArticle(string catalogTitle, string observedTitle)
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        var title = fixture.SeedTitle(catalogTitle, "anime");
+        var observation = fixture.SeedObservation("crunchyroll", null, observedTitle);
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var candidate = await fixture.DbContext.MediaObservationCandidates.SingleAsync();
+        Assert.Equal(title.Id, candidate.MediaTitleId);
+        Assert.Equal(MediaObservationCandidateSources.CatalogTitleSearch, candidate.CandidateSource);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_SuggestsFuzzyCatalogTitleWhenExactTitleIsOutOfBounds()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        fixture.SeedTitle("Great Adventure", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var fuzzy = fixture.SeedTitle("The Great Adventure", MediaKinds.Anime, episodeCount: 13, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null, "Great Adventure", """
+            {
+              "seriesTitle": "Great Adventure",
+              "observedEpisodes": [{"episodeNumber": 12}, {"episodeNumber": 13}]
+            }
+            """);
+        observation.IsCatalogObservation = true;
+        await fixture.DbContext.SaveChangesAsync();
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        Assert.Equal(MediaObservationStatuses.Ambiguous, observation.MatchStatus);
+        var candidate = await fixture.DbContext.MediaObservationCandidates.AsNoTracking().SingleAsync();
+        Assert.Equal(fuzzy.Id, candidate.MediaTitleId);
+        Assert.Equal(MediaObservationCandidateSources.CatalogTitleSearch, candidate.CandidateSource);
+    }
+
     [Fact]
     public async Task ProcessObservation_ReturnsAmbiguous_WhenMultipleLowConfidenceCandidatesExist()
     {
@@ -773,11 +988,12 @@ public class MediaObservationMatchingServiceTests
             string? aniListId = null,
             IReadOnlyList<string>? synonyms = null,
             int? episodeCount = null,
-            string? format = null)
+            string? format = null,
+            Guid? id = null)
         {
             var title = new MediaTitle
             {
-                Id = Guid.NewGuid(),
+                Id = id ?? Guid.NewGuid(),
                 CanonicalTitle = canonicalTitle,
                 Synonyms = synonyms is null ? [] : [.. synonyms],
                 MediaKind = mediaKind,

@@ -1,6 +1,3 @@
-using Cantaro.Api.Data;
-using Microsoft.EntityFrameworkCore;
-
 namespace Cantaro.Api.Services;
 
 public sealed class MediaRelationGraphRefreshWorker(
@@ -94,14 +91,11 @@ public sealed class MediaRelationGraphRefreshWorker(
         CancellationToken cancellationToken)
     {
         using var scope = _serviceScopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var verifiedAt = await dbContext.MediaProviderLinks
-            .AsNoTracking()
-            .Where(link => link.Provider == workItem.ProviderId
-                && link.ExternalId == workItem.ProviderMediaId)
-            .Select(link => link.RelationsLastVerifiedAt)
-            .SingleOrDefaultAsync(cancellationToken);
-        if (verifiedAt >= DateTimeOffset.UtcNow - Freshness)
+        var syncService = scope.ServiceProvider.GetRequiredService<MediaTitleRelationSyncService>();
+        var root = await syncService.FindRootAsync(workItem.ProviderId, workItem.ProviderMediaId, cancellationToken);
+        if (root is null || (workItem.RepairSnapshot
+                ? workItem.ExpectedSnapshotId != root.SnapshotId
+                : root.LastVerifiedAt >= DateTimeOffset.UtcNow - Freshness))
         {
             return;
         }
@@ -112,11 +106,11 @@ public sealed class MediaRelationGraphRefreshWorker(
             return;
         }
 
-        var syncService = scope.ServiceProvider.GetRequiredService<MediaTitleRelationSyncService>();
         await syncService.SyncAsync(
             workItem.UserId,
             provider,
             workItem.ProviderMediaId,
+            root,
             cancellationToken);
     }
 }

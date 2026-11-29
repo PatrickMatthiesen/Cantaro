@@ -49,6 +49,7 @@ public class MediaLibraryLinkService(
     ApplicationDbContext dbContext,
     ILogger<MediaLibraryLinkService> logger)
 {
+    private const string AniListProvider = "anilist";
     private readonly ApplicationDbContext _dbContext = dbContext;
     private readonly ILogger<MediaLibraryLinkService> _logger = logger;
 
@@ -60,14 +61,18 @@ public class MediaLibraryLinkService(
         bool confirmReplacement,
         CancellationToken cancellationToken)
     {
+        var normalizedProvider = providerId.Trim().ToLowerInvariant();
         var options = (DbContextOptions<ApplicationDbContext>)_dbContext.GetService<IDbContextOptions>();
         for (var attempt = 0; ; attempt++)
         {
             await using var db = new ApplicationDbContext(options);
             try
             {
-                return await LinkProviderCoreAsync(db, userId, mediaTitleId, providerId,
-                    providerMediaId, confirmReplacement, cancellationToken);
+                Task<MediaLinkResult> LinkAsync() => LinkProviderCoreAsync(db, userId, mediaTitleId,
+                    normalizedProvider, providerMediaId, confirmReplacement, cancellationToken);
+                return await (normalizedProvider == AniListProvider
+                    ? MediaProviderSeasonMappingService.WithWriteAsync(db, LinkAsync, cancellationToken)
+                    : LinkAsync());
             }
             catch (DbUpdateException exception) when (attempt < 2
                 && MediaCatalogCanonicalizationService.IsIdentityRace(exception))
@@ -81,7 +86,7 @@ public class MediaLibraryLinkService(
         ApplicationDbContext db,
         int userId,
         Guid mediaTitleId,
-        string providerId,
+        string normalizedProvider,
         string providerMediaId,
         bool confirmReplacement,
         CancellationToken cancellationToken)
@@ -94,7 +99,6 @@ public class MediaLibraryLinkService(
             return MediaLinkResult.EntryNotFound();
         }
 
-        var normalizedProvider = providerId.Trim().ToLowerInvariant();
         var now = DateTimeOffset.UtcNow;
         var externalIdentity = await db.MediaProviderLinks
             .Include(link => link.MediaTitle)
@@ -136,6 +140,12 @@ public class MediaLibraryLinkService(
                 return MediaLinkResult.LinkInUse(currentLink.ExternalId);
             }
 
+            if (normalizedProvider == AniListProvider)
+            {
+                await InvalidateAniListRelationsAsync(db, currentLink, cancellationToken);
+                currentLink.ExternalUrl = null;
+            }
+
             currentLink.ExternalId = providerMediaId;
             currentLink.LinkSource = MediaMappingSources.UserConfirmed;
             currentLink.LinkedByUserId = userId;
@@ -168,10 +178,24 @@ public class MediaLibraryLinkService(
         return MediaLinkResult.Success();
     }
 
-    public async Task<MediaLinkResult> UnlinkProviderAsync(
+    public Task<MediaLinkResult> UnlinkProviderAsync(
         int userId,
         Guid mediaTitleId,
         string providerId,
+        CancellationToken cancellationToken)
+    {
+        var normalizedProvider = providerId.Trim().ToLowerInvariant();
+        Task<MediaLinkResult> UnlinkAsync() =>
+            UnlinkProviderCoreAsync(userId, mediaTitleId, normalizedProvider, cancellationToken);
+        return normalizedProvider == AniListProvider
+            ? MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, UnlinkAsync, cancellationToken)
+            : UnlinkAsync();
+    }
+
+    private async Task<MediaLinkResult> UnlinkProviderCoreAsync(
+        int userId,
+        Guid mediaTitleId,
+        string normalizedProvider,
         CancellationToken cancellationToken)
     {
         var canEdit = await _dbContext.MediaLibraryEntries
@@ -182,7 +206,6 @@ public class MediaLibraryLinkService(
             return MediaLinkResult.EntryNotFound();
         }
 
-        var normalizedProvider = providerId.Trim().ToLowerInvariant();
         var link = await _dbContext.MediaProviderLinks
             .FirstOrDefaultAsync(
                 item => item.MediaTitleId == mediaTitleId && item.Provider == normalizedProvider,
@@ -200,6 +223,11 @@ public class MediaLibraryLinkService(
             return MediaLinkResult.LinkInUse(link.ExternalId);
         }
 
+        if (normalizedProvider == AniListProvider)
+        {
+            await InvalidateAniListRelationsAsync(_dbContext, link, cancellationToken);
+        }
+
         _dbContext.MediaProviderLinks.Remove(link);
         await _dbContext.SaveChangesAsync(cancellationToken);
         _logger.LogInformation(
@@ -208,5 +236,39 @@ public class MediaLibraryLinkService(
             mediaTitleId,
             normalizedProvider);
         return MediaLinkResult.Success();
+    }
+
+    private static async Task InvalidateAniListRelationsAsync(
+        ApplicationDbContext db,
+        MediaProviderLink link,
+        CancellationToken cancellationToken)
+    {
+        link.RelationsLastVerifiedAt = null;
+        link.RelationsSnapshotId = null;
+
+        var titleId = link.MediaTitleId;
+        var staleRelations = await db.MediaTitleRelations
+            .Where(relation => relation.SourceProvider == AniListProvider
+                && (relation.MediaTitleId == titleId || relation.RelatedMediaTitleId == titleId))
+            .ToListAsync(cancellationToken);
+        var neighborTitleIds = staleRelations
+            .Select(relation => relation.MediaTitleId == titleId ? relation.RelatedMediaTitleId : relation.MediaTitleId)
+            .Where(neighborId => neighborId != titleId)
+            .Distinct()
+            .ToArray();
+        if (neighborTitleIds.Length > 0)
+        {
+            // A detached component must refresh before its new starting title can establish episode ranges.
+            var neighborLinks = await db.MediaProviderLinks
+                .Where(neighbor => neighbor.Provider == AniListProvider && neighborTitleIds.Contains(neighbor.MediaTitleId))
+                .ToListAsync(cancellationToken);
+            foreach (var neighbor in neighborLinks)
+            {
+                neighbor.RelationsLastVerifiedAt = null;
+                neighbor.RelationsSnapshotId = null;
+            }
+        }
+
+        db.MediaTitleRelations.RemoveRange(staleRelations);
     }
 }
