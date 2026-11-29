@@ -87,7 +87,7 @@ public sealed class MediaTitleAliasTests
         title.Synonyms.Add(mixedWhitespace);
         await PostgresTestSchema.InsertLegacyMediaTitlesAsync(db, title);
 
-        await db.GetService<IMigrator>().MigrateAsync("20261128164550_AddMediaTitleAliases");
+        await db.GetService<IMigrator>().MigrateAsync("20261129120000_AddMediaTitleAliases");
         var expectedFamily = MediaTitleAlias.Normalize(longSynonym);
         var normalized = $"{expectedFamily} part 3";
         var key = MediaTitleAlias.LookupKey(normalized);

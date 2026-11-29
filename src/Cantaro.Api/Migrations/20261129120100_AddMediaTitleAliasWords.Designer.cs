@@ -13,7 +13,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace Cantaro.Api.Migrations
 {
     [DbContext(typeof(ApplicationDbContext))]
-    [Migration("20261128193036_AddMediaTitleAliasWords")]
+    [Migration("20261129120100_AddMediaTitleAliasWords")]
     partial class AddMediaTitleAliasWords
     {
         /// <inheritdoc />
@@ -61,6 +61,11 @@ namespace Cantaro.Api.Migrations
                     b.Property<string>("PlaybackInstanceUrl")
                         .HasMaxLength(2048)
                         .HasColumnType("character varying(2048)");
+
+                    b.Property<bool>("SyncLibraryWatchState")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
 
                     b.Property<string>("TokenHash")
                         .IsRequired()
