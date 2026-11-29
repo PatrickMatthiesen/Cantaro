@@ -68,3 +68,12 @@ export function watchYouTubeLyricsPermissionRemoval(listener: () => void): void 
     }).catch(() => undefined);
   });
 }
+
+export function watchYouTubeLyricsPermissionGrant(listener: () => void): void {
+  browser.permissions?.onAdded?.addListener(added => {
+    if (!added.origins?.some(origin => origins.includes(origin))) return;
+    void hasYouTubeLyricsPermission().then(granted => {
+      if (granted) listener();
+    }).catch(() => undefined);
+  });
+}

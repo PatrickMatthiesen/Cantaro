@@ -6,15 +6,26 @@ import { CURRENT_CONSENT_VERSION } from '../consent/consentRepository';
 import { createExtensionLogger } from '../diagnostics/logger';
 import { isAuthBackgroundRequest, type AuthBackgroundRequest } from '../messaging/authMessages';
 import { isConsentBackgroundRequest, type ConsentBackgroundRequest } from '../messaging/consentMessages';
-import { messageFailure, messageSuccess } from '../messaging/messageResult';
+import { createCorrelationId, messageFailure, messageSuccess } from '../messaging/messageResult';
 import { normalizeBaseUrl } from '../settings/extensionSettings';
 import { browserSettingsRepository, type SettingsRepository } from '../settings/settingsRepository';
 import { handleContentPreferencesRequest, isContentPreferencesRequest } from '../settings/contentPreferences';
 import { isYouTubeLyricsRequest } from '../../features/music/youtube/youtubeLyrics';
-import { hasYouTubeLyricsPermission, syncYouTubeLyricsScript } from '../../features/music/youtube/youtubeLyricsPermission';
+import {
+  hasYouTubeLyricsPermission,
+  removeYouTubeLyricsPermission,
+  syncYouTubeLyricsScript,
+} from '../../features/music/youtube/youtubeLyricsPermission';
 import { clearYouTubeLibraryCache, handleYouTubeLyrics } from '../../features/music/youtube/youtubeLyricsHandler';
+import { clearPendingConsentSave, takePendingConsentSave } from '../consent/pendingConsentSave';
 
 const logger = createExtensionLogger({ scope: 'background' });
+
+function isTrustedExtensionPageSender(sender: Browser.runtime.MessageSender): boolean {
+  if (!sender.tab) return true;
+  const extensionRoot = typeof browser !== 'undefined' ? browser.runtime?.getURL?.('') : undefined;
+  return Boolean(extensionRoot && typeof sender.url === 'string' && sender.url.startsWith(extensionRoot));
+}
 
 export interface RuntimeRouterDependencies {
   authService: Pick<AuthService, 'getAccessToken' | 'getVerifiedUser' | 'signOut'>;
@@ -67,6 +78,7 @@ async function revokeConsentAndSignOut(
   baseUrl: string,
   dependencies: RuntimeRouterDependencies,
 ): Promise<void> {
+  await clearPendingConsentSave();
   clearYouTubeLibraryCache();
   broadcastConsentChanged(consentDenyStatus(false));
   let revokeError: unknown;
@@ -113,6 +125,7 @@ async function handleConsentRevoke(
   correlationId: string,
   dependencies: RuntimeRouterDependencies,
 ) {
+  await clearPendingConsentSave();
   const status = consentDenyStatus(false);
   clearYouTubeLibraryCache();
   broadcastConsentChanged(status);
@@ -133,6 +146,7 @@ async function handleConsentSave(
   choices: Extract<ConsentBackgroundRequest, { type: 'consent.save' }>['payload'],
   dependencies: RuntimeRouterDependencies,
 ) {
+  await clearPendingConsentSave();
   if (choices.musicLyrics && !await hasYouTubeLyricsPermission()) {
     throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
   }
@@ -174,7 +188,7 @@ async function handleAuthRequest(
   try {
     // Access tokens are only ever returned to extension pages. Content scripts
     // can ask for the redacted session/consent status instead.
-    if (sender.tab) {
+    if (!isTrustedExtensionPageSender(sender)) {
       return messageFailure(request.correlationId, 'invalid_request', 'Authentication controls are unavailable to website content scripts.');
     }
     const settings = await dependencies.settingsRepository.read();
@@ -222,7 +236,7 @@ async function handleConsentRequest(
     }
     // Content scripts may read the effective, redacted status, but only the
     // trusted extension UI may change consent.
-    if (sender.tab && request.type !== 'consent.status') {
+    if (!isTrustedExtensionPageSender(sender) && request.type !== 'consent.status') {
       return messageFailure(request.correlationId, 'invalid_request', 'Only extension pages may change collection consent.');
     }
     if (request.type === 'consent.status') {
@@ -251,6 +265,28 @@ export function createRuntimeRouter(
     if (isMediaBackgroundRequest(message)) return mediaHandler.handle(message, tabId);
     return undefined;
   };
+}
+
+export async function completePendingConsentSave(
+  dependencies: RuntimeRouterDependencies = browserRouterDependencies,
+): Promise<boolean> {
+  const pending = await takePendingConsentSave();
+  if (!pending) return false;
+  const settings = await dependencies.settingsRepository.read();
+  if (normalizeBaseUrl(pending.baseUrl) !== settings.baseUrl) return false;
+  try {
+    await handleConsentSave(settings.baseUrl, createCorrelationId(), {
+      baseUrl: settings.baseUrl,
+      watchTracking: pending.watchTracking,
+      catalogCollection: pending.catalogCollection,
+      musicLyrics: pending.musicLyrics,
+    }, dependencies);
+    return true;
+  } catch (error) {
+    logger.error('Could not complete pending consent save after permission grant', error);
+    await removeYouTubeLyricsPermission().catch(() => undefined);
+    return false;
+  }
 }
 
 export const runtimeRouter = createRuntimeRouter(mediaRequestHandler);

@@ -109,6 +109,8 @@ async function matchesCurrentPage(
   getTab: (id: number) => Promise<{ url?: string }>,
 ): Promise<boolean> {
   if (!sender.tab) return true; // Requests from the extension popup.
+  const extensionRoot = typeof browser !== 'undefined' ? browser.runtime?.getURL?.('') : undefined;
+  if (extensionRoot && typeof sender.url === 'string' && sender.url.startsWith(extensionRoot)) return true;
   if (sender.frameId !== 0 || sender.tab.id === undefined) return false;
   try {
     const origin = new URL(sender.url ?? '').origin;

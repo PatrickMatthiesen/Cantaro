@@ -1,4 +1,10 @@
-import { broadcastConsentChanged, consentDenyStatus, runtimeRouter } from '../platform/background/runtimeRouter';
+import {
+  broadcastConsentChanged,
+  completePendingConsentSave,
+  consentDenyStatus,
+  runtimeRouter,
+} from '../platform/background/runtimeRouter';
+import { clearPendingConsentSave } from '../platform/consent/pendingConsentSave';
 import { browserConsentService } from '../platform/consent/consentService';
 import { watchSessionIdentityChanges } from '../platform/auth/sessionRepository';
 import { messageFailure } from '../platform/messaging/messageResult';
@@ -6,7 +12,11 @@ import { restrictLocalStorageToTrustedContexts } from '../platform/storage/stora
 import { initializeContentPreferences } from '../platform/settings/contentPreferences';
 import { browserSettingsRepository } from '../platform/settings/settingsRepository';
 
-import { syncYouTubeLyricsScript, watchYouTubeLyricsPermissionRemoval } from '../features/music/youtube/youtubeLyricsPermission';
+import {
+  syncYouTubeLyricsScript,
+  watchYouTubeLyricsPermissionGrant,
+  watchYouTubeLyricsPermissionRemoval,
+} from '../features/music/youtube/youtubeLyricsPermission';
 import { clearYouTubeLibraryCache } from '../features/music/youtube/youtubeLyricsHandler';
 
 export default defineBackground(() => {
@@ -31,6 +41,9 @@ export default defineBackground(() => {
       if (status.authenticated) await syncYouTubeLyricsScript(status.musicLyricsAllowed);
     }).catch(() => undefined);
   });
+  watchYouTubeLyricsPermissionGrant(() => {
+    void storageReady.then(() => completePendingConsentSave()).catch(() => undefined);
+  });
   watchYouTubeLyricsPermissionRemoval(() => {
     clearYouTubeLibraryCache();
     broadcastConsentChanged(consentDenyStatus(false));
@@ -40,6 +53,7 @@ export default defineBackground(() => {
     }).catch(() => undefined);
   });
   watchSessionIdentityChanges(() => {
+    void clearPendingConsentSave();
     clearYouTubeLibraryCache();
     void syncYouTubeLyricsScript(false).catch(() => undefined);
     const revocation = browserConsentService.revoke();

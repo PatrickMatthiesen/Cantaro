@@ -3,7 +3,8 @@ import type { MediaRequestHandler } from '../../features/media/background/mediaR
 import { CURRENT_CONSENT_VERSION, type StoredConsent } from '../consent/consentRepository';
 import { browserConsentService, createConsentService } from '../consent/consentService';
 import { browserSettingsRepository } from '../settings/settingsRepository';
-import { consentDenyStatus, createRuntimeRouter, type RuntimeRouterDependencies } from './runtimeRouter';
+import { recordPendingConsentSave } from '../consent/pendingConsentSave';
+import { completePendingConsentSave, consentDenyStatus, createRuntimeRouter, type RuntimeRouterDependencies } from './runtimeRouter';
 
 const mediaHandler: MediaRequestHandler = {
   handle: vi.fn(),
@@ -285,6 +286,45 @@ describe('runtimeRouter', () => {
     })));
     release();
     await result;
+  });
+
+  it('allows trusted extension pages opened in a browser tab to change consent and read auth', async () => {
+    vi.stubGlobal('browser', {
+      runtime: {
+        getURL: vi.fn((path: string) => `chrome-extension://ext-id/${path}`),
+        sendMessage: vi.fn(async () => undefined),
+      },
+      tabs: { query: vi.fn(async () => []), sendMessage: vi.fn() },
+    });
+    const dependencies = testDependencies();
+    const route = createRuntimeRouter(mediaHandler, dependencies);
+    const tabPopupSender = { tab: { id: 12 }, url: 'chrome-extension://ext-id/popup.html' } as Browser.runtime.MessageSender;
+
+    await expect(route(
+      { type: 'auth.token.get', correlationId: 'tab-auth', payload: { baseUrl, forceRefresh: false } },
+      tabPopupSender,
+    )).resolves.toMatchObject({ ok: true, value: { accessToken: 'token' } });
+
+    await expect(route(
+      { type: 'consent.save', correlationId: 'tab-consent', payload: { baseUrl, watchTracking: true, catalogCollection: false, musicLyrics: false } },
+      tabPopupSender,
+    )).resolves.toMatchObject({ ok: true });
+  });
+
+  it('completes a pending YouTube consent save when permission is granted after the toolbar popup closes', async () => {
+    const api = lyricsBrowser(false);
+    const { repository, dependencies } = lyricsConsent();
+    await recordPendingConsentSave(baseUrl, { watchTracking: false, catalogCollection: false, musicLyrics: true });
+
+    // Simulate Chrome granting YouTube host access after closing the popup.
+    api.permissions.contains.mockResolvedValue(true);
+    await expect(completePendingConsentSave(dependencies)).resolves.toBe(true);
+    expect(repository.save).toHaveBeenCalledOnce();
+    expect(api.scripting.registerContentScripts).toHaveBeenCalledOnce();
+    expect(api.runtime.sendMessage).toHaveBeenCalledWith({
+      type: 'consent.changed',
+      payload: expect.objectContaining({ authenticated: true, musicLyricsAllowed: true }),
+    });
   });
 });
 
