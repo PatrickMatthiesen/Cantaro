@@ -589,7 +589,8 @@ public sealed partial class PlaylistUnmatchedReviewTests
                 new PlaylistSyncCoordinator(Db, [], [], TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance));
         }
 
-        public static async Task<Scope> CreateAsync(string service, bool relational = false, bool postgres = false)
+        public static async Task<Scope> CreateAsync(string service, bool relational = false, bool postgres = false,
+            bool reusableSchema = true)
         {
             const int userId = 5801;
             SqliteConnection? connection = null;
@@ -601,7 +602,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
                 builder.UseSqlite(connection.ConnectionString);
             }
             else builder.UseInMemoryDatabase(Guid.NewGuid().ToString());
-            var schema = postgres ? await PostgresTestSchema.CreateAsync() : null;
+            var schema = postgres ? await PostgresTestSchema.CreateAsync(reusable: reusableSchema) : null;
             var db = schema?.Db ?? (relational
                 ? new SqliteReviewDbContext(builder.Options) : new ApplicationDbContext(builder.Options));
             if (relational) await db.Database.EnsureCreatedAsync();
