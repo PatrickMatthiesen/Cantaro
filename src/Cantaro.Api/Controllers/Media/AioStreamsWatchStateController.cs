@@ -216,7 +216,7 @@ public sealed class AioStreamsWatchStateController(
 
         var played = payload.Event == "played" || payload.Event == "stop" && payload.Played == true;
         var hash = ReadTokenHash()!;
-        var result = episode.MissingAnimeEpisode is not null
+        var result = episode.MissingAnimeEpisode is not null || episode.ImdbTvTitleId is not null
             ? await MediaProviderSeasonMappingService.WithWriteAsync(db, WriteAsync, cancellationToken)
             : await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
             {
@@ -245,8 +245,8 @@ public sealed class AioStreamsWatchStateController(
             var bound = episode;
             if (episode.ImdbTvTitleId is { } titleId)
             {
-                // Catalog refreshes write the SIMKL link with the coordinates. Share locks also
-                // serialize with link replacement or unlink while allowing foreign key checks.
+                // The mapping lock covers aliases on other titles. Share locks also cover the
+                // current IMDb and SIMKL rows while allowing foreign key checks.
                 var lockedLinks = await db.Database.SqlQuery<Guid>($"""
                     SELECT "Id" AS "Value" FROM "MediaProviderLinks"
                     WHERE "MediaTitleId" = {titleId} AND "Provider" IN ('imdb', 'simkl')

@@ -315,24 +315,30 @@ public class MediaLibraryImportServiceTests
         Assert.Empty(await db.MediaProviderOperations.ToListAsync());
     }
 
-    [PostgresFact]
-    public async Task ImportAsync_ConfirmedSyncCommitsBindingBeforeConcurrentSimklRelinkChecksIt()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImportAsync_SimklImportCommitsBindingBeforeConcurrentRelinkChecksIt(bool confirmed)
     {
         const string provider = "simkl";
-        const string approvedId = "anime:42";
+        const string originalId = "anime:42";
+        const string replacementId = "anime:43";
         await using var schema = await PostgresTestSchema.CreateAsync();
         var db = schema.Db;
-        var (user, account) = await SeedAccountAsync(db, 212, provider);
-        var now = DateTimeOffset.UtcNow;
+        var (linkEditor, editorAccount) = await SeedAccountAsync(db, 212, provider);
+        var (importUser, importAccount) = await SeedAccountAsync(db, 213, provider);
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var import = MakeImport(now, 4);
         import.ProviderId = provider;
-        import.Items[0].ProviderMediaId = approvedId;
-        await MakeService(db).ImportAsync(user.Id, account, import, default);
-        var entry = await db.MediaLibraryEntries.SingleAsync();
+        import.Items[0].ProviderMediaId = originalId;
+        await MakeService(db).ImportAsync(linkEditor.Id, editorAccount, import, default);
         var link = await db.MediaProviderLinks.SingleAsync();
         db.Remove(await db.MediaLibraryProviderBindings.SingleAsync());
         await db.SaveChangesAsync();
+        // The editor still has a library entry, and the incoming import can create its own history.
         import.ImportedAt = now.AddHours(1);
+        import.Items[0].LastRemoteUpdateAt = import.ImportedAt;
+        import.Items[0].ProgressEpisodes = 9;
 
         var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
         var importSave = new ImportSavePause();
@@ -344,16 +350,19 @@ public class MediaLibraryImportServiceTests
         var linkService = new MediaLibraryLinkService(relinkDb, NullLogger<MediaLibraryLinkService>.Instance);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
-        var importing = MakeService(importDb).ImportAsync(user.Id, account, import, token, fanOutChanges: false,
-            expectedTitleIds: new Dictionary<MediaCatalogIdentity, Guid>
+        var expectedTitleIds = confirmed
+            ? new Dictionary<MediaCatalogIdentity, Guid>
             {
-                [MediaCatalogIdentity.Create(provider, approvedId)] = entry.MediaTitleId
-            });
+                [MediaCatalogIdentity.Create(provider, originalId)] = link.MediaTitleId
+            }
+            : null;
+        var importing = MakeService(importDb).ImportAsync(importUser.Id, importAccount, import, token,
+            fanOutChanges: !confirmed, expectedTitleIds: expectedTitleIds);
         Task<MediaLinkResult>? relinking = null;
         try
         {
             var importPid = await importSave.Pid.Task.WaitAsync(token);
-            relinking = linkService.LinkProviderAsync(user.Id, entry.MediaTitleId, provider, "anime:43",
+            relinking = linkService.LinkProviderAsync(linkEditor.Id, link.MediaTitleId, provider, replacementId,
                 confirmReplacement: true, token);
             Assert.Same(relinkLock.Pid.Task, await Task.WhenAny(relinkLock.Pid.Task, relinking).WaitAsync(token));
             Assert.NotNull(importPid);
@@ -382,12 +391,19 @@ public class MediaLibraryImportServiceTests
         Assert.NotNull(relinking);
         var relinkResult = await relinking;
         Assert.Equal(MediaLinkResultKind.LinkInUse, relinkResult.Kind);
-        Assert.Equal(approvedId, relinkResult.CurrentProviderMediaId);
-        var binding = await db.MediaLibraryProviderBindings.AsNoTracking().Include(row => row.MediaProviderLink)
+        Assert.Equal(originalId, relinkResult.CurrentProviderMediaId);
+        var binding = await db.MediaLibraryProviderBindings.AsNoTracking().Include(row => row.MediaLibraryEntry)
             .SingleAsync(token);
-        Assert.Equal(entry.Id, binding.MediaLibraryEntryId);
+        Assert.Equal(importAccount.Id, binding.ConnectedServiceAccountId);
+        Assert.Equal(import.ImportedAt, binding.LastRemoteUpdateAt);
         Assert.Equal(link.Id, binding.MediaProviderLinkId);
-        Assert.Equal(approvedId, binding.MediaProviderLink!.ExternalId);
+        var importedEntry = Assert.IsType<MediaLibraryEntry>(binding.MediaLibraryEntry);
+        Assert.Equal(importUser.Id, importedEntry.UserId);
+        Assert.Equal(link.MediaTitleId, importedEntry.MediaTitleId);
+        Assert.Equal(9, importedEntry.ProgressEpisodes);
+        var persistedLink = await db.MediaProviderLinks.AsNoTracking().SingleAsync(token);
+        Assert.Equal(link.Id, persistedLink.Id);
+        Assert.Equal(originalId, persistedLink.ExternalId);
     }
 
     [Fact]

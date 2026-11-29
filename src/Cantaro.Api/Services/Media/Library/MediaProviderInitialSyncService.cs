@@ -707,6 +707,11 @@ public sealed class MediaProviderInitialSyncService(
             ProgressChapters = progressChapters,
             ProgressVolumes = progressVolumes,
             LastKnownRemoteUpdateAt = remoteItem?.LastRemoteUpdateAt,
+            ConfirmedSimklEpisodeKeys = providerId == "simkl" && updateProgress && progressEpisodes.HasValue
+                && remoteItem is { LastRemoteUpdateAt: not null, MediaKind: not MediaKinds.Movie }
+                ? (remoteItem.WatchedEpisodes ?? []).Select(SimklJson.EpisodeKey)
+                    .Distinct().Order(StringComparer.Ordinal).ToArray()
+                : null,
             ExpectMissingRemote = remoteItem is null
         };
 

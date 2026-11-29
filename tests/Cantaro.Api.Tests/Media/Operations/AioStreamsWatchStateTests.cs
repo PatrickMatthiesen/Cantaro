@@ -213,8 +213,10 @@ public sealed class AioStreamsWatchStateTests
         Assert.Null(await schema.Db.MediaLibraryEntries.Select(e => e.ProgressEpisodes).SingleAsync());
     }
 
-    [PostgresFact]
-    public async Task TracksImdbMoviesAndTvEpisodesThroughVerifiedLibraryLinks()
+    [PostgresTheory]
+    [InlineData("tv:1000002")]
+    [InlineData("\t tv:01000002 \t")]
+    public async Task TracksImdbMoviesAndTvEpisodesThroughVerifiedLibraryLinks(string simklId)
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
@@ -231,7 +233,7 @@ public sealed class AioStreamsWatchStateTests
         };
         AddLink(schema.Db, movie, "imdb", "tt1000001");
         AddLink(schema.Db, series, "imdb", "tt1000002");
-        AddLink(schema.Db, series, "simkl", "tv:1000002");
+        AddLink(schema.Db, series, "simkl", simklId);
         foreach (var title in new[] { movie, series })
             schema.Db.Add(new MediaLibraryEntry
             {
@@ -241,7 +243,7 @@ public sealed class AioStreamsWatchStateTests
         await schema.Db.SaveChangesAsync();
         var mappings = new MediaProviderSeasonMappingService(schema.Db, NullLogger<MediaProviderSeasonMappingService>.Instance);
         var catalog = new MediaEpisodeIdentityService(schema.Db, mappings, NullLogger<MediaEpisodeIdentityService>.Instance);
-        await catalog.CacheProviderEpisodeCatalogAsync(series.Id, "simkl", "tv:1000002",
+        await catalog.CacheProviderEpisodeCatalogAsync(series.Id, "simkl", simklId,
             [
                 new() { SeasonNumber = 1, EpisodeNumber = 1 },
                 new() { SeasonNumber = 2, EpisodeNumber = 1 },
@@ -444,6 +446,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("imdb-replaced")]
     [InlineData("imdb-unverified")]
     [InlineData("simkl-held")]
+    [InlineData("simkl-ambiguous-owner")]
     public async Task PullHidesStaleImdbTvRoutesAndRetainsCanonicalReceipts(string change)
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
@@ -486,15 +489,19 @@ public sealed class AioStreamsWatchStateTests
                         && content.Provider == "simkl")
                     .ExecuteUpdateAsync(setters => setters.SetProperty(content => content.ProviderSeriesId, heldAlias));
                 break;
+            case "simkl-ambiguous-owner":
+                AddUnverifiedImdbTvSimklAliasOwner(schema.Db);
+                await schema.Db.SaveChangesAsync();
+                break;
         }
 
         var stale = await fixture.PullAsync(before.GetProperty("version").GetString());
         Assert.Empty(stale.GetProperty("items").EnumerateArray());
         Assert.Empty(stale.GetProperty("watched").GetProperty("episodes").EnumerateArray());
         await fixture.ExpectPushAsync(rewatch, HttpStatusCode.NoContent, ImdbTvPath(rewatch));
-        if (change == "simkl-held")
+        if (change is "simkl-held" or "simkl-ambiguous-owner")
         {
-            var fresh = rewatch with { Id = "held-coordinate-fresh", At = At + 2 };
+            var fresh = rewatch with { Id = "unusable-coordinate-fresh", At = At + 2 };
             await fixture.ExpectPushAsync(fresh, HttpStatusCode.NotFound, ImdbTvPath(fresh));
 
             await schema.Db.Set<AioStreamsPairing>().ExecuteUpdateAsync(setters =>
@@ -530,8 +537,10 @@ public sealed class AioStreamsWatchStateTests
         }
     }
 
-    [PostgresFact]
-    public async Task FreshImdbTvPushWaitsForCatalogRefreshAndRejectsReboundCoordinates()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FreshImdbTvPushRechecksCoordinatesAndOwnershipAfterWaitingForLink(bool addAliasOwner)
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
         var lockAttempt = new ImdbTvLinkLockAttempt();
@@ -541,7 +550,17 @@ public sealed class AioStreamsWatchStateTests
         await schema.Db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             await using var refresh = await schema.Db.Database.BeginTransactionAsync();
-            await RefreshImdbTvCatalogAsync(schema.Db, entry.MediaTitleId, replaceCoordinates: true);
+            if (addAliasOwner)
+            {
+                await schema.Db.MediaProviderLinks.Where(link => link.MediaTitleId == entry.MediaTitleId && link.Provider == "simkl")
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(link => link.UpdatedAt, DateTimeOffset.UtcNow));
+                AddUnverifiedImdbTvSimklAliasOwner(schema.Db);
+                await schema.Db.SaveChangesAsync();
+            }
+            else
+            {
+                await RefreshImdbTvCatalogAsync(schema.Db, entry.MediaTitleId, replaceCoordinates: true);
+            }
             var push = fixture.PushAsync(played, ImdbTvPath(played));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var pid = await lockAttempt.Pid.Task.WaitAsync(timeout.Token);
@@ -557,6 +576,8 @@ public sealed class AioStreamsWatchStateTests
         Assert.Empty(await schema.Db.AioStreamsWatchEvents.ToListAsync());
         Assert.Equal(1, await schema.Db.MediaLibraryEntries.Where(candidate => candidate.Id == entry.Id)
             .Select(candidate => candidate.ProgressEpisodes).SingleAsync());
+        if (addAliasOwner) return;
+
         var nextPause = ImdbTvEvent("new-episode", "pause", At + 1);
         await fixture.ExpectPushAsync(nextPause, HttpStatusCode.NoContent, ImdbTvPath(nextPause));
         var boundEpisode = await schema.Db.AioStreamsWatchEvents.Select(watch => watch.MediaEpisodeId).SingleAsync();
@@ -567,6 +588,8 @@ public sealed class AioStreamsWatchStateTests
     [PostgresTheory]
     [InlineData("unlinked")]
     [InlineData("held-link")]
+    [InlineData("replaced-link")]
+    [InlineData("ambiguous-provider-owner")]
     [InlineData("ambiguous-canonical-episode")]
     [InlineData("ambiguous-provider-coordinates")]
     public async Task CatalogAndImdbTrackerRejectUnusableSimklCoordinates(string reason)
@@ -591,11 +614,13 @@ public sealed class AioStreamsWatchStateTests
         var catalog = new MediaEpisodeIdentityService(schema.Db, mappings, NullLogger<MediaEpisodeIdentityService>.Instance);
         await catalog.CacheProviderEpisodeCatalogAsync(series.Id, "simkl", "tv:1000002",
             [new() { SeasonNumber = 1, EpisodeNumber = 1 }, new() { SeasonNumber = 2, EpisodeNumber = 1 }],
-            [], expectedEpisodeCount: 2, CancellationToken.None);
+            [new() { SeasonNumber = 0, EpisodeNumber = 1, Title = "Special" }],
+            expectedEpisodeCount: 2, CancellationToken.None);
         await schema.Db.SaveChangesAsync();
 
         var initial = await catalog.GetEpisodeCatalogAsync(series.Id, CancellationToken.None);
         Assert.Equal((2, 1), (initial!.Episodes[1].SeasonNumber, initial.Episodes[1].SeasonEpisodeNumber));
+        Assert.Single(initial.Specials);
 
         if (reason == "unlinked")
         {
@@ -611,6 +636,16 @@ public sealed class AioStreamsWatchStateTests
                 .Where(content => content.MediaEpisode!.MediaTitleId == series.Id).ToListAsync();
             foreach (var content in contents)
                 content.ProviderSeriesId = heldId;
+        }
+        else if (reason == "ambiguous-provider-owner")
+        {
+            AddUnverifiedImdbTvSimklAliasOwner(schema.Db);
+        }
+        else if (reason == "replaced-link")
+        {
+            var link = Assert.Single(series.ProviderLinks, item => item.Provider == "simkl");
+            link.ExternalId = " tv:01000003 ";
+            link.SpecialEpisodeCatalogSnapshot = null;
         }
         else
         {
@@ -635,6 +670,7 @@ public sealed class AioStreamsWatchStateTests
         Assert.Equal(2, updated!.Episodes.Count);
         Assert.Null(updated.Episodes[1].SeasonNumber);
         Assert.Null(updated.Episodes[1].SeasonEpisodeNumber);
+        if (reason == "ambiguous-provider-owner") Assert.Empty(updated.Specials);
 
         var played = Event("unusable-imdb-tv", "played", At, 3_000) with
             { MetaId = "tt1000002", VideoId = "tt1000002:2:1", Season = 2, Episode = 1 };
@@ -2008,6 +2044,21 @@ public sealed class AioStreamsWatchStateTests
         {
             Id = Guid.NewGuid(), MediaTitle = title, Provider = provider, ExternalId = externalId,
             LinkSource = MediaMappingSources.Imported, LastVerifiedAt = DateTimeOffset.UtcNow
+        });
+
+    private static void AddUnverifiedImdbTvSimklAliasOwner(ApplicationDbContext db)
+        => db.MediaProviderLinks.Add(new MediaProviderLink
+        {
+            Id = Guid.NewGuid(), Provider = "simkl", ExternalId = " tv:01000002 ",
+            LinkSource = MediaMappingSources.Imported,
+            MediaTitle = new MediaTitle
+            {
+                Id = Guid.NewGuid(),
+                CanonicalTitle = "Another series",
+                MediaKind = MediaKinds.Series,
+                PrimaryProgressDimension = MediaProgressDimensions.Episode,
+                ReleaseStatusDimension = MediaProgressDimensions.Episode
+            }
         });
 
     private static MediaLibraryProviderBinding AddProviderBinding(ApplicationDbContext db, MediaLibraryEntry entry,

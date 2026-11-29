@@ -432,6 +432,7 @@ public sealed class SimklMediaProviderTests
             Score = 80m,
             WatchedEpisodes = [new() { EpisodeNumber = 1 }, new() { EpisodeNumber = 2 }],
             LastKnownRemoteUpdateAt = expectMissing ? null : new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero),
+            ConfirmedSimklEpisodeKeys = expectMissing ? null : ["1:1", "1:2", "1:3"],
             ExpectMissingRemote = expectMissing,
             WriteAccount = MediaProviderWriteAccount.From(account)
         };
@@ -443,6 +444,55 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(409, exception.StatusCode);
         Assert.Equal(2, animeReads);
         Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
+    }
+
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("same-timestamp-edit")]
+    [InlineData("legacy")]
+    public async Task VersionedProgressSyncRequiresConfirmedEpisodeKeysBeforeWriting(string scenario)
+    {
+        // Both dispatch reads return the same history and timestamp in each case.
+        var addedEpisode = scenario == "same-timestamp-edit" ? """,{"number":4}""" : "";
+        await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/sync/activities" => Json("""{"all":"2026-09-01T00:00:00Z"}"""),
+            "/sync/all-items/shows" or "/sync/all-items/movies" => Json("{}"),
+            "/sync/all-items/anime" => Json($$$"""
+                {"anime":[{"status":"watching","updated_at":"2026-09-01T00:00:00Z",
+                  "show":{"title":"Anime","ids":{"simkl":123}},
+                  "seasons":[{"number":1,"episodes":[{"number":1},{"number":2},{"number":3}{{{addedEpisode}}}]}]}]}
+                """),
+            "/anime/episodes/123" => Json("""[{"episode":1},{"episode":2},{"episode":3},{"episode":4}]"""),
+            "/sync/history/remove" or "/sync/add-to-list" or "/sync/ratings" => Json("{}"),
+            _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
+        });
+        var request = JsonSerializer.Deserialize<MediaLibraryStateSyncRequest>("""
+            {"providerMediaId":"anime:123","status":"planned","score":80,"progressEpisodes":1,
+             "lastKnownRemoteUpdateAt":"2026-09-01T00:00:00Z"}
+            """, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        if (scenario != "legacy")
+            request.ConfirmedSimklEpisodeKeys = ["1:1", "1:2", "1:3"];
+
+        if (scenario == "unchanged")
+        {
+            await fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None);
+            var removeIndex = fixture.Handler.Paths.IndexOf("/sync/history/remove");
+            Assert.True(removeIndex >= 0);
+            Assert.Equal(HttpMethod.Post, fixture.Handler.Methods[removeIndex]);
+            Assert.Contains("\"episodes\":[{\"number\":2},{\"number\":3}]", fixture.Handler.Bodies[removeIndex]);
+        }
+        else
+        {
+            var exception = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None));
+            Assert.Equal("platform_sync_conflict", exception.Code);
+            Assert.Equal(409, exception.StatusCode);
+            Assert.Contains("Create a new preview", exception.Message);
+            Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
+        }
+
+        Assert.Equal(2, fixture.Handler.Paths.Count(path => path == "/sync/all-items/anime"));
     }
 
     [Theory]

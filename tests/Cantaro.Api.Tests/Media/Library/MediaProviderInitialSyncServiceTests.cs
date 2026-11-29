@@ -646,6 +646,42 @@ public sealed class MediaProviderInitialSyncServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ApplyAsync_PersistsConfirmedSimklEpisodeKeysInQueuePayload(bool hasWatchedEpisodes)
+    {
+        await using var fixture = await InitialSyncFixture.CreateAsync(targetProviderId: "simkl");
+        var entry = await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: "anime:042");
+        entry.ProgressEpisodes = 2;
+        await fixture.Db.SaveChangesAsync();
+        var remoteVersion = fixture.Now.AddHours(-1);
+        var remote = RemoteItem("anime:42", progressEpisodes: hasWatchedEpisodes ? 3 : 0, remoteUpdatedAt: remoteVersion);
+        if (hasWatchedEpisodes)
+        {
+            remote.WatchedEpisodes =
+            [
+                new() { SeasonNumber = 1, EpisodeNumber = 3 },
+                new() { SeasonNumber = 1, EpisodeNumber = 2 },
+                new() { EpisodeNumber = 1 }
+            ];
+        }
+        fixture.Provider.Snapshot = SnapshotFor("simkl", remote);
+
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, "simkl", default);
+        var applied = await fixture.Service.ApplyAsync(fixture.User.Id, "simkl", Assert.IsType<string>(preview.Fingerprint), default);
+
+        Assert.Equal(1, applied.QueuedOperations);
+        var operation = await fixture.Db.MediaProviderOperations.AsNoTracking().SingleAsync();
+        var request = JsonSerializer.Deserialize<MediaLibraryStateSyncRequest>(operation.PayloadJson, SerializerOptions)!;
+        Assert.Equal("anime:042", request.ProviderMediaId);
+        Assert.True(request.UpdateProgress);
+        Assert.Equal(2, request.ProgressEpisodes);
+        Assert.Equal(remoteVersion, request.LastKnownRemoteUpdateAt);
+        string[] expectedKeys = hasWatchedEpisodes ? ["1:1", "1:2", "1:3"] : [];
+        Assert.Equal(expectedKeys, request.ConfirmedSimklEpisodeKeys);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task ApplyAsync_ResolvesSimklAliasOnlyWhenItHasOneOwner(bool ambiguous)
     {
         await using var fixture = await InitialSyncFixture.CreateAsync(targetProviderId: "simkl");

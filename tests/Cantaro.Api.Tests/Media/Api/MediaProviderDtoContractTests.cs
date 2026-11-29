@@ -403,7 +403,7 @@ public class MediaProviderDtoContractTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task GetTitleDetails_SimklAliasPreservesCachedAvailability(bool detailsRequestFails)
+    public async Task GetTitleDetails_PaddedSimklAliasPreservesAvailabilityAndCachesEpisodes(bool detailsRequestFails)
     {
         var cachedAvailability = new MediaProviderAvailabilityLink
         {
@@ -419,6 +419,14 @@ public class MediaProviderDtoContractTests
         };
         provider.TitleDetails.ProviderId = MediaObservationSiteIdentifiers.Simkl;
         provider.TitleDetails.ProviderMediaId = "anime:123";
+        provider.TitleDetails.EpisodeCount = 2;
+        MediaProviderWatchedEpisode[] episodes =
+        [
+            new() { SeasonNumber = 1, EpisodeNumber = 1 },
+            new() { SeasonNumber = 2, EpisodeNumber = 1 }
+        ];
+        provider.TitleDetails.EpisodeCatalog = episodes;
+        provider.TitleDetails.SpecialEpisodeCatalog = [new() { SeasonNumber = 0, EpisodeNumber = 1, Title = "Cached special" }];
         await using var fixture = await MediaControllerFixture.CreateAsync(provider);
 
         var firstResult = await fixture.Controller.GetTitleDetails("simkl", "anime:00123", CancellationToken.None);
@@ -428,12 +436,24 @@ public class MediaProviderDtoContractTests
         var verifiedAt = Assert.IsType<DateTimeOffset>(firstPayload.AvailabilityLastVerifiedAt);
         var legacyLink = await fixture.DbContext.MediaProviderLinks.SingleAsync();
         Assert.Equal("anime:123", legacyLink.ExternalId);
-        legacyLink.ExternalId = "anime:00123";
+        const string legacyId = "\t anime:00123 \t";
+        legacyLink.ExternalId = legacyId;
+        var contents = await fixture.DbContext.MediaEpisodeProviderContents.ToListAsync();
+        Assert.Equal(2, contents.Count);
+        foreach (var content in contents.Where(content => content.ProviderSeasonNumber == 2))
+        {
+            // Older refreshes used the trimmed link ID for both the series ID and fallback episode key.
+            content.ProviderSeriesId = legacyId.Trim();
+            content.ProviderContentKey = $"{legacyId.Trim()}:s{content.ProviderSeasonNumber}:e{content.ProviderEpisodeNumber}";
+        }
         await fixture.DbContext.SaveChangesAsync();
 
         provider.TitleDetails = CreateTitleDetails();
         provider.TitleDetails.ProviderId = MediaObservationSiteIdentifiers.Simkl;
         provider.TitleDetails.ProviderMediaId = "anime:123";
+        provider.TitleDetails.EpisodeCount = 2;
+        provider.TitleDetails.EpisodeCatalog = episodes;
+        provider.TitleDetails.SpecialEpisodeCatalog = [new() { SeasonNumber = 0, EpisodeNumber = 1, Title = "Refreshed special" }];
         provider.TitleDetails.AvailabilityRefreshSucceeded = false;
         provider.ThrowOnTitleDetails = detailsRequestFails;
         var secondResult = await fixture.Controller.GetTitleDetails("simkl", "anime:123", CancellationToken.None);
@@ -445,8 +465,20 @@ public class MediaProviderDtoContractTests
         Assert.Equal(firstPayload.MediaTitleId, stalePayload.MediaTitleId);
         Assert.Equal(verifiedAt, stalePayload.AvailabilityLastVerifiedAt);
         Assert.Equal("netflix", Assert.Single(stalePayload.AvailabilityLinks).ServiceId);
-        var persistedLink = await fixture.DbContext.MediaProviderLinks.SingleAsync();
+        var persistedLink = await fixture.DbContext.MediaProviderLinks.AsNoTracking().SingleAsync();
+        Assert.Equal(legacyLink.Id, persistedLink.Id);
+        Assert.Equal(legacyId, persistedLink.ExternalId);
         Assert.Equal(verifiedAt, persistedLink.AvailabilityLastVerifiedAt);
+        Assert.NotNull(persistedLink.EpisodeCatalogLastVerifiedAt);
+        var mappings = new MediaProviderSeasonMappingService(fixture.DbContext, NullLogger<MediaProviderSeasonMappingService>.Instance);
+        var catalog = new MediaEpisodeIdentityService(fixture.DbContext, mappings, NullLogger<MediaEpisodeIdentityService>.Instance);
+        var cached = await catalog.GetEpisodeCatalogAsync(persistedLink.MediaTitleId, CancellationToken.None);
+        Assert.NotNull(cached);
+        Assert.Equal((2, 1), (cached.Episodes[1].SeasonNumber, cached.Episodes[1].SeasonEpisodeNumber));
+        Assert.Equal(detailsRequestFails ? "Cached special" : "Refreshed special", Assert.Single(cached.Specials).Title);
+        var persistedContents = await fixture.DbContext.MediaEpisodeProviderContents.AsNoTracking().ToListAsync();
+        Assert.Equal(contents.OrderBy(content => content.Id).Select(content => (content.Id, content.ProviderSeriesId)),
+            persistedContents.OrderBy(content => content.Id).Select(content => (content.Id, content.ProviderSeriesId)));
     }
 
     [Theory]

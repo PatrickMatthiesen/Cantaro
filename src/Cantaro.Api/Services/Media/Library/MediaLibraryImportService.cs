@@ -27,6 +27,11 @@ public class MediaLibraryImportService(
         bool fanOutChanges = true,
         IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds = null)
     {
+        // SIMKL and confirmed imports share the manual link edit lock from catalog
+        // resolution through commit so the resolved links cannot be replaced mid-import.
+        var lockProviderLinks = expectedTitleIds is not null
+            || importResult.ProviderId == MediaObservationSiteIdentifiers.Simkl;
+
         // Import owns its atomic write. A fresh context on every attempt keeps
         // failed inserts out of the caller's tracker and preserves its pending work.
         for (var attempt = 0; ; attempt++)
@@ -34,9 +39,7 @@ public class MediaLibraryImportService(
             await using var db = CreateWriteContext();
             try
             {
-                // A confirmed import must hold the same lock as manual link edits from
-                // catalog resolution through commit. Routine refreshes keep their own write path.
-                var result = expectedTitleIds is null
+                var result = !lockProviderLinks
                     ? await ImportCoreAsync(db, userId, account, importResult, cancellationToken, fanOutChanges, null)
                     : await MediaProviderSeasonMappingService.WithWriteAsync(db, () =>
                     {

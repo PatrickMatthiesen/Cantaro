@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -340,6 +341,11 @@ public class MediaLibraryStateSyncRequest : MediaProviderWriteRequest
     public int? ProgressVolumes { get; set; }
 
     public DateTimeOffset? LastKnownRemoteUpdateAt { get; set; }
+
+    /// <summary>SIMKL watched episode keys confirmed by the preview. Null means no confirmation was recorded.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? ConfirmedSimklEpisodeKeys { get; set; }
+
     public bool ExpectMissingRemote { get; set; }
     public SimklWatchWriteCheckpoint? SimklWatchWrite { get; set; }
     public Guid? VerifiedSourceBindingId { get; set; }

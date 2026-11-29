@@ -244,7 +244,8 @@ public class MediaEpisodeIdentityService(
         var canonical = await _dbContext.MediaEpisodes.AsNoTracking()
             .Where(episode => episode.MediaTitleId == mediaTitleId)
             .ToDictionaryAsync(episode => episode.EpisodeNumber, cancellationToken);
-        var coordinatesQuery = await QueryVerifiedSimklEpisodeCoordinatesAsync(_dbContext, [mediaTitleId], cancellationToken);
+        var ownedSeriesIds = await FindOwnedSimklSeriesIdsAsync(_dbContext, [mediaTitleId], cancellationToken);
+        var coordinatesQuery = QueryVerifiedSimklEpisodeCoordinates(_dbContext, [mediaTitleId], ownedSeriesIds);
         var simklCoordinates = await coordinatesQuery.ToDictionaryAsync(item => item.MediaEpisodeId, cancellationToken);
         var mapped = await MediaProviderSeasonMappingService.GetMappedEpisodesAsync(_dbContext, [mediaTitleId], cancellationToken);
         var variants = mapped.Where(item => item.EpisodeNumber is not null).ToLookup(item => item.EpisodeNumber!.Value);
@@ -270,7 +271,7 @@ public class MediaEpisodeIdentityService(
             Specials = title.ProviderLinks
                 .Where(link => link.Provider == MediaObservationSiteIdentifiers.Simkl
                     && link.SpecialEpisodeCatalogSnapshot is not null
-                    && !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
+                    && ownedSeriesIds.Contains(link.ExternalId))
                 .SelectMany(link => DeserializeSpecialEpisodeCatalog(link.SpecialEpisodeCatalogSnapshot!))
                 .OrderBy(item => item.SpecialEpisodeNumber).ToList(),
             ReleaseAvailability = BuildReleaseAvailability(episodes, standalone, title.ReleasedCount)
@@ -289,26 +290,62 @@ public class MediaEpisodeIdentityService(
     internal static async Task<IQueryable<SimklEpisodeCoordinates>> QueryVerifiedSimklEpisodeCoordinatesAsync(
         ApplicationDbContext db, Guid[] mediaTitleIds, CancellationToken cancellationToken)
     {
+        var ownedSeriesIds = await FindOwnedSimklSeriesIdsAsync(db, mediaTitleIds, cancellationToken, verifiedOnly: true);
+        return QueryVerifiedSimklEpisodeCoordinates(db, mediaTitleIds, ownedSeriesIds);
+    }
+
+    private static async Task<string[]> FindOwnedSimklSeriesIdsAsync(
+        ApplicationDbContext db, Guid[] mediaTitleIds, CancellationToken cancellationToken, bool verifiedOnly = false)
+    {
         const string provider = MediaObservationSiteIdentifiers.Simkl;
-        var verifiedSeriesIds = await db.MediaProviderLinks
+        var candidateLinks = await db.MediaProviderLinks
             .Where(link => mediaTitleIds.Contains(link.MediaTitleId)
-                && link.Provider == provider && link.LastVerifiedAt != null)
-            .Select(link => link.ExternalId)
+                && link.Provider == provider && (!verifiedOnly || link.LastVerifiedAt != null))
+            .Select(link => new { link.ExternalId, link.MediaTitleId })
             .ToArrayAsync(cancellationToken);
-        var allowedSeriesIds = verifiedSeriesIds
-            .Where(externalId => !MediaProviderIdentitySafety.IsSyncHeld(provider, externalId))
+        var candidates = candidateLinks
+            .Where(link => SimklJson.TryParseId(link.ExternalId, out _)
+                && !MediaProviderIdentitySafety.IsSyncHeld(provider, link.ExternalId))
+            .ToArray();
+        if (candidates.Length == 0) return [];
+
+        var identities = candidates.Select(link => MediaCatalogIdentity.Create(provider, link.ExternalId)).Distinct().ToArray();
+        var aliases = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(db, identities, cancellationToken);
+        var seriesIds = identities.Select(identity => identity.ProviderMediaId).Concat(aliases).ToArray();
+        // Ownership includes unverified links and titles outside the candidate set.
+        var links = await db.MediaProviderLinks
+            .Where(link => link.Provider == provider && seriesIds.Contains(link.ExternalId))
+            .Select(link => new { link.ExternalId, link.MediaTitleId })
+            .ToArrayAsync(cancellationToken);
+        var owners = links.GroupBy(link => MediaCatalogIdentity.Create(provider, link.ExternalId))
+            .Where(group => group.Select(link => link.MediaTitleId).Distinct().Count() == 1)
+            .SelectMany(group => group)
+            .ToHashSet();
+        return candidates.Where(owners.Contains).Select(link => link.ExternalId).ToArray();
+    }
+
+    private static IQueryable<SimklEpisodeCoordinates> QueryVerifiedSimklEpisodeCoordinates(
+        ApplicationDbContext db, Guid[] mediaTitleIds, string[] ownedSeriesIds)
+    {
+        const string provider = MediaObservationSiteIdentifiers.Simkl;
+        // Cache rows can use the trimmed or canonical ID of a legacy link. Pair each ID with
+        // its exact link so a coordinate cannot match another title's SIMKL identity in this batch.
+        var legacySeriesPairs = ownedSeriesIds.SelectMany(rawId =>
+                GetCatalogSeriesIds(rawId).Where(id => id != rawId).Select(id => rawId + "|" + id))
             .ToArray();
 
         // Keep the verified link check in the coordinate query in case a link changes after the ID lookup.
         var candidates = from episode in db.MediaEpisodes
                          from content in episode.ProviderContents
                          where mediaTitleIds.Contains(episode.MediaTitleId)
-                             && content.Provider == provider && allowedSeriesIds.Contains(content.ProviderSeriesId!)
+                             && content.Provider == provider && content.ProviderSeriesId != null
                              && content.ProviderSeasonNumber > 0 && content.ProviderEpisodeNumber > 0
                              && content.ProviderSequenceNumber == episode.EpisodeNumber
                              && episode.MediaTitle!.ProviderLinks.Any(link =>
                                  link.Provider == provider
-                                 && link.LastVerifiedAt != null && link.ExternalId == content.ProviderSeriesId)
+                                 && link.LastVerifiedAt != null && ownedSeriesIds.Contains(link.ExternalId)
+                                 && (link.ExternalId == content.ProviderSeriesId
+                                    || legacySeriesPairs.Contains(link.ExternalId + "|" + content.ProviderSeriesId)))
                          select new
                          {
                              episode.MediaTitleId,
@@ -337,6 +374,10 @@ public class MediaEpisodeIdentityService(
             .Distinct();
     }
 
+    private static IEnumerable<string> GetCatalogSeriesIds(string rawId) =>
+        new[] { rawId, rawId.Trim(), MediaCatalogIdentity.Create(MediaObservationSiteIdentifiers.Simkl, rawId).ProviderMediaId }
+            .Distinct(StringComparer.Ordinal);
+
     public Task CacheProviderEpisodeCatalogAsync(
         Guid mediaTitleId,
         string provider,
@@ -360,7 +401,8 @@ public class MediaEpisodeIdentityService(
     {
         var normalizedProvider = provider.Trim().ToLowerInvariant();
         var normalizedSeriesId = providerSeriesId.Trim();
-        if (normalizedProvider != MediaObservationSiteIdentifiers.Simkl || normalizedSeriesId.Length == 0)
+        if (normalizedProvider != MediaObservationSiteIdentifiers.Simkl || normalizedSeriesId.Length == 0
+            || MediaProviderIdentitySafety.IsSyncHeld(normalizedProvider, providerSeriesId))
         {
             return;
         }
@@ -377,11 +419,11 @@ public class MediaEpisodeIdentityService(
         var providerLink = db.MediaProviderLinks.Local.FirstOrDefault(link =>
                 link.MediaTitleId == mediaTitleId
                 && link.Provider == normalizedProvider
-                && link.ExternalId == normalizedSeriesId)
+                && link.ExternalId == providerSeriesId)
             ?? await db.MediaProviderLinks.FirstOrDefaultAsync(link =>
                 link.MediaTitleId == mediaTitleId
                 && link.Provider == normalizedProvider
-                && link.ExternalId == normalizedSeriesId,
+                && link.ExternalId == providerSeriesId,
                 cancellationToken);
         if (providerLink is not null)
         {
@@ -410,10 +452,11 @@ public class MediaEpisodeIdentityService(
             .OrderBy(episode => episode.EpisodeNumber)
             .ToListAsync(cancellationToken);
         var episodesByNumber = episodes.ToDictionary(episode => episode.EpisodeNumber);
+        var catalogSeriesIds = GetCatalogSeriesIds(providerSeriesId).ToArray();
         var existingContents = episodes
             .SelectMany(episode => episode.ProviderContents)
             .Where(content => content.Provider == normalizedProvider
-                && content.ProviderSeriesId == normalizedSeriesId)
+                && content.ProviderSeriesId is { } seriesId && catalogSeriesIds.Contains(seriesId))
             .ToList();
         var existingByKey = existingContents
             .Where(content => content.ProviderContentKey is not null)
@@ -423,14 +466,11 @@ public class MediaEpisodeIdentityService(
             .Where(content => content.ProviderSequenceNumber is > 0)
             .OrderBy(content => content.ProviderSequenceNumber)
             .ToList();
-        var incomingKeys = orderedRegularEpisodes
-            .Select(item => GetProviderContentKey(normalizedSeriesId, item))
-            .ToList();
         var changesExistingSequence = existingSequence.Any(content =>
             content.ProviderSequenceNumber is { } sequence
-            && sequence <= incomingKeys.Count
+            && sequence <= orderedRegularEpisodes.Count
             && content.ProviderContentKey is { } existingKey
-            && existingKey != incomingKeys[sequence - 1]);
+            && existingKey != GetProviderContentKey(content.ProviderSeriesId!, orderedRegularEpisodes[sequence - 1]));
         var isShorterThanExistingCache = orderedRegularEpisodes.Count < existingSequence.Count;
         var hasTrustedCompleteCatalog = contiguousEpisodes.Count == orderedRegularEpisodes.Count
             && expectedEpisodeCount is > 0
@@ -482,15 +522,18 @@ public class MediaEpisodeIdentityService(
                 episode.UpdatedAt = now;
             }
 
-            var contentKey = GetProviderContentKey(normalizedSeriesId, providerEpisode);
-            if (!existingByKey.TryGetValue(contentKey, out var content))
+            var content = catalogSeriesIds.Select(id => existingByKey.GetValueOrDefault(GetProviderContentKey(id, providerEpisode)))
+                .FirstOrDefault(existing => existing is not null);
+            if (content is null)
             {
+                var contentKey = GetProviderContentKey(normalizedSeriesId, providerEpisode);
                 content = new MediaEpisodeProviderContent
                 {
                     Id = Guid.NewGuid(),
                     MediaEpisodeId = episode.Id,
                     Provider = normalizedProvider,
-                    ProviderContentKey = contentKey
+                    ProviderContentKey = contentKey,
+                    ProviderSeriesId = normalizedSeriesId
                 };
                 db.MediaEpisodeProviderContents.Add(content);
                 existingByKey[contentKey] = content;
@@ -498,7 +541,6 @@ public class MediaEpisodeIdentityService(
 
             content.MediaEpisodeId = episode.Id;
             content.MediaEpisode = episode;
-            content.ProviderSeriesId = normalizedSeriesId;
             content.ProviderSeasonNumber = providerEpisode.SeasonNumber;
             content.ProviderEpisodeNumber = providerEpisode.EpisodeNumber;
             content.ProviderSequenceNumber = canonicalEpisodeNumber;

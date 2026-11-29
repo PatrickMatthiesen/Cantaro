@@ -392,12 +392,13 @@ public sealed class SimklMediaProvider(
                     .FirstOrDefault(item => item.ProviderMediaId == canonicalMediaId);
                 verifiedEpisodes = current?.WatchedEpisodes ?? [];
                 var currentEpisodeKeys = verifiedEpisodes.Select(SimklJson.EpisodeKey).ToHashSet();
-                if ((current is null) != (remoteItem is null)
-                    || current?.LastRemoteUpdateAt != remoteItem?.LastRemoteUpdateAt
-                    || !currentEpisodeKeys.SetEquals((expectedEpisodes ?? []).Select(SimklJson.EpisodeKey)))
+                var confirmedEpisodeKeys = request.ConfirmedSimklEpisodeKeys;
+                if (expectMissing ? current is not null
+                    : current?.LastRemoteUpdateAt != expectedVersion || confirmedEpisodeKeys is null
+                        || !currentEpisodeKeys.SetEquals(confirmedEpisodeKeys))
                 {
                     throw new PlatformApiException(
-                        "platform_sync_conflict", "SIMKL changed after the sync preview. Create a new preview.", 409);
+                        "platform_sync_conflict", "SIMKL episode history could not be verified against the sync preview. Create a new preview.", 409);
                 }
             }
             (result, expectedEpisodes) = await WriteProgressAsync(userId, request.ProviderMediaId,
