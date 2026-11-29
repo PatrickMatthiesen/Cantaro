@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "dev": "vite",
     "build": "vite build && tsc -b",
@@ -17,7 +17,7 @@
   "dependencies": {
     "@cantaro/client-shared": "workspace:*",
     "@tanstack/react-router": "^1.170.46",
-    "lucide-react": "^1.81.0",
+    "lucide-react": "^1.84.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-easy-crop": "^6.2.5",
@@ -26,18 +26,19 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@tailwindcss/vite": "^4.3.5",
-    "@tanstack/router-plugin": "^1.169.0",
+    "@tanstack/router-plugin": "^1.170.0",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
     "eslint-plugin-tailwindcss": "^4.4.0",
     "globals": "^17.14.0",
-    "typescript": "~6.0.3",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "typescript-eslint": "^8.74.0",
+    "typescript-native": "npm:typescript@~7.0.2",
     "vite": "^8.4.0"
   }
 }

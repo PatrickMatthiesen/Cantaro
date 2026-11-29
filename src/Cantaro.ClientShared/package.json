@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "exports": {
     "./auth": "./src/auth/index.ts",
     "./brand/cantaro-icon-source.png": "./src/brand/cantaro-icon-source.png",
@@ -19,9 +19,9 @@
     "check:fallow": "bunx fallow"
   },
   "dependencies": {
-    "@thesvg/react": "^4.0.18",
+    "@thesvg/react": "^4.0.20",
     "dompurify": "^3.5.0",
-    "lucide-react": "^1.81.0",
+    "lucide-react": "^1.84.0",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
@@ -31,6 +31,6 @@
   "devDependencies": {
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "typescript": "~6.0.3"
+    "typescript-native": "npm:typescript@~7.0.2"
   }
 }

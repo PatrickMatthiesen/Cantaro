@@ -72,7 +72,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:18.3
+        image: postgres:18.7
         env:
           POSTGRES_DB: cantaro_test
           POSTGRES_PASSWORD: cantaro-ci-test
@@ -101,7 +101,7 @@ jobs:
           global-json-file: global.json
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ hashFiles('**/*.csproj', 'global.json', 'NuGet.config') }}-${{ needs.changes.outputs.apphost }}
@@ -110,7 +110,7 @@ jobs:
       - name: Cache Aspire CLI
         if: needs.changes.outputs.apphost == 'true'
         id: aspire-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.aspire/bin
           key: ${{ runner.os }}-${{ runner.arch }}-aspire-${{ env.ASPIRE_VERSION }}
@@ -150,10 +150,10 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
 
       - name: Cache Bun packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
@@ -190,10 +190,10 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
 
       - name: Cache Bun packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
