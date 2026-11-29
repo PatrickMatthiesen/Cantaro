@@ -138,6 +138,7 @@ builder.Services.AddScoped<IMediaProvider, SimklMediaProvider>();
 builder.Services.AddScoped<MediaLibraryImportService>();
 builder.Services.AddScoped<MediaProviderInitialSyncService>();
 builder.Services.AddSingleton<MediaProviderInitialSyncGate>();
+builder.Services.AddSingleton<MediaProviderLinkMutationTracker>();
 builder.Services.AddScoped<MediaTitleRelationSyncService>();
 builder.Services.AddScoped<MediaFranchiseGraphService>();
 builder.Services.AddSingleton<MediaRelationGraphRefreshQueue>();

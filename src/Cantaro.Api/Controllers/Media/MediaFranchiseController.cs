@@ -40,7 +40,14 @@ public sealed class MediaFranchiseController(
             .Where(title => title.Id == mediaTitleId)
             .SelectMany(title => title.ProviderLinks)
             .Where(link => link.Provider == AniListProvider)
-            .Select(link => new { link.MediaTitleId, link.ExternalId, link.RelationsLastVerifiedAt })
+            .Select(link => new
+            {
+                link.Id,
+                link.MediaTitleId,
+                link.ExternalId,
+                link.RelationsSnapshotId,
+                link.RelationsLastVerifiedAt
+            })
             .SingleOrDefaultAsync(cancellationToken);
 
         if (root is null)
@@ -75,6 +82,11 @@ public sealed class MediaFranchiseController(
                     user.Id,
                     provider,
                     root.ExternalId,
+                    new MediaTitleRelationSyncService.RefreshRoot(
+                        root.Id,
+                        root.MediaTitleId,
+                        root.RelationsSnapshotId,
+                        root.RelationsLastVerifiedAt),
                     cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

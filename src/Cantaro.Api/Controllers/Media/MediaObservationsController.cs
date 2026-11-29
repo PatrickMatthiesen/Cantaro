@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace Cantaro.Api.Controllers;
 
@@ -739,32 +740,64 @@ public class MediaObservationsController(
         }
 
         var providerMediaIds = synonymsByProviderMediaId.Keys.ToList();
-        var links = await _dbContext.MediaProviderLinks
-            .Include(link => link.MediaTitle)
-            .Where(link => link.Provider == providerId
-                && providerMediaIds.Contains(link.ExternalId))
-            .ToListAsync(cancellationToken);
-        var changed = false;
-        foreach (var link in links)
+        var options = (DbContextOptions<ApplicationDbContext>)_dbContext.GetService<IDbContextOptions>();
+        for (var attempt = 0; ; attempt++)
         {
-            if (link.MediaTitle is not { } title
-                || !synonymsByProviderMediaId.TryGetValue(link.ExternalId, out var synonyms)
-                || title.Synonyms.SequenceEqual(synonyms, StringComparer.OrdinalIgnoreCase))
+            await using var db = new ApplicationDbContext(options);
+            var links = await db.MediaProviderLinks
+                .Include(link => link.MediaTitle)
+                .Where(link => link.Provider == providerId
+                    && providerMediaIds.Contains(link.ExternalId))
+                .ToListAsync(cancellationToken);
+            var changedIds = new List<Guid>();
+            foreach (var link in links)
             {
-                continue;
+                if (link.MediaTitle is not { } title
+                    || !synonymsByProviderMediaId.TryGetValue(link.ExternalId, out var synonyms)
+                    || title.Synonyms.SequenceEqual(synonyms, StringComparer.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                title.Synonyms = synonyms;
+                title.UpdatedAt = DateTimeOffset.UtcNow;
+                changedIds.Add(title.Id);
             }
 
-            title.Synonyms = synonyms;
-            title.UpdatedAt = DateTimeOffset.UtcNow;
-            changed = true;
-        }
+            if (changedIds.Count == 0)
+            {
+                return false;
+            }
 
-        if (changed)
-        {
-            await _dbContext.SaveChangesAsync(cancellationToken);
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+                foreach (var updatedTitleId in changedIds)
+                {
+                    var tracked = _dbContext.ChangeTracker.Entries<MediaTitle>()
+                        .FirstOrDefault(entry => entry.Entity.Id == updatedTitleId && entry.State == EntityState.Unchanged);
+                    if (tracked is not null)
+                    {
+                        await tracked.ReloadAsync(cancellationToken);
+                    }
+                }
+                return true;
+            }
+            catch (DbUpdateConcurrencyException exception) when (attempt < 2)
+            {
+                _logger.LogDebug(
+                    exception,
+                    "Retrying known title synonym refresh after concurrent media title update, attempt {Attempt}.",
+                    attempt + 1);
+            }
+            catch (DbUpdateConcurrencyException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Skipping known title synonym refresh after repeated concurrent media title updates.");
+                return false;
+            }
         }
-
-        return changed;
     }
 
     private async Task<List<MediaObservationProviderChoiceDto>> MapProviderChoicesAsync(

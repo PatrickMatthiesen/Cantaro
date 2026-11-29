@@ -114,6 +114,121 @@ public sealed class MediaRelationGraphRefreshWorkerTests
             (edge.MediaTitleId, edge.RelatedMediaTitleId, edge.RelationType));
     }
 
+    [PostgresFact]
+    public async Task SyncAsync_RetriesWhenConcurrentCatalogWriteInsertsNodeLink()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var baseOptions = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString()).Options;
+        var rootTitle = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Root", MediaKind = MediaKinds.Anime,
+            SupportsEpisodeProgress = true, PrimaryProgressDimension = MediaProgressDimensions.Episode,
+            ReleaseStatusDimension = MediaProgressDimensions.Episode
+        };
+        schema.Db.AddRange(rootTitle, new MediaProviderLink
+        {
+            Id = Guid.NewGuid(), MediaTitleId = rootTitle.Id, Provider = "anilist", ExternalId = "100",
+            LinkSource = MediaMappingSources.Imported, LastVerifiedAt = DateTimeOffset.UtcNow.AddHours(-1)
+        });
+        await schema.Db.SaveChangesAsync(token);
+
+        var interceptor = new FirstSaveInterceptor(async ct =>
+        {
+            await using var contender = new ApplicationDbContext(baseOptions);
+            var concurrentTitle = new MediaTitle
+            {
+                Id = Guid.NewGuid(), CanonicalTitle = "Concurrent Sequel", MediaKind = MediaKinds.Anime,
+                SupportsEpisodeProgress = true, PrimaryProgressDimension = MediaProgressDimensions.Episode,
+                ReleaseStatusDimension = MediaProgressDimensions.Episode
+            };
+            contender.AddRange(concurrentTitle, new MediaProviderLink
+            {
+                Id = Guid.NewGuid(), MediaTitleId = concurrentTitle.Id, Provider = "anilist", ExternalId = "300",
+                LinkSource = MediaMappingSources.Automatic, LastVerifiedAt = DateTimeOffset.UtcNow.AddMinutes(-5)
+            });
+            await contender.SaveChangesAsync(ct);
+        });
+        var writerOptions = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString()).AddInterceptors(interceptor).Options;
+        await using var writer = new ApplicationDbContext(writerOptions);
+        var sync = new MediaTitleRelationSyncService(writer, NullLogger<MediaTitleRelationSyncService>.Instance);
+        var provider = new StubRelationGraphProvider((_, _) => Task.CompletedTask,
+            CreateOverlappingSnapshot("100", "300", "Synced"));
+
+        var result = await sync.SyncAsync(42, provider, "100", token);
+
+        Assert.Equal(1, interceptor.InterceptCount);
+        Assert.True(result.IsComplete);
+        Assert.Equal(2, await schema.Db.MediaTitles.AsNoTracking().CountAsync(token));
+        Assert.Equal(2, await schema.Db.MediaProviderLinks.AsNoTracking().CountAsync(token));
+        Assert.Single(await schema.Db.MediaTitleRelations.AsNoTracking().ToListAsync(token));
+    }
+
+    [PostgresFact]
+    public async Task SyncAsync_RetriesWhenConcurrentMetadataWriteUpdatesTitle()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var baseOptions = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString()).Options;
+        var rootTitle = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Root", Synonyms = ["Old Alias"], MediaKind = MediaKinds.Anime,
+            SupportsEpisodeProgress = true, PrimaryProgressDimension = MediaProgressDimensions.Episode,
+            ReleaseStatusDimension = MediaProgressDimensions.Episode
+        };
+        schema.Db.AddRange(rootTitle, new MediaProviderLink
+        {
+            Id = Guid.NewGuid(), MediaTitleId = rootTitle.Id, Provider = "anilist", ExternalId = "100",
+            LinkSource = MediaMappingSources.Imported, LastVerifiedAt = DateTimeOffset.UtcNow.AddHours(-1)
+        });
+        await schema.Db.SaveChangesAsync(token);
+
+        var interceptor = new FirstSaveInterceptor(async ct =>
+        {
+            await using var contender = new ApplicationDbContext(baseOptions);
+            var existing = await contender.MediaTitles.SingleAsync(title => title.Id == rootTitle.Id, ct);
+            existing.Synonyms = ["Concurrent Alias"];
+            await contender.SaveChangesAsync(ct);
+        });
+        var writerOptions = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString()).AddInterceptors(interceptor).Options;
+        await using var writer = new ApplicationDbContext(writerOptions);
+        var sync = new MediaTitleRelationSyncService(writer, NullLogger<MediaTitleRelationSyncService>.Instance);
+        var snapshot = CreateSnapshot("100");
+        snapshot.Nodes[0].Title = "Updated Root";
+        snapshot.Nodes[0].Synonyms = ["Synced Alias"];
+        var provider = new StubRelationGraphProvider((_, _) => Task.CompletedTask, snapshot);
+
+        var result = await sync.SyncAsync(42, provider, "100", token);
+
+        Assert.Equal(1, interceptor.InterceptCount);
+        Assert.True(result.IsComplete);
+        var updated = await schema.Db.MediaTitles.AsNoTracking().SingleAsync(title => title.Id == rootTitle.Id, token);
+        Assert.Equal("Updated Root", updated.CanonicalTitle);
+        Assert.Equal(["Synced Alias"], updated.Synonyms);
+    }
+
+    private sealed class FirstSaveInterceptor(Func<CancellationToken, Task> onFirstSave) : SaveChangesInterceptor
+    {
+        public int InterceptCount { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (InterceptCount == 0)
+            {
+                InterceptCount++;
+                await onFirstSave(cancellationToken);
+            }
+            return result;
+        }
+    }
+
     private sealed class MappingLockInterceptor : DbCommandInterceptor
     {
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
