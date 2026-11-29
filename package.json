@@ -1,7 +1,7 @@
 {
     "name": "cantaro-repo",
     "private": true,
-    "packageManager": "bun@1.4.4",
+    "packageManager": "bun@1.4.5",
     "workspaces": [
         "src/Cantaro.ClientShared",
         "src/Cantaro.Web",
@@ -30,6 +30,6 @@
         "compose:up": "docker compose -p cantaro up"
     },
     "devDependencies": {
-        "postcss": "^8.5.33"
+        "postcss": "^8.5.34"
     }
 }
