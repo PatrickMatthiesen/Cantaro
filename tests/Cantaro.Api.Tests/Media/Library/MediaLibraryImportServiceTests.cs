@@ -344,7 +344,7 @@ public class MediaLibraryImportServiceTests
         var importSave = new ImportSavePause();
         await using var importDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
             .AddInterceptors(importSave).Options);
-        var relinkLock = new RelinkLockAttempt();
+        var relinkLock = new MappingLockAttempt();
         await using var relinkDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
             .AddInterceptors(relinkLock).Options);
         var linkService = new MediaLibraryLinkService(relinkDb, NullLogger<MediaLibraryLinkService>.Instance);
@@ -404,6 +404,118 @@ public class MediaLibraryImportServiceTests
         var persistedLink = await db.MediaProviderLinks.AsNoTracking().SingleAsync(token);
         Assert.Equal(link.Id, persistedLink.Id);
         Assert.Equal(originalId, persistedLink.ExternalId);
+    }
+
+    [PostgresFact]
+    public async Task ImportAsync_SimklAccountSwitchWhileWaitingForMappingLockDiscardsFetchedLibrary()
+    {
+        const string provider = "simkl";
+        const string replacementAccountId = "viewer-b";
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (user, account) = await SeedAccountAsync(db, 214, provider);
+        var anilistAccount = new ConnectedServiceAccount
+        {
+            UserId = user.Id,
+            Service = "anilist",
+            ExternalAccountId = "viewer-214-anilist"
+        };
+        db.Add(anilistAccount);
+        await db.SaveChangesAsync();
+
+        var originalAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var seed = MakeImport(originalAt, progress: 4);
+        seed.ProviderId = provider;
+        seed.Items[0].ProviderMediaId = "anime:42";
+        var service = MakeService(db);
+        await service.ImportAsync(user.Id, account, seed, default);
+        var anilistImport = MakeImport(originalAt, progress: 4);
+        anilistImport.Items[0].CrossReferences =
+        [
+            new() { ProviderId = provider, ProviderMediaId = "anime:42" }
+        ];
+        await service.ImportAsync(user.Id, anilistAccount, anilistImport, default);
+        var originalTitle = await db.MediaTitles.SingleAsync();
+        var originalEntry = await db.MediaLibraryEntries.SingleAsync();
+        var simklBinding = await db.MediaLibraryProviderBindings.SingleAsync(
+            binding => binding.ConnectedServiceAccountId == account.Id);
+
+        var expected = MediaProviderWriteAccount.From(account);
+        var fetched = MakeImport(originalAt.AddMinutes(1), progress: 9, score: 90);
+        fetched.ProviderId = provider;
+        fetched.Items[0].ProviderMediaId = "anime:42";
+        fetched.Items = [fetched.Items[0], new()
+        {
+            ProviderMediaId = "anime:43",
+            Title = "Title only in account A",
+            MediaKind = MediaKinds.Anime,
+            Status = MediaLibraryStatuses.Current,
+            PrimaryProgressDimension = MediaProgressDimensions.Episode,
+            ReleaseStatusDimension = MediaProgressDimensions.Episode,
+            ProgressEpisodes = 5
+        }];
+
+        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
+        await using var lockDb = new ApplicationDbContext(options);
+        var importLock = new MappingLockAttempt();
+        await using var importDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
+            .AddInterceptors(importLock).Options);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var lockPid = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holding = MediaProviderSeasonMappingService.WithWriteAsync(lockDb, async () =>
+        {
+            lockPid.SetResult(((NpgsqlConnection)lockDb.Database.GetDbConnection()).ProcessID);
+            await release.Task.WaitAsync(token);
+            return true;
+        }, token);
+
+        Task<MediaLibraryImportPersistenceResult>? importing = null;
+        Exception? importException = null;
+        try
+        {
+            var holderPid = await lockPid.Task.WaitAsync(token);
+            importing = MakeService(importDb).ImportAsync(user.Id, expected, fetched, token);
+            Assert.Same(importLock.Pid.Task, await Task.WhenAny(importing, importLock.Pid.Task).WaitAsync(token));
+            var importPid = await importLock.Pid.Task;
+            while (!importing.IsCompleted && !await db.Database.SqlQuery<bool>($"""
+                SELECT {holderPid} = ANY(pg_blocking_pids({importPid})) AS "Value"
+                """).SingleAsync(token))
+            {
+                await Task.Delay(10, token);
+            }
+            Assert.False(importing.IsCompleted);
+
+            // Switch the identity on the same row and detach A's history while import is blocked.
+            account.ExternalAccountId = replacementAccountId;
+            simklBinding.ConnectedServiceAccountId = null;
+            await db.SaveChangesAsync(token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await holding;
+            if (importing is { } importTask)
+                importException = await Record.ExceptionAsync(() => importTask);
+        }
+
+        Assert.Equal("platform_account_changed", Assert.IsType<PlatformApiException>(importException).Code);
+        Assert.Equal(replacementAccountId, await db.ConnectedServiceAccounts.Where(row => row.Id == expected.Id)
+            .Select(row => row.ExternalAccountId).SingleAsync(token));
+        var entry = await db.MediaLibraryEntries.AsNoTracking().SingleAsync(token);
+        Assert.Equal(originalEntry.Id, entry.Id);
+        Assert.Equal(4, entry.ProgressEpisodes);
+        Assert.Equal(87.5m, entry.Score);
+        var bindings = await db.MediaLibraryProviderBindings.AsNoTracking().ToListAsync(token);
+        Assert.Equal(2, bindings.Count);
+        var detached = Assert.Single(bindings, binding => binding.Id == simklBinding.Id);
+        Assert.Null(detached.ConnectedServiceAccountId);
+        Assert.Equal(expected.ExternalId, detached.ProviderAccountId);
+        Assert.Equal(originalAt, detached.LastRemoteUpdateAt);
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync(token));
+        Assert.Equal(originalTitle.Id, await db.MediaTitles.Select(title => title.Id).SingleAsync(token));
+        Assert.Equal(2, await db.MediaProviderLinks.CountAsync(token));
     }
 
     [Fact]
@@ -608,7 +720,7 @@ public class MediaLibraryImportServiceTests
         }
     }
 
-    private sealed class RelinkLockAttempt : DbCommandInterceptor
+    private sealed class MappingLockAttempt : DbCommandInterceptor
     {
         public TaskCompletionSource<int> Pid { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

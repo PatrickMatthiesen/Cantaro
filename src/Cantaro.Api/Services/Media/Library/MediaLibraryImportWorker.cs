@@ -61,8 +61,20 @@ public sealed class MediaLibraryImportWorker(
             throw new PlatformApiException("platform_account_changed", "The connected account changed. Start a new import for this account.", 409);
         ProviderReconnectState.RequireUsable(account);
         Publish(workItem, "running");
-        var importResult = await provider.ImportLibraryAsync(workItem.UserId, cancellationToken);
-        var persisted = await importService.ImportAsync(workItem.UserId, account, importResult, cancellationToken);
+        MediaProviderLibraryImportResult importResult;
+        MediaLibraryImportPersistenceResult persisted;
+        if (provider is SimklMediaProvider simkl)
+        {
+            var expected = MediaProviderWriteAccount.From(account);
+            importResult = await simkl.ImportLibraryAsync(expected, cancellationToken);
+            persisted = await importService.ImportAsync(workItem.UserId, expected, importResult, cancellationToken);
+        }
+        else
+        {
+            importResult = await provider.ImportLibraryAsync(workItem.UserId, cancellationToken);
+            persisted = await importService.ImportAsync(workItem.UserId, account, importResult, cancellationToken);
+        }
+
         if (provider is IMediaRelationGraphProvider relationProvider)
         {
             var animeProviderMediaIds = importResult.Items

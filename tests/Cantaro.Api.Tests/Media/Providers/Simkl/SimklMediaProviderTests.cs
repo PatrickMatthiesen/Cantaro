@@ -61,12 +61,70 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(DateTimeOffset.Parse("2020-01-01T00:00:00Z"), Assert.Single(imported.Items).LastRemoteUpdateAt);
         Assert.Contains("/sync/all-items/movies", fixture.Handler.Paths);
         Assert.DoesNotContain("/sync/all-items", fixture.Handler.Paths);
-        Assert.Same(oldSnapshot, await fixture.Db.MediaProviderLibrarySnapshots.SingleAsync());
+        await fixture.Db.Entry(oldSnapshot).ReloadAsync();
         Assert.Contains("\"formatVersion\":1", oldSnapshot.Cursor);
         var callsAfterRebuild = fixture.Handler.Paths.Count;
         await fixture.Provider.ImportLibraryAsync(1, CancellationToken.None);
         Assert.Equal(callsAfterRebuild + 1, fixture.Handler.Paths.Count);
         Assert.Equal("/sync/activities", fixture.Handler.Paths.Last());
+    }
+
+    [Fact]
+    public async Task FreshSyncReadRecoversFromSameTimestampHistoryConflictWithoutUpdatingSnapshot()
+    {
+        var episode = 1;
+        await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/sync/activities" => Json("""{"all":"2026-09-01T00:00:00Z"}"""),
+            "/sync/all-items/shows" or "/sync/all-items/movies" => Json("{}"),
+            "/sync/all-items/anime" => Json($$$"""
+                {"anime":[{"status":"watching","updated_at":"2026-09-01T00:00:00Z",
+                  "show":{"title":"Anime","ids":{"simkl":123}},
+                  "seasons":[{"number":1,"episodes":[{"number":{{{episode}}}}]}]}]}
+                """),
+            "/sync/history/remove" => Json("{}"),
+            _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
+        });
+        var imported = Assert.Single((await fixture.Provider.ImportLibraryAsync(1, default)).Items);
+        var original = await fixture.Db.MediaProviderLibrarySnapshots.AsNoTracking().SingleAsync();
+        var request = new MediaLibraryStateSyncRequest
+        {
+            ProviderMediaId = imported.ProviderMediaId,
+            Status = imported.Status,
+            UpdateStatus = false,
+            UpdateScore = false,
+            WatchedEpisodes = [],
+            LastKnownRemoteUpdateAt = imported.LastRemoteUpdateAt,
+            ConfirmedSimklEpisodeKeys = imported.WatchedEpisodes!.Select(SimklJson.EpisodeKey).ToArray()
+        };
+
+        episode = 2;
+        var callsBeforeConflict = fixture.Handler.Paths.Count;
+        var conflict = await Assert.ThrowsAsync<PlatformApiException>(
+            () => fixture.Provider.SyncLibraryStateAsync(1, request, default));
+        Assert.Equal("platform_sync_conflict", conflict.Code);
+        Assert.Equal(["/sync/all-items/anime"], fixture.Handler.Paths.Skip(callsBeforeConflict));
+
+        var callsBeforePreview = fixture.Handler.Paths.Count;
+        var fresh = Assert.Single((await fixture.Provider.ReadLibraryForSyncAsync(1, default)).Items);
+        Assert.Equal(["/sync/all-items/shows", "/sync/all-items/movies", "/sync/all-items/anime"],
+            fixture.Handler.Paths.Skip(callsBeforePreview));
+        Assert.Equal(imported.LastRemoteUpdateAt, fresh.LastRemoteUpdateAt);
+        Assert.Equal("1:2", SimklJson.EpisodeKey(Assert.Single(fresh.WatchedEpisodes!)));
+        request.ConfirmedSimklEpisodeKeys = fresh.WatchedEpisodes!.Select(SimklJson.EpisodeKey).ToArray();
+        var callsBeforeWrite = fixture.Handler.Paths.Count;
+        await fixture.Provider.SyncLibraryStateAsync(1, request, default);
+        Assert.Equal(["/sync/all-items/anime", "/sync/history/remove"], fixture.Handler.Paths.Skip(callsBeforeWrite));
+        Assert.Contains("\"episodes\":[{\"number\":2}]", fixture.Handler.Bodies[^1]);
+
+        var callsBeforeImport = fixture.Handler.Paths.Count;
+        var cached = Assert.Single((await fixture.Provider.ImportLibraryAsync(1, default)).Items);
+        Assert.Equal(["/sync/activities"], fixture.Handler.Paths.Skip(callsBeforeImport));
+        Assert.Equal("1:1", SimklJson.EpisodeKey(Assert.Single(cached.WatchedEpisodes!)));
+        var persisted = await fixture.Db.MediaProviderLibrarySnapshots.AsNoTracking().SingleAsync();
+        Assert.Equal(original.Cursor, persisted.Cursor);
+        Assert.Equal(original.ItemsJson, persisted.ItemsJson);
+        Assert.Equal(original.UpdatedAt, persisted.UpdatedAt);
     }
 
     [Fact]
@@ -389,11 +447,10 @@ public sealed class SimklMediaProviderTests
     [Theory]
     [InlineData("anime:123", "episode-added")]
     [InlineData("anime:00123", "episode-added")]
-    [InlineData("anime:123", "episode-added-with-snapshot")]
     [InlineData("anime:123", "version-changed")]
     [InlineData("anime:123", "item-removed")]
     [InlineData("anime:123", "item-added")]
-    public async Task ConfirmedProgressSyncRejectsChangesAfterPreflight(string providerMediaId, string change)
+    public async Task ConfirmedProgressSyncRejectsChangesAfterPreview(string providerMediaId, string change)
     {
         var animeReads = 0;
         HttpResponseMessage ReadAnime()
@@ -403,7 +460,7 @@ public sealed class SimklMediaProviderTests
                 return Json("{}");
 
             var version = repeatedRead && change == "version-changed" ? 2 : 1;
-            var addedEpisode = repeatedRead && change is "episode-added" or "episode-added-with-snapshot"
+            var addedEpisode = repeatedRead && change == "episode-added"
                 ? """,{"number":4}""" : "";
             return Json($$$"""
                 {"anime":[{"status":"watching","updated_at":"2026-09-0{{{version}}}T00:00:00Z",
@@ -420,20 +477,19 @@ public sealed class SimklMediaProviderTests
             "/sync/history" or "/sync/history/remove" or "/sync/add-to-list" or "/sync/ratings" => Json("{}"),
             _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
         });
-        if (change == "episode-added-with-snapshot")
-            await fixture.Provider.ImportLibraryAsync(1, CancellationToken.None);
+        var preview = await fixture.Provider.ReadLibraryForSyncAsync(1, CancellationToken.None);
+        var previousItem = preview.Items.SingleOrDefault();
 
         var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
-        var expectMissing = change == "item-added";
         var request = new MediaLibraryStateSyncRequest
         {
             ProviderMediaId = providerMediaId,
             Status = MediaLibraryStatuses.Planned,
             Score = 80m,
             WatchedEpisodes = [new() { EpisodeNumber = 1 }, new() { EpisodeNumber = 2 }],
-            LastKnownRemoteUpdateAt = expectMissing ? null : new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero),
-            ConfirmedSimklEpisodeKeys = expectMissing ? null : ["1:1", "1:2", "1:3"],
-            ExpectMissingRemote = expectMissing,
+            LastKnownRemoteUpdateAt = previousItem?.LastRemoteUpdateAt,
+            ConfirmedSimklEpisodeKeys = previousItem?.WatchedEpisodes?.Select(SimklJson.EpisodeKey).ToArray(),
+            ExpectMissingRemote = previousItem is null,
             WriteAccount = MediaProviderWriteAccount.From(account)
         };
 
@@ -452,7 +508,7 @@ public sealed class SimklMediaProviderTests
     [InlineData("legacy")]
     public async Task VersionedProgressSyncRequiresConfirmedEpisodeKeysBeforeWriting(string scenario)
     {
-        // Both dispatch reads return the same history and timestamp in each case.
+        // The same-timestamp edit differs from the confirmed keys alone.
         var addedEpisode = scenario == "same-timestamp-edit" ? """,{"number":4}""" : "";
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
         {
@@ -492,7 +548,7 @@ public sealed class SimklMediaProviderTests
             Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
         }
 
-        Assert.Equal(2, fixture.Handler.Paths.Count(path => path == "/sync/all-items/anime"));
+        Assert.Single(fixture.Handler.Paths, path => path == "/sync/all-items/anime");
     }
 
     [Theory]
@@ -506,10 +562,10 @@ public sealed class SimklMediaProviderTests
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
         {
             "/sync/activities" => Json($$$$"""{"all":"2026-09-0{{{{version}}}}T00:00:00Z","movies":{}}"""),
-            "/sync/all-items/movies" => Json("""
+            "/sync/all-items/movies" when version == 1 => Json("""
                 {"movies":[{"status":"plantowatch","updated_at":"2026-09-01T00:00:00Z","movie":{"title":"Movie","ids":{"simkl":123}}}]}
                 """),
-            "/sync/all-items" => Json($$$$"""
+            "/sync/all-items/movies" => Json($$$$"""
                 {"movies":[{"status":"completed","updated_at":"2026-09-0{{{{version}}}}T00:00:00Z","movie":{"title":"Movie","ids":{"simkl":123}}}]}
                 """),
             "/sync/all-items/shows" or "/sync/all-items/anime" => Json("{}"),
@@ -517,6 +573,7 @@ public sealed class SimklMediaProviderTests
             _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
         });
         await fixture.Provider.ImportLibraryAsync(1, CancellationToken.None);
+        var callsBeforeWrite = fixture.Handler.Paths.Count;
         version = changedAfterApply ? 3 : 2;
         var request = new MediaLibraryStateSyncRequest
         {
@@ -530,13 +587,13 @@ public sealed class SimklMediaProviderTests
                 fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None));
             Assert.Equal("platform_sync_conflict", exception.Code);
             Assert.Equal(409, exception.StatusCode);
-            Assert.DoesNotContain("/sync/add-to-list", fixture.Handler.Paths);
+            Assert.Equal(["/sync/all-items/movies"], fixture.Handler.Paths.Skip(callsBeforeWrite));
             return;
         }
 
         var result = await fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None);
         Assert.Equal(MediaLibraryStatuses.Planned, result.AppliedStatus);
-        Assert.Equal("/sync/add-to-list", fixture.Handler.Paths[^1]);
+        Assert.Equal(["/sync/all-items/movies", "/sync/add-to-list"], fixture.Handler.Paths.Skip(callsBeforeWrite));
         Assert.Contains("\"to\":\"plantowatch\"", fixture.Handler.Bodies[^1]);
     }
 
@@ -573,7 +630,7 @@ public sealed class SimklMediaProviderTests
 
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
         {
-            "/sync/activities" => Json($$$"""{"all":"2026-09-0{{{remoteVersion + 1}}}T00:00:00Z"}"""),
+            "/sync/activities" => Json("""{"all":"2026-09-01T00:00:00Z"}"""),
             "/sync/all-items/anime" when remoteVersion > 0 => ReadAnime(),
             "/sync/all-items/shows" or "/sync/all-items/movies" or "/sync/all-items/anime" => Json("{}"),
             "/sync/add-to-list" => AddToList(),
@@ -581,6 +638,8 @@ public sealed class SimklMediaProviderTests
             "/sync/ratings" => Json("""{"not_found":{"anime":[]}}"""),
             _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
         });
+        await fixture.Provider.ImportLibraryAsync(1, CancellationToken.None);
+        var callsBeforeWrite = fixture.Handler.Paths.Count;
         string? persisted = null;
         var request = new MediaLibraryStateSyncRequest
         {
@@ -600,6 +659,8 @@ public sealed class SimklMediaProviderTests
             Assert.Equal("platform_sync_conflict", exception.Code);
             Assert.Equal(0, scoreAttempts);
             Assert.Null(persisted);
+            Assert.Equal(["/sync/all-items/anime", "/sync/add-to-list", "/sync/all-items/anime"],
+                fixture.Handler.Paths.Skip(callsBeforeWrite));
             return;
         }
 
@@ -623,6 +684,9 @@ public sealed class SimklMediaProviderTests
             Assert.Equal(2, scoreAttempts);
         }
         Assert.Single(fixture.Handler.Paths, path => path == "/sync/add-to-list");
+        Assert.Equal(3, fixture.Handler.Paths.Skip(callsBeforeWrite).Count(path => path == "/sync/all-items/anime"));
+        Assert.DoesNotContain(fixture.Handler.Paths.Skip(callsBeforeWrite), path => path is
+            "/sync/activities" or "/sync/all-items" or "/sync/all-items/shows" or "/sync/all-items/movies");
     }
 
     [Fact]
@@ -742,6 +806,60 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(["/sync/add-to-list"], fixture.Handler.Paths);
     }
 
+    [Theory]
+    [InlineData(true, "/sync/activities")]
+    [InlineData(false, "/sync/activities")]
+    [InlineData(true, "/sync/all-items")]
+    [InlineData(false, "/sync/all-items")]
+    public async Task LibraryImportCannotReadOrOverwriteReplacementSnapshot(bool useCapturedAccount, string switchOnRequest)
+    {
+        const string replacementCursor = """{"formatVersion":1,"all":"2026-09-02T00:00:00Z","removed":{}}""";
+        const string replacementItems = """{"movie:222":{"providerMediaId":"movie:222","title":"Replacement","mediaKind":"movie","status":"completed"}}""";
+        var warmSnapshot = false;
+        ApplicationDbContext? db = null;
+        await using var fixture = await Fixture.CreateAsync(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (warmSnapshot && path == switchOnRequest)
+            {
+                ReplaceAccount(db!);
+                using var replacement = PlaylistReadIngestion.CreateContext(db!);
+                replacement.MediaProviderLibrarySnapshots.ExecuteUpdate(set => set
+                    .SetProperty(snapshot => snapshot.Cursor, replacementCursor)
+                    .SetProperty(snapshot => snapshot.ItemsJson, replacementItems));
+            }
+            return path switch
+            {
+                "/sync/activities" when warmSnapshot => Json("""{"all":"2026-09-02T00:00:00Z"}"""),
+                "/sync/activities" => Json("""{"all":"2026-09-01T00:00:00Z"}"""),
+                "/sync/all-items/shows" or "/sync/all-items/movies" or "/sync/all-items/anime" => Json("{}"),
+                "/sync/all-items" => Json("""
+                    {"movies":[{"status":"completed","movie":{"title":"Original","ids":{"simkl":111}}}]}
+                    """),
+                _ => throw new InvalidOperationException(path)
+            };
+        });
+        db = fixture.Db;
+        var account = MediaProviderWriteAccount.From(await db.ConnectedServiceAccounts.SingleAsync());
+        await fixture.Provider.ImportLibraryAsync(1, default);
+        warmSnapshot = true;
+        var callsBeforeImport = fixture.Handler.Paths.Count;
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => useCapturedAccount
+            ? fixture.Provider.ImportLibraryAsync(account, default)
+            : fixture.Provider.ImportLibraryAsync(1, default));
+
+        Assert.Equal("platform_account_changed", failure.Code);
+        string[] expectedPaths = switchOnRequest == "/sync/activities"
+            ? ["/sync/activities"]
+            : ["/sync/activities", "/sync/all-items"];
+        Assert.Equal(expectedPaths, fixture.Handler.Paths.Skip(callsBeforeImport));
+        Assert.All(fixture.Handler.Authorizations.Skip(callsBeforeImport), authorization => Assert.Equal("Bearer access-token", authorization));
+        var saved = await db.MediaProviderLibrarySnapshots.AsNoTracking().SingleAsync();
+        Assert.Equal(replacementCursor, saved.Cursor);
+        Assert.Equal(replacementItems, saved.ItemsJson);
+    }
+
     private static void ReplaceAccount(ApplicationDbContext db)
     {
         using var reauthentication = PlaylistReadIngestion.CreateContext(db);
@@ -752,15 +870,17 @@ public sealed class SimklMediaProviderTests
             .SetProperty(item => item.TokenVersion, item => item.TokenVersion + 1));
     }
 
-    [Fact]
-    public async Task ConnectingDifferentAccountDetachesOldBindingsAndCancelsQueuedWrites()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ReconnectingOnlyDetachesBindingsAndCancelsQueuedWritesOnAccountSwitch(int externalAccountId)
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
         {
             "/oauth2/token" => Json("""
                 {"access_token":"new-token","refresh_token":"new-refresh","expires_in":604800,"scope":"media:read media:write"}
                 """),
-            "/users/settings" => Json("""{"user":{"name":"new user"},"account":{"id":2}}"""),
+            "/users/settings" => Json($$$"""{"user":{"name":"new user"},"account":{"id":{{{externalAccountId}}}}}"""),
             "/oauth2/revoke" => Json("{}"),
             _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
         });
@@ -786,11 +906,25 @@ public sealed class SimklMediaProviderTests
         await fixture.Db.SaveChangesAsync();
 
         var connected = await fixture.Provider.ExchangeCodeAndSaveAsync(1, "code", "https://cantaro.test/callback", "verifier", CancellationToken.None);
-        Assert.Equal("2", connected.ExternalAccountId);
-        Assert.Null((await fixture.Db.MediaLibraryProviderBindings.SingleAsync()).ConnectedServiceAccountId);
-        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
-        Assert.Empty(await fixture.Db.MediaProviderLibrarySnapshots.ToListAsync());
-        Assert.Contains("/oauth2/revoke", fixture.Handler.Paths);
+        Assert.Equal(account.Id, connected.Id);
+        Assert.Equal(account.TokenVersion + 1, connected.TokenVersion);
+        var savedBinding = await fixture.Db.MediaLibraryProviderBindings.AsNoTracking().SingleAsync();
+        if (externalAccountId == 1)
+        {
+            Assert.Equal("1", connected.ExternalAccountId);
+            Assert.Equal(account.Id, savedBinding.ConnectedServiceAccountId);
+            Assert.Single(await fixture.Db.MediaProviderOperations.ToListAsync());
+            Assert.Single(await fixture.Db.MediaProviderLibrarySnapshots.ToListAsync());
+            Assert.DoesNotContain("/oauth2/revoke", fixture.Handler.Paths);
+        }
+        else
+        {
+            Assert.Equal("2", connected.ExternalAccountId);
+            Assert.Null(savedBinding.ConnectedServiceAccountId);
+            Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+            Assert.Empty(await fixture.Db.MediaProviderLibrarySnapshots.ToListAsync());
+            Assert.Single(fixture.Handler.Paths, path => path == "/oauth2/revoke");
+        }
     }
 
     [Fact]

@@ -19,9 +19,19 @@ public class MediaLibraryImportService(
     private readonly MediaCatalogCanonicalizationService _catalogCanonicalizationService = catalogCanonicalizationService;
     private readonly ILogger<MediaLibraryImportService> _logger = logger;
 
-    public async Task<MediaLibraryImportPersistenceResult> ImportAsync(
+    public Task<MediaLibraryImportPersistenceResult> ImportAsync(
         int userId,
         ConnectedServiceAccount account,
+        MediaProviderLibraryImportResult importResult,
+        CancellationToken cancellationToken,
+        bool fanOutChanges = true,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds = null) =>
+        ImportAsync(userId, MediaProviderWriteAccount.From(account), importResult,
+            cancellationToken, fanOutChanges, expectedTitleIds);
+
+    internal async Task<MediaLibraryImportPersistenceResult> ImportAsync(
+        int userId,
+        MediaProviderWriteAccount account,
         MediaProviderLibraryImportResult importResult,
         CancellationToken cancellationToken,
         bool fanOutChanges = true,
@@ -29,8 +39,8 @@ public class MediaLibraryImportService(
     {
         // SIMKL and confirmed imports share the manual link edit lock from catalog
         // resolution through commit so the resolved links cannot be replaced mid-import.
-        var lockProviderLinks = expectedTitleIds is not null
-            || importResult.ProviderId == MediaObservationSiteIdentifiers.Simkl;
+        var isSimkl = importResult.ProviderId == MediaObservationSiteIdentifiers.Simkl;
+        var lockProviderLinks = expectedTitleIds is not null || isSimkl;
 
         // Import owns its atomic write. A fresh context on every attempt keeps
         // failed inserts out of the caller's tracker and preserves its pending work.
@@ -41,11 +51,28 @@ public class MediaLibraryImportService(
             {
                 var result = !lockProviderLinks
                     ? await ImportCoreAsync(db, userId, account, importResult, cancellationToken, fanOutChanges, null)
-                    : await MediaProviderSeasonMappingService.WithWriteAsync(db, () =>
+                    : await MediaProviderSeasonMappingService.WithWriteAsync(db, async () =>
                     {
                         // The execution strategy can retry the transaction on this context.
                         db.ChangeTracker.Clear();
-                        return ImportCoreAsync(db, userId, account, importResult, cancellationToken,
+                        if (isSimkl)
+                        {
+                            if (account.UserId != userId || account.Provider != importResult.ProviderId)
+                                throw MediaProviderWriteAccount.Changed();
+
+                            // OAuth locks this row before it detaches bindings. Keep the share
+                            // lock through commit so the fetched account stays current.
+                            if (db.Database.IsNpgsql())
+                            {
+                                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                                    SELECT "Id" FROM "ConnectedServiceAccounts" WHERE "Id" = {account.Id} FOR SHARE
+                                    """, cancellationToken);
+                            }
+
+                            await account.ReadAsync(db, cancellationToken);
+                        }
+
+                        return await ImportCoreAsync(db, userId, account, importResult, cancellationToken,
                             fanOutChanges, expectedTitleIds);
                     }, cancellationToken);
                 PublishImport(userId, result.ImportedCount);
@@ -83,10 +110,21 @@ public class MediaLibraryImportService(
         }
     }
 
-    internal async Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
+    internal Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
         ApplicationDbContext db,
         int userId,
         ConnectedServiceAccount account,
+        MediaProviderLibraryImportResult importResult,
+        CancellationToken cancellationToken,
+        bool fanOutChanges,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds) =>
+        ImportCoreAsync(db, userId, MediaProviderWriteAccount.From(account), importResult,
+            cancellationToken, fanOutChanges, expectedTitleIds);
+
+    private async Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
+        ApplicationDbContext db,
+        int userId,
+        MediaProviderWriteAccount account,
         MediaProviderLibraryImportResult importResult,
         CancellationToken cancellationToken,
         bool fanOutChanges,
@@ -154,7 +192,7 @@ public class MediaLibraryImportService(
             .Include(binding => binding.ProviderListMemberships)
             .Where(binding => binding.MediaLibraryEntry!.UserId == userId
                 && binding.MediaProviderLink!.Provider == importResult.ProviderId
-                && binding.ProviderAccountId == account.ExternalAccountId
+                && binding.ProviderAccountId == account.ExternalId
                 && linkIds.Contains(binding.MediaProviderLinkId))
             .ToDictionaryAsync(binding => binding.MediaProviderLinkId, cancellationToken);
 
@@ -295,7 +333,7 @@ public class MediaLibraryImportService(
     private static MediaLibraryProviderBinding CreateProviderBinding(
         MediaLibraryEntry entry,
         MediaProviderLink link,
-        ConnectedServiceAccount account,
+        MediaProviderWriteAccount account,
         MediaProviderLibraryItem item,
         DateTimeOffset timestamp)
     {
@@ -305,7 +343,7 @@ public class MediaLibraryImportService(
             MediaLibraryEntryId = entry.Id,
             MediaProviderLinkId = link.Id,
             ConnectedServiceAccountId = account.Id,
-            ProviderAccountId = account.ExternalAccountId,
+            ProviderAccountId = account.ExternalId,
             ProviderLibraryEntryId = item.ProviderLibraryEntryId,
             LastSyncedAt = timestamp,
             LastRemoteUpdateAt = item.LastRemoteUpdateAt,
