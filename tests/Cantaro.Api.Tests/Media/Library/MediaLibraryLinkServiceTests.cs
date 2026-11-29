@@ -51,6 +51,25 @@ public class MediaLibraryLinkServiceTests
         Assert.Equal(MediaMappingSources.UserConfirmed, link.LinkSource);
     }
 
+    [Theory]
+    [InlineData(" anime:1771537 ")]
+    [InlineData(" anime:01771537 ")]
+    public async Task LinkProviderAsync_RejectsReplacingAStandaloneIdentityWithAHeldSimklItem(string providerMediaId)
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 407);
+        db.Add(MakeLink(title, "simkl", "anime:1301569"));
+        await db.SaveChangesAsync();
+
+        var result = await MakeService(db).LinkProviderAsync(
+            user.Id, title.Id, " SIMKL ", providerMediaId, true, CancellationToken.None);
+
+        Assert.Equal(MediaLinkResultKind.SyncHeld, result.Kind);
+        Assert.Equal("anime:1301569", (await db.MediaProviderLinks.AsNoTracking().SingleAsync()).ExternalId);
+    }
+
     [Fact]
     public async Task LinkProviderAsync_RejectsIdentityOwnedByAnotherTitle()
     {

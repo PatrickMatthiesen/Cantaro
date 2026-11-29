@@ -453,6 +453,34 @@ public sealed class MyAnimeListMediaProviderTests
         Assert.Equal("connected", (await fixture.Provider.GetConnectedAccountAsync(611))!.ConnectionState);
     }
 
+    [Fact]
+    public async Task UnauthorizedMutation_DoesNotRefreshReplacementAccount()
+    {
+        ProviderFixture? current = null;
+        await using var fixture = await ProviderFixture.CreateAsync(request =>
+        {
+            Assert.Equal(HttpMethod.Put, request.Method);
+            using var reauthentication = PlaylistReadIngestion.CreateContext(current!.Db);
+            reauthentication.ConnectedServiceAccounts.ExecuteUpdate(set => set
+                .SetProperty(item => item.ExternalAccountId, "replacement")
+                .SetProperty(item => item.TokenVersion, item => item.TokenVersion + 1));
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("{}") };
+        }, 613);
+        current = fixture;
+        var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => fixture.Provider.UpdateScoreAsync(613,
+            new MediaScoreUpdateRequest
+            {
+                ProviderMediaId = "anime:9",
+                Score = 80,
+                WriteAccount = MediaProviderWriteAccount.From(account)
+            }, default));
+
+        Assert.Equal("platform_account_changed", failure.Code);
+        Assert.Equal([HttpMethod.Put], fixture.Handler.Methods);
+    }
+
     private static string SearchResponse(
         int id,
         string title,

@@ -492,6 +492,99 @@ public sealed class SimklMediaProviderTests
     }
 
     [Fact]
+    public async Task UnauthorizedWrite_DoesNotReplayAgainstReplacementAccount()
+    {
+        Fixture? current = null;
+        await using var fixture = await Fixture.CreateAsync(request =>
+        {
+            Assert.Equal("/sync/ratings", request.RequestUri!.AbsolutePath);
+            ReplaceAccount(current!.Db);
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        });
+        current = fixture;
+        var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => fixture.Provider.UpdateScoreAsync(1,
+            new MediaScoreUpdateRequest
+            {
+                ProviderMediaId = "anime:9",
+                Score = 80,
+                WriteAccount = MediaProviderWriteAccount.From(account)
+            }, default));
+
+        Assert.Equal("platform_account_changed", failure.Code);
+        Assert.Equal(["/sync/ratings"], fixture.Handler.Paths);
+        Assert.Equal(["Bearer access-token"], fixture.Handler.Authorizations);
+    }
+
+    [Fact]
+    public async Task ExpiredWrite_CannotSaveRefreshResponseOverReplacementAccount()
+    {
+        Fixture? current = null;
+        await using var fixture = await Fixture.CreateAsync(request =>
+        {
+            Assert.Equal("/oauth2/token", request.RequestUri!.AbsolutePath);
+            ReplaceAccount(current!.Db);
+            return Json("""{"access_token":"stale-refresh-result","refresh_token":"stale-refresh","expires_in":604800,"scope":"media:write"}""");
+        });
+        current = fixture;
+        var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
+        account.TokenExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+        await fixture.Db.SaveChangesAsync();
+        var replacementCredential = account.EncryptedRefreshToken;
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => fixture.Provider.UpdateScoreAsync(1,
+            new MediaScoreUpdateRequest
+            {
+                ProviderMediaId = "anime:9",
+                Score = 80,
+                WriteAccount = MediaProviderWriteAccount.From(account)
+            }, default));
+
+        Assert.Equal("platform_account_changed", failure.Code);
+        Assert.Equal(["/oauth2/token"], fixture.Handler.Paths);
+        await fixture.Db.Entry(account).ReloadAsync();
+        Assert.Equal("2", account.ExternalAccountId);
+        Assert.Equal(replacementCredential, account.EncryptedAccessToken);
+    }
+
+    [Fact]
+    public async Task LibraryStateWrite_DoesNotSendScoreAfterAccountReplacement()
+    {
+        Fixture? current = null;
+        await using var fixture = await Fixture.CreateAsync(request =>
+        {
+            Assert.Equal("/sync/add-to-list", request.RequestUri!.AbsolutePath);
+            ReplaceAccount(current!.Db);
+            return Json("{}");
+        });
+        current = fixture;
+        var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => fixture.Provider.SyncLibraryStateAsync(1,
+            new MediaLibraryStateSyncRequest
+            {
+                ProviderMediaId = "anime:9",
+                Status = MediaLibraryStatuses.Current,
+                Score = 80,
+                WriteAccount = MediaProviderWriteAccount.From(account)
+            }, default));
+
+        Assert.Equal("platform_account_changed", failure.Code);
+        Assert.Equal(["/sync/add-to-list"], fixture.Handler.Paths);
+    }
+
+    private static void ReplaceAccount(ApplicationDbContext db)
+    {
+        using var reauthentication = PlaylistReadIngestion.CreateContext(db);
+        reauthentication.ConnectedServiceAccounts.ExecuteUpdate(set => set
+            .SetProperty(item => item.ExternalAccountId, "2")
+            .SetProperty(item => item.EncryptedAccessToken, item => item.EncryptedRefreshToken)
+            .SetProperty(item => item.TokenExpiresAt, DateTime.UtcNow.AddHours(1))
+            .SetProperty(item => item.TokenVersion, item => item.TokenVersion + 1));
+    }
+
+    [Fact]
     public async Task ConnectingDifferentAccountDetachesOldBindingsAndCancelsQueuedWrites()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -541,7 +634,8 @@ public sealed class SimklMediaProviderTests
         var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
         account.TokenExpiresAt = DateTime.UtcNow.AddMinutes(-1);
         await fixture.Db.SaveChangesAsync();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Provider.ImportLibraryAsync(1, CancellationToken.None));
+        await Assert.ThrowsAsync<PlatformReconnectRequiredException>(() => fixture.Provider.ImportLibraryAsync(1, CancellationToken.None));
+        await fixture.Db.Entry(account).ReloadAsync();
         Assert.Equal("reconnect_required", account.ConnectionState);
         Assert.Equal("token_refresh_rejected", account.ReconnectReason);
     }

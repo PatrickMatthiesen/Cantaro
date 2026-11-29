@@ -1,3 +1,7 @@
+using Cantaro.Api.Data;
+using Cantaro.Api.Models;
+using Microsoft.EntityFrameworkCore;
+
 namespace Cantaro.Api.Services;
 
 public class MediaCatalogSearchRequest
@@ -250,10 +254,37 @@ public class MediaProviderAvailabilityLink
     public string? IconUrl { get; set; }
 }
 
-public class MediaProgressUpdateRequest
+public abstract class MediaProviderWriteRequest
 {
     public required string ProviderMediaId { get; set; }
 
+    // Set at dispatch. Queued payloads do not carry credentials or an authorization decision.
+    internal MediaProviderWriteAccount? WriteAccount { get; set; }
+}
+
+internal sealed record MediaProviderWriteAccount(int Id, int UserId, string Provider, string ExternalId)
+{
+    internal static MediaProviderWriteAccount From(ConnectedServiceAccount account) =>
+        new(account.Id, account.UserId, account.Service, account.ExternalAccountId);
+
+    internal IQueryable<ConnectedServiceAccount> Match(ApplicationDbContext db) =>
+        db.ConnectedServiceAccounts.Where(account => account.Id == Id && account.UserId == UserId
+            && account.Service == Provider && account.ExternalAccountId == ExternalId);
+
+    internal async Task<ConnectedServiceAccount> ReadAsync(ApplicationDbContext db, CancellationToken cancellationToken)
+    {
+        var account = await Match(db).AsNoTracking().SingleOrDefaultAsync(cancellationToken)
+            ?? throw Changed();
+        ProviderReconnectState.RequireUsable(account);
+        return account;
+    }
+
+    internal static PlatformApiException Changed() =>
+        new("platform_account_changed", "The connected provider account or binding changed.", 409);
+}
+
+public class MediaProgressUpdateRequest : MediaProviderWriteRequest
+{
     public int? ProgressEpisodes { get; set; }
 
     public int? ProgressChapters { get; set; }
@@ -263,19 +294,15 @@ public class MediaProgressUpdateRequest
     public DateTimeOffset? LastKnownRemoteUpdateAt { get; set; }
 }
 
-public class MediaStatusUpdateRequest
+public class MediaStatusUpdateRequest : MediaProviderWriteRequest
 {
-    public required string ProviderMediaId { get; set; }
-
     public required string Status { get; set; }
 
     public DateTimeOffset? LastKnownRemoteUpdateAt { get; set; }
 }
 
-public class MediaScoreUpdateRequest
+public class MediaScoreUpdateRequest : MediaProviderWriteRequest
 {
-    public required string ProviderMediaId { get; set; }
-
     /// <summary>
     /// Canonical Cantaro score in the inclusive range 1..100; null clears it.
     /// </summary>
@@ -289,7 +316,7 @@ public class MediaScoreUpdateRequest
 /// Providers should apply this as a single create-or-update mutation whenever
 /// their API supports it.
 /// </summary>
-public class MediaLibraryStateSyncRequest
+public class MediaLibraryStateSyncRequest : MediaProviderWriteRequest
 {
     public bool UpdateStatus { get; set; } = true;
     public bool UpdateScore { get; set; } = true;
@@ -298,8 +325,6 @@ public class MediaLibraryStateSyncRequest
     public bool UpdateProgress { get; set; } = true;
 
     public IReadOnlyList<MediaProviderWatchedEpisode>? WatchedEpisodes { get; set; }
-
-    public required string ProviderMediaId { get; set; }
 
     public required string Status { get; set; }
 

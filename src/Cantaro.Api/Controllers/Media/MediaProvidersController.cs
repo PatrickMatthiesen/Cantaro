@@ -421,7 +421,8 @@ public class MediaProvidersController(
             providerLink.AvailabilitySnapshot = MediaProviderAvailabilitySnapshotCodec.Serialize(details.AvailabilityLinks);
             providerLink.AvailabilityLastVerifiedAt = now;
         }
-        if (details.EpisodeCatalog is { } episodeCatalog)
+        if (details.EpisodeCatalog is { } episodeCatalog
+            && !MediaProviderIdentitySafety.IsSyncHeld(details.ProviderId, details.ProviderMediaId))
         {
             await _mediaEpisodeIdentityService.CacheProviderEpisodeCatalogAsync(
                 db,

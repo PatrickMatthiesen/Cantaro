@@ -13,7 +13,8 @@ public enum MediaLinkResultKind
     ConflictingTitle,
     ReplacementConfirmationRequired,
     LinkInUse,
-    ProviderLinkNotFound
+    ProviderLinkNotFound,
+    SyncHeld
 }
 
 public class MediaLinkResult
@@ -71,11 +72,12 @@ public class MediaLibraryLinkService(
             await using var db = new ApplicationDbContext(options);
             try
             {
-                Task<MediaLinkResult> LinkAsync() => LinkProviderCoreAsync(db, userId, mediaTitleId,
-                    normalizedProvider, normalizedProviderMediaId, confirmReplacement, cancellationToken);
-                return await (normalizedProvider == AniListProvider
-                    ? MediaProviderSeasonMappingService.WithWriteAsync(db, LinkAsync, cancellationToken)
-                    : LinkAsync());
+                return await MediaProviderSeasonMappingService.WithWriteAsync(db, () =>
+                {
+                    db.ChangeTracker.Clear();
+                    return LinkProviderCoreAsync(db, userId, mediaTitleId, normalizedProvider,
+                        normalizedProviderMediaId, confirmReplacement, cancellationToken);
+                }, cancellationToken);
             }
             catch (DbUpdateException exception) when (attempt < 2
                 && MediaCatalogCanonicalizationService.IsIdentityRace(exception))
@@ -100,6 +102,11 @@ public class MediaLibraryLinkService(
         if (!canEdit)
         {
             return MediaLinkResult.EntryNotFound();
+        }
+
+        if (MediaProviderIdentitySafety.IsSyncHeld(normalizedProvider, providerMediaId))
+        {
+            return new MediaLinkResult { Kind = MediaLinkResultKind.SyncHeld };
         }
 
         var now = DateTimeOffset.UtcNow;
@@ -197,11 +204,11 @@ public class MediaLibraryLinkService(
         var normalizedProvider = providerId.Trim().ToLowerInvariant();
         var options = (DbContextOptions<ApplicationDbContext>)_dbContext.GetService<IDbContextOptions>();
         await using var db = new ApplicationDbContext(options);
-        Task<MediaLinkResult> UnlinkAsync() =>
-            UnlinkProviderCoreAsync(db, userId, mediaTitleId, normalizedProvider, cancellationToken);
-        return await (normalizedProvider == AniListProvider
-            ? MediaProviderSeasonMappingService.WithWriteAsync(db, UnlinkAsync, cancellationToken)
-            : UnlinkAsync());
+        return await MediaProviderSeasonMappingService.WithWriteAsync(db, () =>
+        {
+            db.ChangeTracker.Clear();
+            return UnlinkProviderCoreAsync(db, userId, mediaTitleId, normalizedProvider, cancellationToken);
+        }, cancellationToken);
     }
 
     private async Task<MediaLinkResult> UnlinkProviderCoreAsync(

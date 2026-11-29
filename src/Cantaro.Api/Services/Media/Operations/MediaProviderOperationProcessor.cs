@@ -2,6 +2,7 @@ using System.Text.Json;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace Cantaro.Api.Services;
 
@@ -143,31 +144,11 @@ public class MediaProviderOperationProcessor(
             }
 
             AutoProgressUpdatePayload? autoProgress;
-            MediaProviderMutationResult? mutationResult;
-            DateTimeOffset? expectedRemoteUpdateAt;
+            DispatchedMutation? mutation;
             try
             {
-                var binding = operation.MediaLibraryProviderBinding!;
-                await _dbContext.Entry(binding).ReloadAsync(cancellationToken);
-                await _dbContext.Entry(binding.MediaLibraryEntry!).ReloadAsync(cancellationToken);
-
-                if (ShouldSkipStaleOperation(operation))
-                {
-                    var deleted = await ActiveClaim(operation).ExecuteDeleteAsync(cancellationToken) == 1;
-                    if (deleted)
-                    {
-                        _logger.LogInformation("Skipped stale media provider operation {OperationId} ({OperationType}).",
-                            operation.Id, operation.OperationType);
-                    }
-                    return CompletionResult(deleted);
-                }
-
-                var provider = _mediaProviderRegistry.GetRequired(binding.MediaProviderLink!.Provider);
                 autoProgress = operation.OperationType == MediaProviderOperationTypes.AutoProgressUpdate
                     ? DeserializePayload<AutoProgressUpdatePayload>(operation.PayloadJson) : null;
-                expectedRemoteUpdateAt = autoProgress is null
-                    ? binding.LastRemoteUpdateAt
-                    : autoProgress.LastKnownRemoteUpdateAt;
                 using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var remaining = claimedAt.Value + ExecutionTimeout - DateTimeOffset.UtcNow;
                 if (remaining <= TimeSpan.Zero)
@@ -175,7 +156,7 @@ public class MediaProviderOperationProcessor(
                     throw new TimeoutException("The media provider operation execution deadline elapsed.");
                 }
                 execution.CancelAfter(remaining);
-                mutationResult = await ExecuteOperationAsync(provider, operation, execution.Token);
+                mutation = await DispatchAsync(operation, autoProgress, execution.Token);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -195,14 +176,12 @@ public class MediaProviderOperationProcessor(
                 };
             }
 
-            if (mutationResult is null)
+            if (mutation is null)
             {
                 return CompletionResult(await ActiveClaim(operation).ExecuteDeleteAsync(cancellationToken) == 1);
             }
 
-            return CompletionResult(autoProgress is not null
-                ? await CompleteAutoProgressAsync(operation, autoProgress, mutationResult, cancellationToken)
-                : await CompleteMutationAsync(operation, mutationResult, expectedRemoteUpdateAt, cancellationToken));
+            return CompletionResult(await CompleteMutationAsync(operation, autoProgress, mutation, cancellationToken));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -300,7 +279,10 @@ public class MediaProviderOperationProcessor(
                     && (item.NextAttemptAt == null || item.NextAttemptAt <= now))
                 || (item.Status == MediaProviderOperationStatuses.Processing && item.UpdatedAt <= cutoff))
             .Where(item => item.MediaLibraryProviderBinding!.ConnectedServiceAccount == null
-                || item.MediaLibraryProviderBinding.ConnectedServiceAccount.ConnectionState != "reconnect_required")
+                || item.MediaLibraryProviderBinding.ConnectedServiceAccount.ConnectionState != "reconnect_required"
+                || item.MediaLibraryProviderBinding.ConnectedServiceAccount.ExternalAccountId != item.MediaLibraryProviderBinding.ProviderAccountId
+                || item.MediaLibraryProviderBinding.ConnectedServiceAccount.UserId != item.MediaLibraryProviderBinding.MediaLibraryEntry!.UserId
+                || item.MediaLibraryProviderBinding.ConnectedServiceAccount.Service != item.MediaLibraryProviderBinding.MediaProviderLink!.Provider)
             .Where(item => !_dbContext.MediaProviderOperations.Any(other =>
                 other.MediaLibraryProviderBindingId == item.MediaLibraryProviderBindingId
                 && other.Status == MediaProviderOperationStatuses.Processing && other.UpdatedAt > cutoff));
@@ -411,48 +393,18 @@ public class MediaProviderOperationProcessor(
         return operation;
     }
 
-    private async Task<MediaProviderMutationResult?> ExecuteOperationAsync(
-        IMediaProvider provider,
-        MediaProviderOperation operation,
-        CancellationToken cancellationToken)
-    {
-        if (operation.MediaLibraryProviderBinding?.MediaLibraryEntry is null
-            || operation.MediaLibraryProviderBinding.MediaProviderLink is null)
-        {
-            throw new InvalidOperationException("Provider operation is missing a media library entry.");
-        }
+    private sealed record DispatchedMutation(MediaProviderMutationResult Result, MediaLibraryProviderBinding Target);
 
-        return operation.OperationType switch
-        {
-            MediaProviderOperationTypes.UpdateProgress or MediaProviderOperationTypes.ImportFanOutProgress => await ExecuteProgressUpdateAsync(
-                provider,
-                operation,
-                cancellationToken),
-            MediaProviderOperationTypes.UpdateStatus or MediaProviderOperationTypes.ImportFanOutStatus => await DispatchAsync(operation,
-                () => provider.UpdateStatusAsync(operation.MediaLibraryProviderBinding.MediaLibraryEntry.UserId,
-                    DeserializePayload<MediaStatusUpdateRequest>(operation.PayloadJson), cancellationToken), cancellationToken),
-            MediaProviderOperationTypes.UpdateScore or MediaProviderOperationTypes.ImportFanOutScore => await DispatchAsync(operation,
-                () => provider.UpdateScoreAsync(operation.MediaLibraryProviderBinding.MediaLibraryEntry.UserId,
-                    DeserializePayload<MediaScoreUpdateRequest>(operation.PayloadJson), cancellationToken), cancellationToken),
-            MediaProviderOperationTypes.SyncLibraryState => await ExecuteLibraryStateSyncAsync(
-                provider, operation, cancellationToken),
-            MediaProviderOperationTypes.AutoProgressUpdate => await ExecuteAutoProgressAsync(
-                provider,
-                operation,
-                cancellationToken),
-            _ => throw new InvalidOperationException($"Provider operation type '{operation.OperationType}' is not supported.")
-        };
-    }
-
-    private async Task<MediaProviderMutationResult?> DispatchAsync(MediaProviderOperation operation,
-        Func<Task<MediaProviderMutationResult>> dispatch, CancellationToken cancellationToken,
-        AutoProgressUpdatePayload? autoProgress = null)
+    private async Task<DispatchedMutation?> DispatchAsync(
+        MediaProviderOperation operation, AutoProgressUpdatePayload? autoProgress, CancellationToken cancellationToken)
     {
         using var bindingGate = new BindingExecutionLease(operation.MediaLibraryProviderBindingId);
         await bindingGate.EnterAsync(cancellationToken);
-        var binding = operation.MediaLibraryProviderBinding!;
-        await _dbContext.Entry(binding).ReloadAsync(cancellationToken);
-        await _dbContext.Entry(binding.MediaLibraryEntry!).ReloadAsync(cancellationToken);
+        var binding = await _dbContext.MediaLibraryProviderBindings.AsNoTracking()
+            .Include(item => item.MediaLibraryEntry)
+            .Include(item => item.MediaProviderLink)
+            .Include(item => item.ConnectedServiceAccount)
+            .SingleOrDefaultAsync(item => item.Id == operation.MediaLibraryProviderBindingId, cancellationToken);
         if (!await ActiveClaim(operation).AnyAsync(cancellationToken)
             || DateTimeOffset.UtcNow >= operation.UpdatedAt + ProcessingLeaseTimeout)
         {
@@ -463,12 +415,78 @@ public class MediaProviderOperationProcessor(
             throw new TimeoutException("The media provider operation execution deadline elapsed.");
         }
         cancellationToken.ThrowIfCancellationRequested();
-        if (ShouldSkipStaleOperation(operation)
+
+        var request = ReadWriteRequest(operation, autoProgress);
+        if (binding?.MediaLibraryEntry is not { } entry || binding.MediaProviderLink is not { } link
+            || entry.MediaTitleId != link.MediaTitleId || string.IsNullOrWhiteSpace(link.ExternalId)
+            || request.ProviderMediaId != link.ExternalId)
+        {
+            throw new PlatformApiException("platform_sync_conflict", "The queued provider title does not match the current binding.", 409);
+        }
+
+        // The SIMKL adapter parses numeric IDs before sending them to SIMKL.
+        var externalId = string.Equals(link.Provider, "simkl", StringComparison.OrdinalIgnoreCase)
+            ? SimklJson.ParseId(link.ExternalId).ProviderMediaId : link.ExternalId;
+        if (MediaProviderIdentitySafety.IsSyncHeld(link.Provider, externalId))
+        {
+            throw new PlatformApiException("platform_sync_conflict", MediaProviderIdentitySafety.HoldReason, 409);
+        }
+
+        // A detached binding keeps its external ID for explicit relinking. It cannot use the user's current account.
+        if (binding.ConnectedServiceAccount is not { } account || account.Id != binding.ConnectedServiceAccountId
+            || account.UserId != entry.UserId || account.Service != link.Provider
+            || string.IsNullOrWhiteSpace(binding.ProviderAccountId) || account.ExternalAccountId != binding.ProviderAccountId)
+        {
+            throw MediaProviderWriteAccount.Changed();
+        }
+        ProviderReconnectState.RequireUsable(account);
+        request.WriteAccount = MediaProviderWriteAccount.From(account);
+
+        if (ShouldSkipStaleOperation(operation, entry, request, autoProgress)
             || (autoProgress is not null && IsAutoProgressRemoteVersionStale(autoProgress, binding.LastRemoteUpdateAt)))
         {
+            _logger.LogInformation("Skipped stale media provider operation {OperationId} ({OperationType}).",
+                operation.Id, operation.OperationType);
             return null;
         }
-        return await dispatch();
+
+        var provider = _mediaProviderRegistry.GetRequired(link.Provider);
+        if (request is MediaProgressUpdateRequest progress)
+        {
+            LogProviderProgressUpdateAttempt(operation, progress);
+        }
+        var result = request switch
+        {
+            MediaProgressUpdateRequest progressRequest => await provider.UpdateProgressAsync(entry.UserId, progressRequest, cancellationToken),
+            MediaStatusUpdateRequest status => await provider.UpdateStatusAsync(entry.UserId, status, cancellationToken),
+            MediaScoreUpdateRequest score => await provider.UpdateScoreAsync(entry.UserId, score, cancellationToken),
+            MediaLibraryStateSyncRequest sync => await ExecuteLibraryStateSyncAsync(provider, operation, binding, entry, sync, cancellationToken),
+            _ => throw new InvalidOperationException($"Provider operation type '{operation.OperationType}' is not supported.")
+        };
+        return new DispatchedMutation(result, binding);
+    }
+
+    private static MediaProviderWriteRequest ReadWriteRequest(MediaProviderOperation operation, AutoProgressUpdatePayload? autoProgress)
+    {
+        return operation.OperationType switch
+        {
+            MediaProviderOperationTypes.AutoProgressUpdate when autoProgress is not null => new MediaProgressUpdateRequest
+            {
+                ProviderMediaId = autoProgress.ProviderMediaId,
+                ProgressEpisodes = autoProgress.ProgressEpisodes,
+                ProgressChapters = autoProgress.ProgressChapters,
+                ProgressVolumes = autoProgress.ProgressVolumes,
+                LastKnownRemoteUpdateAt = autoProgress.LastKnownRemoteUpdateAt
+            },
+            MediaProviderOperationTypes.UpdateProgress or MediaProviderOperationTypes.ImportFanOutProgress
+                => DeserializePayload<MediaProgressUpdateRequest>(operation.PayloadJson),
+            MediaProviderOperationTypes.UpdateStatus or MediaProviderOperationTypes.ImportFanOutStatus
+                => DeserializePayload<MediaStatusUpdateRequest>(operation.PayloadJson),
+            MediaProviderOperationTypes.UpdateScore or MediaProviderOperationTypes.ImportFanOutScore
+                => DeserializePayload<MediaScoreUpdateRequest>(operation.PayloadJson),
+            MediaProviderOperationTypes.SyncLibraryState => DeserializePayload<MediaLibraryStateSyncRequest>(operation.PayloadJson),
+            _ => throw new InvalidOperationException($"Provider operation type '{operation.OperationType}' is not supported.")
+        };
     }
 
     private static TRequest DeserializePayload<TRequest>(string payloadJson)
@@ -477,23 +495,17 @@ public class MediaProviderOperationProcessor(
             ?? throw new InvalidOperationException("Provider operation payload could not be deserialized.");
     }
 
-    private static bool ShouldSkipStaleOperation(MediaProviderOperation operation)
+    private static bool ShouldSkipStaleOperation(MediaProviderOperation operation, MediaLibraryEntry entry,
+        MediaProviderWriteRequest request, AutoProgressUpdatePayload? autoProgress)
     {
-        var entry = operation.MediaLibraryProviderBinding?.MediaLibraryEntry;
-        if (entry is null)
-        {
-            return false;
-        }
-
         var isImportFanOut = operation.OperationType is
             MediaProviderOperationTypes.ImportFanOutStatus or
             MediaProviderOperationTypes.ImportFanOutScore or
             MediaProviderOperationTypes.ImportFanOutProgress;
         var isNewerLocalEdit = entry.LastLocalEditAt > operation.CreatedAt;
-        if (operation.OperationType == MediaProviderOperationTypes.AutoProgressUpdate)
+        if (autoProgress is not null)
         {
-            var progress = DeserializePayload<AutoProgressUpdatePayload>(operation.PayloadJson);
-            return (progress.LocalProgressCommitted || isNewerLocalEdit) && AutoProgressDoesNotMatch(entry, progress);
+            return (autoProgress.LocalProgressCommitted || isNewerLocalEdit) && AutoProgressDoesNotMatch(entry, autoProgress);
         }
 
         if (!isImportFanOut && !isNewerLocalEdit
@@ -502,17 +514,12 @@ public class MediaProviderOperationProcessor(
             return false;
         }
 
-        return operation.OperationType switch
+        return request switch
         {
-            MediaProviderOperationTypes.UpdateStatus or MediaProviderOperationTypes.ImportFanOutStatus
-                => DeserializePayload<MediaStatusUpdateRequest>(operation.PayloadJson).Status != entry.Status,
-            MediaProviderOperationTypes.UpdateScore or MediaProviderOperationTypes.ImportFanOutScore
-                => DeserializePayload<MediaScoreUpdateRequest>(operation.PayloadJson).Score != entry.Score,
-            MediaProviderOperationTypes.UpdateProgress or MediaProviderOperationTypes.ImportFanOutProgress
-                => ProgressDoesNotMatch(entry,
-                    DeserializePayload<MediaProgressUpdateRequest>(operation.PayloadJson), isImportFanOut),
-            MediaProviderOperationTypes.SyncLibraryState => operation.BatchId is null || SyncStateDoesNotMatch(
-                entry, DeserializePayload<MediaLibraryStateSyncRequest>(operation.PayloadJson)),
+            MediaStatusUpdateRequest status => status.Status != entry.Status,
+            MediaScoreUpdateRequest score => score.Score != entry.Score,
+            MediaProgressUpdateRequest progress => ProgressDoesNotMatch(entry, progress, isImportFanOut),
+            MediaLibraryStateSyncRequest sync => operation.BatchId is null || SyncStateDoesNotMatch(entry, sync),
             _ => false
         };
     }
@@ -541,13 +548,10 @@ public class MediaProviderOperationProcessor(
                 || request.ProgressChapters is { } chapters && chapters != (entry.ProgressChapters ?? 0)
                 || request.ProgressVolumes is { } volumes && volumes != (entry.ProgressVolumes ?? 0));
 
-    private async Task<MediaProviderMutationResult?> ExecuteLibraryStateSyncAsync(
-        IMediaProvider provider, MediaProviderOperation operation, CancellationToken cancellationToken)
+    private async Task<MediaProviderMutationResult> ExecuteLibraryStateSyncAsync(
+        IMediaProvider provider, MediaProviderOperation operation, MediaLibraryProviderBinding binding,
+        MediaLibraryEntry entry, MediaLibraryStateSyncRequest request, CancellationToken cancellationToken)
     {
-        var binding = operation.MediaLibraryProviderBinding!;
-        var userId = binding.MediaLibraryEntry!.UserId;
-        var account = await provider.GetConnectedAccountAsync(userId, cancellationToken);
-        var request = DeserializePayload<MediaLibraryStateSyncRequest>(operation.PayloadJson);
         var sourceVerified = request.VerifiedSourceBindingId is { } sourceBindingId && request.VerifiedSourceVersion.HasValue
             && await _dbContext.MediaLibraryProviderBindings.AnyAsync(candidate =>
                 candidate.Id == sourceBindingId && candidate.MediaLibraryEntryId == binding.MediaLibraryEntryId
@@ -566,124 +570,53 @@ public class MediaProviderOperationProcessor(
             operation.PayloadJson = payload;
             _dbContext.Entry(operation).Property(item => item.PayloadJson).OriginalValue = payload;
         };
-        return await DispatchAsync(operation, () =>
+        var sourceVersion = request.VerifiedSourceBindingId.HasValue ? null : entry.LastLocalEditAt;
+        if (sourceVerified && entry.LastMutationSource == MediaMutationSources.ProviderImport)
         {
-            if (account is null || account.Id != binding.ConnectedServiceAccountId
-                || account.ExternalAccountId != binding.ProviderAccountId)
-            {
-                throw new PlatformApiException(
-                    "platform_account_changed", "The connected account changed. Create a new sync preview.", 409);
-            }
+            sourceVersion = request.VerifiedSourceVersion;
+        }
+        if (request.LastKnownRemoteUpdateAt is { } expectedVersion
+            ? binding.LastRemoteUpdateAt > expectedVersion
+                || !MediaLibraryStateSyncRequest.IsNewerVersion(sourceVersion, expectedVersion)
+            : binding.LastRemoteUpdateAt.HasValue || binding.LastSyncedAt.HasValue || !request.ExpectMissingRemote)
+        {
+            throw new PlatformApiException(
+                "platform_sync_conflict", "The provider entry changed. Create a new sync preview.", 409);
+        }
 
-            var entry = binding.MediaLibraryEntry;
-            var sourceVersion = request.VerifiedSourceBindingId.HasValue ? null : entry.LastLocalEditAt;
-            if (sourceVerified && entry.LastMutationSource == MediaMutationSources.ProviderImport)
-            {
-                sourceVersion = request.VerifiedSourceVersion;
-            }
-            if (request.LastKnownRemoteUpdateAt is { } expectedVersion
-                ? binding.LastRemoteUpdateAt > expectedVersion
-                    || !MediaLibraryStateSyncRequest.IsNewerVersion(sourceVersion, expectedVersion)
-                : binding.LastRemoteUpdateAt.HasValue || binding.LastSyncedAt.HasValue || !request.ExpectMissingRemote)
-            {
-                throw new PlatformApiException(
-                    "platform_sync_conflict", "The provider entry changed. Create a new sync preview.", 409);
-            }
-
-            return provider.SyncLibraryStateAsync(userId, request, cancellationToken);
-        }, cancellationToken);
+        return await provider.SyncLibraryStateAsync(entry.UserId, request, cancellationToken);
     }
 
-    private async Task<MediaProviderMutationResult?> ExecuteProgressUpdateAsync(
-        IMediaProvider provider,
-        MediaProviderOperation operation,
-        CancellationToken cancellationToken)
+    private async Task<bool> CompleteMutationAsync(MediaProviderOperation operation, AutoProgressUpdatePayload? autoProgress,
+        DispatchedMutation mutation, CancellationToken cancellationToken)
     {
-        var request = DeserializePayload<MediaProgressUpdateRequest>(operation.PayloadJson);
-        LogProviderProgressUpdateAttempt(operation, request);
-        return await DispatchAsync(operation, () => provider.UpdateProgressAsync(
-            operation.MediaLibraryProviderBinding!.MediaLibraryEntry!.UserId,
-            request,
-            cancellationToken), cancellationToken);
-    }
-
-    private async Task<MediaProviderMutationResult?> ExecuteAutoProgressAsync(
-        IMediaProvider provider,
-        MediaProviderOperation operation,
-        CancellationToken cancellationToken)
-    {
-        var payload = DeserializePayload<AutoProgressUpdatePayload>(operation.PayloadJson);
-
-        // Sync-metadata guard: re-read the current LastRemoteUpdateAt from the DB.
-        // If the provider has written a newer timestamp since we enqueued this
-        // operation, the entry may already be ahead and we should skip the write.
-        if (operation.MediaLibraryProviderBinding is not null
-            && (payload.LocalProgressCommitted || payload.LastKnownRemoteUpdateAt.HasValue))
+        var accountId = mutation.Target.ConnectedServiceAccountId!.Value;
+        var postgres = _dbContext.Database.IsNpgsql();
+        while (true)
         {
-            var currentRemoteUpdateAt = await _dbContext.MediaLibraryProviderBindings
-                .AsNoTracking()
-                .Where(binding => binding.Id == operation.MediaLibraryProviderBindingId)
-                .Select(binding => binding.LastRemoteUpdateAt)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            if (IsAutoProgressRemoteVersionStale(payload, currentRemoteUpdateAt))
+            try
             {
-                _logger.LogInformation(
-                    "Auto-progress skipped for operation {OperationId}: " +
-                    "provider has newer remote state (current {RemoteAt}, expected {KnownAt}).",
-                    operation.Id,
-                    currentRemoteUpdateAt,
-                    payload.LastKnownRemoteUpdateAt);
-
-                return null;
+                return await MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, AcknowledgeAsync, cancellationToken);
+            }
+            catch (DispatchAccountBusyException)
+            {
+                // OAuth can already hold the account while it detaches bindings and deletes operations.
+                // Wait for it outside the acknowledgement transaction, then retry only the acknowledgement.
+                await _dbContext.Database.SqlQuery<int>($"""
+                    SELECT "Id" AS "Value" FROM "ConnectedServiceAccounts" WHERE "Id" = {accountId} FOR SHARE
+                    """).ToListAsync(cancellationToken);
             }
         }
 
-        var request = new MediaProgressUpdateRequest
-        {
-            ProviderMediaId = payload.ProviderMediaId,
-            ProgressEpisodes = payload.ProgressEpisodes,
-            ProgressChapters = payload.ProgressChapters,
-            ProgressVolumes = payload.ProgressVolumes,
-            LastKnownRemoteUpdateAt = payload.LastKnownRemoteUpdateAt
-        };
-        LogProviderProgressUpdateAttempt(operation, request);
-        return await DispatchAsync(operation, () => provider.UpdateProgressAsync(
-            operation.MediaLibraryProviderBinding!.MediaLibraryEntry!.UserId,
-            request,
-            cancellationToken), cancellationToken, payload);
-    }
-
-    private Task<bool> CompleteMutationAsync(MediaProviderOperation operation,
-        MediaProviderMutationResult result, DateTimeOffset? expectedRemoteUpdateAt, CancellationToken cancellationToken) =>
-        MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, async () =>
-        {
-            if (_dbContext.Database.IsNpgsql())
-            {
-                await LockBindingClaimsAsync(operation.MediaLibraryProviderBindingId, cancellationToken);
-                await LockBindingRowAsync(operation.MediaLibraryProviderBindingId, cancellationToken);
-            }
-            if (await ActiveClaim(operation).ExecuteDeleteAsync(cancellationToken) == 0)
-            {
-                return false;
-            }
-
-            await _dbContext.Entry(operation.MediaLibraryProviderBinding!).ReloadAsync(cancellationToken);
-            await ApplyMutationSuccessAsync(operation, result, expectedRemoteUpdateAt, cancellationToken);
-            await _dbContext.SaveChangesAsync(cancellationToken);
-            return true;
-        }, cancellationToken);
-
-    private Task<bool> CompleteAutoProgressAsync(MediaProviderOperation operation, AutoProgressUpdatePayload payload,
-        MediaProviderMutationResult result, CancellationToken cancellationToken) =>
-        MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, async () =>
+        async Task<bool> AcknowledgeAsync()
         {
             var binding = operation.MediaLibraryProviderBinding!;
             var entry = binding.MediaLibraryEntry!;
-            if (_dbContext.Database.IsNpgsql())
+            var legacyAutoProgress = autoProgress is { LocalProgressCommitted: false } ? autoProgress : null;
+            if (postgres)
             {
                 await LockBindingClaimsAsync(binding.Id, cancellationToken);
-                if (!payload.LocalProgressCommitted)
+                if (legacyAutoProgress is not null)
                 {
                     await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                         SELECT "Id" FROM "MediaLibraryEntries" WHERE "Id" = {entry.Id} FOR UPDATE
@@ -695,17 +628,64 @@ public class MediaProviderOperationProcessor(
             {
                 return false;
             }
+            if (postgres && !await TryLockDispatchAccountAsync(accountId, cancellationToken))
+            {
+                return true;
+            }
+            if (!await IsDispatchTargetCurrentAsync(mutation.Target, cancellationToken))
+            {
+                return true;
+            }
 
             await _dbContext.Entry(binding).ReloadAsync(cancellationToken);
-            if (!payload.LocalProgressCommitted)
+            if (legacyAutoProgress is not null)
             {
                 await _dbContext.Entry(entry).ReloadAsync(cancellationToken);
-                ApplyLegacyAutoProgress(entry, payload);
+                if (!(entry.LastLocalEditAt > operation.CreatedAt))
+                {
+                    ApplyLegacyAutoProgress(entry, legacyAutoProgress);
+                }
             }
-            await ApplyMutationSuccessAsync(operation, result, payload.LastKnownRemoteUpdateAt, cancellationToken);
+            var expectedRemoteVersion = autoProgress is null
+                ? mutation.Target.LastRemoteUpdateAt : autoProgress.LastKnownRemoteUpdateAt;
+            await ApplyMutationSuccessAsync(operation, mutation.Result, expectedRemoteVersion, cancellationToken);
             await _dbContext.SaveChangesAsync(cancellationToken);
             return true;
-        }, cancellationToken);
+        }
+    }
+
+    private sealed class DispatchAccountBusyException : Exception { }
+
+    private async Task<bool> TryLockDispatchAccountAsync(int accountId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var accounts = await _dbContext.Database.SqlQuery<int>($"""
+                SELECT "Id" AS "Value" FROM "ConnectedServiceAccounts" WHERE "Id" = {accountId} FOR SHARE NOWAIT
+                """).ToListAsync(cancellationToken);
+            return accounts.Count != 0;
+        }
+        catch (Exception exception) when (exception.GetBaseException() is PostgresException
+            { SqlState: PostgresErrorCodes.LockNotAvailable })
+        {
+            throw new DispatchAccountBusyException();
+        }
+    }
+
+    private Task<bool> IsDispatchTargetCurrentAsync(MediaLibraryProviderBinding target, CancellationToken cancellationToken) =>
+        _dbContext.MediaLibraryProviderBindings.AnyAsync(current =>
+            current.Id == target.Id && current.MediaLibraryEntryId == target.MediaLibraryEntryId
+            && current.MediaProviderLinkId == target.MediaProviderLinkId
+            && current.ConnectedServiceAccountId == target.ConnectedServiceAccountId
+            && current.ProviderAccountId == target.ProviderAccountId
+            && current.MediaLibraryEntry!.MediaTitleId == target.MediaLibraryEntry!.MediaTitleId
+            && current.MediaLibraryEntry.UserId == target.MediaLibraryEntry.UserId
+            && current.MediaProviderLink!.MediaTitleId == current.MediaLibraryEntry.MediaTitleId
+            && current.MediaProviderLink.Provider == target.MediaProviderLink!.Provider
+            && current.MediaProviderLink.ExternalId == target.MediaProviderLink.ExternalId
+            && current.ConnectedServiceAccount!.UserId == current.MediaLibraryEntry.UserId
+            && current.ConnectedServiceAccount.Service == current.MediaProviderLink.Provider
+            && current.ConnectedServiceAccount.ExternalAccountId == current.ProviderAccountId, cancellationToken);
 
     private Task LockBindingRowAsync(Guid bindingId, CancellationToken cancellationToken) =>
         _dbContext.Database.ExecuteSqlInterpolatedAsync($"""

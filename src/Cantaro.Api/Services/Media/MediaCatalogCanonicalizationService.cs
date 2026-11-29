@@ -101,11 +101,13 @@ public sealed class MediaCatalogCanonicalizationService(
         {
             var primary = Identity(candidate);
             Connect(graph, primary, primary);
+            if (IsSyncHeld(primary)) continue;
             foreach (var reference in candidate.Details.CrossReferences)
             {
                 if (string.IsNullOrWhiteSpace(reference.ProviderId)
                     || string.IsNullOrWhiteSpace(reference.ProviderMediaId)) continue;
-                Connect(graph, primary, MediaCatalogIdentity.Create(reference.ProviderId, reference.ProviderMediaId));
+                var referenceId = MediaCatalogIdentity.Create(reference.ProviderId, reference.ProviderMediaId);
+                if (!IsSyncHeld(referenceId)) Connect(graph, primary, referenceId);
             }
         }
 
@@ -124,7 +126,8 @@ public sealed class MediaCatalogCanonicalizationService(
         // components could each attach different IDs for one provider to one title.
         foreach (var title in anchors)
         {
-            var identities = title.ProviderLinks.Select(Identity).ToArray();
+            var identities = title.ProviderLinks.Select(Identity).Where(identity => !IsSyncHeld(identity)).ToArray();
+            if (!identities.Any(graph.ContainsKey)) continue;
             foreach (var identity in identities) Connect(graph, identities[0], identity);
         }
 
@@ -153,12 +156,21 @@ public sealed class MediaCatalogCanonicalizationService(
                 .ThenBy(candidate => Identity(candidate).ProviderMediaId, StringComparer.Ordinal)
                 .ThenBy(candidate => candidate.Details.Title, StringComparer.Ordinal).ToArray();
             if (entries.Length == 0) continue;
+            // Keep legacy links available by exact identity without applying combined metadata to their title.
+            if (IsSyncHeld(seed) && knownLinks.TryGetValue(seed, out var heldLink))
+            {
+                result[seed] = heldLink;
+                continue;
+            }
             var titles = component.Where(knownLinks.ContainsKey)
                 .Select(identity => knownLinks[identity].MediaTitle!).DistinctBy(title => title.Id).ToArray();
             var kinds = entries.Select(entry => entry.Details.MediaKind)
                 .Concat(titles.Select(title => title.MediaKind)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var compatible = titles.Length <= 1 && kinds.Length == 1
                 && component.GroupBy(identity => identity.ProviderId).All(group => group.Count() == 1)
+                // A legacy held link still occupies the title's provider slot.
+                && titles.All(title => title.ProviderLinks.Select(Identity).Where(IsSyncHeld)
+                    .All(held => component.All(identity => identity.ProviderId != held.ProviderId)))
                 && component.All(identity => IsKindCompatible(identity, kinds[0]));
             if (!compatible)
             {
@@ -174,7 +186,7 @@ public sealed class MediaCatalogCanonicalizationService(
                         foreach (var reference in entry.Details.CrossReferences)
                         {
                             var referenceId = MediaCatalogIdentity.Create(reference.ProviderId, reference.ProviderMediaId);
-                            if (knownLinks.TryGetValue(referenceId, out var linkedReference)
+                            if (!IsSyncHeld(referenceId) && knownLinks.TryGetValue(referenceId, out var linkedReference)
                                 && linkedReference.MediaTitleId == exact.MediaTitleId)
                             {
                                 RefreshLink(linkedReference, entry, reference.ExternalUrl, now);
@@ -229,6 +241,9 @@ public sealed class MediaCatalogCanonicalizationService(
 
     private static MediaCatalogIdentity Identity(MediaProviderLink link) =>
         MediaCatalogIdentity.Create(link.Provider, link.ExternalId);
+
+    private static bool IsSyncHeld(MediaCatalogIdentity identity) =>
+        MediaProviderIdentitySafety.IsSyncHeld(identity.ProviderId, identity.ProviderMediaId);
 
     private static MediaProviderCrossReference? FindReference(MediaCatalogCandidate candidate, MediaCatalogIdentity identity) =>
         candidate.Details.CrossReferences.FirstOrDefault(reference =>

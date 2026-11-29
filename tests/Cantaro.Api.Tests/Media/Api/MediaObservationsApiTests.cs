@@ -1191,6 +1191,45 @@ public partial class MediaObservationsApiTests
         Assert.Equal(expectedProgress, persisted.ResolvedProgress);
     }
 
+    [Theory]
+    [InlineData("anime:1883416")]
+    [InlineData("anime:01883416")]
+    public async Task Resolve_HeldSimklSelectionDoesNotCreateLibraryBindingOrOperation(string providerMediaId)
+    {
+        var provider = new SearchOnlyMediaProvider(providerId: MediaObservationSiteIdentifiers.Simkl);
+        await using var fixture = await MediaObservationFixture.CreateAsync(new SingleProviderRegistry(provider));
+        var now = DateTimeOffset.UtcNow;
+        var observation = new MediaObservation
+        {
+            Id = Guid.NewGuid(),
+            UserId = fixture.UserId,
+            SiteIdentifier = MediaObservationSiteIdentifiers.Crunchyroll,
+            ObservedUrl = "https://www.crunchyroll.com/watch/HELD-SIMKL/episode-2",
+            ObservedTitle = "Special 2",
+            ProgressHint = "2",
+            ObservedAt = now,
+            MatchStatus = MediaObservationStatuses.NoMatch,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        fixture.Db.Add(observation);
+        await fixture.Db.SaveChangesAsync();
+
+        var result = await fixture.Controller.Resolve(observation.Id, new ResolveMediaObservationRequest
+        {
+            ProviderId = MediaObservationSiteIdentifiers.Simkl,
+            ProviderMediaId = providerMediaId,
+            AddToLibraryConfirmed = true
+        }, default);
+
+        Assert.IsType<ConflictObjectResult>(result.Result);
+        Assert.Equal(MediaObservationStatuses.NoMatch, (await fixture.Db.MediaObservations.AsNoTracking().SingleAsync()).MatchStatus);
+        Assert.Empty(await fixture.Db.MediaProviderLinks.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaLibraryEntries.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+    }
+
     [Fact]
     public async Task Resolve_MalCrossReference_PreservesAniListCanonicalMetadata()
     {

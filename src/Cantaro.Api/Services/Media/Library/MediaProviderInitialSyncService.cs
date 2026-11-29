@@ -98,18 +98,18 @@ public sealed class MediaProviderInitialSyncService(
             throw new MediaProviderInitialSyncChangedException();
         }
 
-        var newerItems = plan.Matches
-            .Where(match => match.ImportsRemote)
-            .Select(match => match.RemoteItem!)
-            .ToList();
-        if (newerItems.Count > 0)
+        var imports = plan.Matches.Where(match => match.ImportsRemote).ToList();
+        if (imports.Count > 0)
         {
             await _importService.ImportAsync(userId, account, new MediaProviderLibraryImportResult
             {
                 ProviderId = snapshot.ProviderId,
                 ImportedAt = snapshot.ImportedAt,
-                Items = newerItems
-            }, cancellationToken, fanOutChanges: false);
+                Items = imports.Select(match => match.RemoteItem!).ToList()
+            }, cancellationToken, fanOutChanges: false,
+                expectedTitleIds: imports.ToDictionary(
+                    match => MediaCatalogIdentity.Create(snapshot.ProviderId, match.RemoteItem!.ProviderMediaId),
+                    match => match.Entry.MediaTitleId));
         }
 
         var batchId = Guid.NewGuid();
@@ -184,51 +184,90 @@ public sealed class MediaProviderInitialSyncService(
         var provider = _mediaProviderRegistry.GetRequired(providerId);
         var entries = allEntries.Where(entry => provider.SupportsMediaKind(entry.MediaTitle!.MediaKind)).ToList();
 
-        var entryByProviderIdentity = entries
-            .SelectMany(entry => entry.MediaTitle!.ProviderLinks.Select(link => new { entry, link }))
-            .GroupBy(value => ProviderIdentityKey(value.link.Provider, value.link.ExternalId), StringComparer.Ordinal)
-            .Where(group => group.Select(value => value.entry.Id).Distinct().Count() == 1)
-            .ToDictionary(group => group.Key, group => group.First().entry, StringComparer.Ordinal);
+        var entriesByTitleId = entries.ToDictionary(entry => entry.MediaTitleId);
+        var targetLinks = entries.SelectMany(entry => entry.MediaTitle!.ProviderLinks)
+            .Where(link => string.Equals(link.Provider, providerId, StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(link => link.MediaTitleId);
+        var heldTitleIds = targetLinks.Values
+            .Where(link => MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
+            .Select(link => link.MediaTitleId).ToHashSet();
+        var remoteItems = snapshot.Items
+            .Where(item => !MediaProviderIdentitySafety.IsSyncHeld(providerId, item.ProviderMediaId))
+            .DistinctBy(item => item.ProviderMediaId.Trim(), StringComparer.Ordinal)
+            .OrderBy(item => item.ProviderMediaId, StringComparer.Ordinal)
+            .ToList();
+        var referencesByItem = remoteItems.ToDictionary(item => item, item => item.CrossReferences
+            .Where(reference => !string.IsNullOrWhiteSpace(reference.ProviderId)
+                && !string.IsNullOrWhiteSpace(reference.ProviderMediaId)
+                && !MediaProviderIdentitySafety.IsSyncHeld(reference.ProviderId, reference.ProviderMediaId))
+            .Select(reference => MediaCatalogIdentity.Create(reference.ProviderId, reference.ProviderMediaId))
+            .Distinct()
+            .ToArray());
+        var identities = remoteItems.Select(item => MediaCatalogIdentity.Create(providerId, item.ProviderMediaId))
+            .Concat(referencesByItem.Values.SelectMany(references => references)).ToHashSet();
+        var owners = await ReadIdentityOwnersAsync(identities, cancellationToken);
 
-        var matches = new List<InitialSyncMatch>();
         var providerOnlyItems = new List<MediaProviderLibraryItem>();
-        var matchedEntryIds = new HashSet<Guid>();
-        foreach (var item in snapshot.Items
-                     .GroupBy(item => item.ProviderMediaId, StringComparer.Ordinal)
-                     .Select(group => group.First())
-                     .OrderBy(item => item.ProviderMediaId, StringComparer.Ordinal))
+        var blockedTitleIds = new HashSet<Guid>();
+        var candidates = new List<(MediaLibraryEntry Entry, MediaProviderLibraryItem Item, bool Exact)>();
+        foreach (var item in remoteItems)
         {
-            var resolvedEntries = new List<MediaLibraryEntry>();
-            if (entryByProviderIdentity.TryGetValue(
-                    ProviderIdentityKey(providerId, item.ProviderMediaId),
-                    out var exactEntry))
-            {
-                resolvedEntries.Add(exactEntry);
-            }
-            else
-            {
-                resolvedEntries.AddRange(item.CrossReferences
-                    .Select(reference => ProviderIdentityKey(reference.ProviderId, reference.ProviderMediaId))
-                    .Where(entryByProviderIdentity.ContainsKey)
-                    .Select(key => entryByProviderIdentity[key])
-                    .DistinctBy(entry => entry.Id));
-            }
+            var identity = MediaCatalogIdentity.Create(providerId, item.ProviderMediaId);
+            var references = referencesByItem[item];
+            var referencedTitles = references.Where(owners.ContainsKey)
+                .Select(reference => owners[reference]).Distinct().ToArray();
+            var exact = owners.TryGetValue(identity, out var exactTitleId);
+            Guid? candidateTitleId = exact ? exactTitleId
+                : referencedTitles.Length == 1 ? referencedTitles[0] : null;
 
-            if (resolvedEntries.Count != 1 || !matchedEntryIds.Add(resolvedEntries[0].Id))
+            if (candidateTitleId is not { } titleId
+                || !entriesByTitleId.TryGetValue(titleId, out var entry)
+                || heldTitleIds.Contains(titleId)
+                || !string.Equals(entry.MediaTitle!.MediaKind, item.MediaKind, StringComparison.OrdinalIgnoreCase)
+                || (targetLinks.TryGetValue(titleId, out var targetLink)
+                    && MediaCatalogIdentity.Create(targetLink.Provider, targetLink.ExternalId) != identity)
+                || referencedTitles.Any(referencedTitle => referencedTitle != titleId)
+                || HasConflictingReferences(entry.MediaTitle!, identity, references))
             {
+                // Do not treat a rejected match as remote absence during export.
+                blockedTitleIds.UnionWith(referencedTitles);
+                if (exact) blockedTitleIds.Add(exactTitleId);
                 providerOnlyItems.Add(item);
                 continue;
             }
 
-            matches.Add(CreateMatch(resolvedEntries[0], providerId, account.ExternalAccountId, item));
+            candidates.Add((entry, item, exact));
+        }
+
+        var matches = new List<InitialSyncMatch>();
+        var matchedTitleIds = new HashSet<Guid>();
+        foreach (var group in candidates.GroupBy(candidate => candidate.Entry.MediaTitleId))
+        {
+            var preferred = group.SingleOrDefault(candidate => candidate.Exact);
+            if (preferred.Item is null && !blockedTitleIds.Contains(group.Key) && group.Count() == 1)
+            {
+                preferred = group.Single();
+            }
+
+            if (preferred.Item is not null)
+            {
+                matchedTitleIds.Add(group.Key);
+                matches.Add(CreateMatch(preferred.Entry, providerId, account.ExternalAccountId, preferred.Item));
+            }
+            else
+            {
+                blockedTitleIds.Add(group.Key);
+            }
+
+            providerOnlyItems.AddRange(group.Where(candidate => candidate.Item != preferred.Item)
+                .Select(candidate => candidate.Item));
         }
 
         var unresolvedEntries = new List<MediaLibraryEntry>();
-        foreach (var entry in entries.Where(entry => !matchedEntryIds.Contains(entry.Id)))
+        foreach (var entry in entries.Where(entry =>
+                     !matchedTitleIds.Contains(entry.MediaTitleId) && !heldTitleIds.Contains(entry.MediaTitleId)))
         {
-            var targetLink = entry.MediaTitle!.ProviderLinks.FirstOrDefault(
-                link => string.Equals(link.Provider, providerId, StringComparison.OrdinalIgnoreCase));
-            if (targetLink is null)
+            if (blockedTitleIds.Contains(entry.MediaTitleId) || !targetLinks.ContainsKey(entry.MediaTitleId))
             {
                 unresolvedEntries.Add(entry);
                 continue;
@@ -245,8 +284,33 @@ public sealed class MediaProviderInitialSyncService(
             Matches = matches,
             ProviderOnlyItems = providerOnlyItems,
             UnresolvedEntries = unresolvedEntries,
-            Fingerprint = CreateFingerprint(entries, snapshot, account, matches)
+            Fingerprint = CreateFingerprint(entries, snapshot, account, matches, owners)
         };
+    }
+
+    private async Task<Dictionary<MediaCatalogIdentity, Guid>> ReadIdentityOwnersAsync(
+        HashSet<MediaCatalogIdentity> identities,
+        CancellationToken cancellationToken)
+    {
+        if (identities.Count == 0) return [];
+
+        var providers = identities.Select(identity => identity.ProviderId).Distinct().ToArray();
+        var externalIds = identities.Select(identity => identity.ProviderMediaId).Distinct().ToArray();
+        var links = await _dbContext.MediaProviderLinks.AsNoTracking()
+            .Where(link => providers.Contains(link.Provider) && externalIds.Contains(link.ExternalId))
+            .Select(link => new { link.Provider, link.ExternalId, link.MediaTitleId })
+            .ToListAsync(cancellationToken);
+        return links.Select(link => (Identity: MediaCatalogIdentity.Create(link.Provider, link.ExternalId), link.MediaTitleId))
+            .Where(link => identities.Contains(link.Identity))
+            .ToDictionary(link => link.Identity, link => link.MediaTitleId);
+    }
+
+    private static bool HasConflictingReferences(
+        MediaTitle title, MediaCatalogIdentity identity, IReadOnlyList<MediaCatalogIdentity> references)
+    {
+        var identities = references.Append(identity).Concat(title.ProviderLinks
+            .Select(link => MediaCatalogIdentity.Create(link.Provider, link.ExternalId)));
+        return identities.Distinct().GroupBy(candidate => candidate.ProviderId).Any(group => group.Count() > 1);
     }
 
     private async Task VerifyImportedExportsAsync(
@@ -567,13 +631,15 @@ public sealed class MediaProviderInitialSyncService(
         IReadOnlyList<MediaLibraryEntry> entries,
         MediaProviderLibraryImportResult snapshot,
         ConnectedServiceAccount account,
-        IReadOnlyList<InitialSyncMatch> matches)
+        IReadOnlyList<InitialSyncMatch> matches,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid> identityOwners)
     {
         var canonical = entries
             .OrderBy(entry => entry.Id)
             .Select(entry => new
             {
                 entry.Id,
+                entry.MediaTitle!.MediaKind,
                 entry.Status,
                 Score = NormalizeScore(entry.Score),
                 entry.ProgressEpisodes,
@@ -593,10 +659,12 @@ public sealed class MediaProviderInitialSyncService(
                     .Select(link => new { Provider = NormalizeProviderId(link.Provider), link.ExternalId })
             });
         var remote = snapshot.Items
+            .Where(item => !MediaProviderIdentitySafety.IsSyncHeld(snapshot.ProviderId, item.ProviderMediaId))
             .OrderBy(item => item.ProviderMediaId, StringComparer.Ordinal)
             .Select(item => new
             {
                 item.ProviderMediaId,
+                item.MediaKind,
                 item.Status,
                 Score = NormalizeScore(item.Score),
                 item.ProgressEpisodes,
@@ -621,6 +689,8 @@ public sealed class MediaProviderInitialSyncService(
             account.ExternalAccountId,
             Canonical = canonical,
             Remote = remote,
+            IdentityOwners = identityOwners.OrderBy(owner => owner.Key.ProviderId, StringComparer.Ordinal)
+                .ThenBy(owner => owner.Key.ProviderMediaId, StringComparer.Ordinal),
             VerifiedExports = matches.Where(match => match.Request.VerifiedSourceBindingId.HasValue)
                 .Select(match => new { match.Entry.Id, match.Request.VerifiedSourceBindingId, match.Request.VerifiedSourceVersion })
         });
@@ -686,9 +756,6 @@ public sealed class MediaProviderInitialSyncService(
         return await provider.GetConnectedAccountAsync(userId, cancellationToken)
             ?? throw new InvalidOperationException($"{provider.ProviderId} is not connected.");
     }
-
-    private static string ProviderIdentityKey(string providerId, string providerMediaId)
-        => $"{NormalizeProviderId(providerId)}\u001f{providerMediaId.Trim()}";
 
     private static string NormalizeProviderId(string providerId)
         => providerId.Trim().ToLowerInvariant();

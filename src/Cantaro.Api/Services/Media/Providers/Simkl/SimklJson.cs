@@ -38,12 +38,22 @@ internal static class SimklJson
         => value.ValueKind == JsonValueKind.Array ? value.EnumerateArray() : [];
 
     public static SimklIdentity ParseId(string id)
+        => TryParseId(id, out var identity)
+            ? identity
+            : throw new InvalidOperationException($"SIMKL media ID '{id}' is invalid.");
+
+    public static bool TryParseId(string id, out SimklIdentity identity)
     {
         var parts = id.Split(':', 2);
         if (parts.Length != 2 || parts[0] is not ("tv" or "movie" or "anime")
             || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number <= 0)
-            throw new InvalidOperationException($"SIMKL media ID '{id}' is invalid.");
-        return new SimklIdentity(parts[0], number);
+        {
+            identity = default;
+            return false;
+        }
+
+        identity = new SimklIdentity(parts[0], number);
+        return true;
     }
 
     public static string ListType(string type) => type switch { "tv" => "shows", "movie" => "movies", "anime" => "anime", _ => throw new ArgumentOutOfRangeException(nameof(type)) };

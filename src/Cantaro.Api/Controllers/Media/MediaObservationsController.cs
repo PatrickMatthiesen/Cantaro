@@ -894,6 +894,11 @@ public class MediaObservationsController(
             return ResolveTargetResult.FromError(NotFound(new { error = $"Media provider '{providerId}' is not implemented" }));
         }
 
+        if (MediaProviderIdentitySafety.IsSyncHeld(providerId, providerMediaId))
+        {
+            return ResolveTargetResult.FromError(Conflict(new { error = MediaProviderIdentitySafety.HoldReason }));
+        }
+
         if (await FindProviderLibraryEntryAsync(userId, providerId, providerMediaId, cancellationToken) is { } existingEntry)
         {
             return new ResolveTargetResult(
