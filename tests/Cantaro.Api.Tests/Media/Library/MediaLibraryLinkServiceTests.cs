@@ -226,6 +226,82 @@ public class MediaLibraryLinkServiceTests
         Assert.Equal("old", (await db.MediaProviderLinks.SingleAsync()).ExternalId);
     }
 
+    [Fact]
+    public async Task LinkProviderAsync_ReplacingSimklClearsOldIdentityMetadataFromLibrary()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 405);
+        var oldLink = MakeLink(title, "simkl", "anime:01883416");
+        var aniListLink = MakeLink(title, "anilist", "42");
+        var verifiedAt = new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero);
+        oldLink.ExternalUrl = "https://simkl.com/anime/1883416";
+        oldLink.AvailabilitySnapshot = MediaProviderAvailabilitySnapshotCodec.Serialize(
+        [
+            new MediaProviderAvailabilityLink
+            {
+                ServiceId = "netflix", DisplayName = "Netflix", Url = "https://www.netflix.com/title/80001305",
+                AvailabilityKind = "streaming"
+            }
+        ]);
+        oldLink.AvailabilityLastVerifiedAt = verifiedAt;
+        oldLink.SpecialEpisodeCatalogSnapshot = """[{"SpecialEpisodeNumber":1,"Title":"Old special"}]""";
+        oldLink.EpisodeCatalogLastVerifiedAt = verifiedAt;
+        oldLink.LastVerifiedAt = verifiedAt;
+        aniListLink.ExternalUrl = "https://anilist.co/anime/42";
+        aniListLink.AvailabilitySnapshot = "[]";
+        aniListLink.AvailabilityLastVerifiedAt = verifiedAt;
+        var episode = new MediaEpisode
+        {
+            Id = Guid.NewGuid(), MediaTitleId = title.Id, EpisodeNumber = 1, Title = "Canonical episode"
+        };
+        var oldCoordinate = new MediaEpisodeProviderContent
+        {
+            Id = Guid.NewGuid(), MediaEpisodeId = episode.Id, Provider = "simkl", ProviderSeriesId = oldLink.ExternalId,
+            ProviderSeasonNumber = 2, ProviderEpisodeNumber = 1, ProviderSequenceNumber = 1
+        };
+        var entry = await db.MediaLibraryEntries.SingleAsync();
+        entry.ProgressEpisodes = 1;
+        db.AddRange(oldLink, aniListLink, episode, oldCoordinate);
+        await db.SaveChangesAsync();
+
+        var result = await MakeService(db).LinkProviderAsync(user.Id, title.Id, "simkl", "anime:42", true, default);
+
+        Assert.Equal(MediaLinkResultKind.Success, result.Kind);
+        var replacedLink = await db.MediaProviderLinks.AsNoTracking().SingleAsync(link => link.Id == oldLink.Id);
+        Assert.Equal("anime:42", replacedLink.ExternalId);
+        Assert.Null(replacedLink.ExternalUrl);
+        Assert.Null(replacedLink.AvailabilitySnapshot);
+        Assert.Null(replacedLink.AvailabilityLastVerifiedAt);
+        Assert.Null(replacedLink.SpecialEpisodeCatalogSnapshot);
+        Assert.Null(replacedLink.EpisodeCatalogLastVerifiedAt);
+        Assert.Equal("[]", (await db.MediaProviderLinks.AsNoTracking().SingleAsync(link => link.Id == aniListLink.Id)).AvailabilitySnapshot);
+
+        var query = new MediaLibraryQueryService(db);
+        var libraryTitle = Assert.IsType<MediaTitleDetailDto>(await query.GetMediaTitleAsync(title.Id, default));
+        var simkl = Assert.Single(libraryTitle.ProviderLinks, link => link.Provider == "simkl");
+        Assert.Equal("anime:42", simkl.ExternalId);
+        Assert.Null(simkl.ExternalUrl);
+        Assert.Empty(simkl.AvailabilityLinks);
+        Assert.Null(simkl.AvailabilityLastVerifiedAt);
+        var aniList = Assert.Single(libraryTitle.ProviderLinks, link => link.Provider == "anilist");
+        Assert.Equal(aniListLink.ExternalUrl, aniList.ExternalUrl);
+        Assert.Equal(verifiedAt, aniList.AvailabilityLastVerifiedAt);
+        Assert.Equal(1, (await query.GetViewerStateAsync(user.Id, title.Id, default))?.ProgressEpisodes);
+
+        var episodeService = new MediaEpisodeIdentityService(
+            db,
+            new MediaProviderSeasonMappingService(db, NullLogger<MediaProviderSeasonMappingService>.Instance),
+            NullLogger<MediaEpisodeIdentityService>.Instance);
+        var catalog = Assert.IsType<MediaEpisodeCatalogDto>(await episodeService.GetEpisodeCatalogAsync(title.Id, default));
+        Assert.Empty(catalog.Specials);
+        var canonicalEpisode = Assert.Single(catalog.Episodes);
+        Assert.Equal("Canonical episode", canonicalEpisode.Title);
+        Assert.Null(canonicalEpisode.SeasonNumber);
+        Assert.Equal(oldCoordinate.Id, (await db.MediaEpisodeProviderContents.AsNoTracking().SingleAsync()).Id);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

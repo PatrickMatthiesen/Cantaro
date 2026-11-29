@@ -369,16 +369,21 @@ public class MediaProvidersController(
             return NotFound();
         }
 
-        await _aioStreamsAnimeEnricher.EnrichAsync(details, cancellationToken);
-
-        var now = DateTimeOffset.UtcNow;
-        details.ProviderId = provider.ProviderId;
-        details.ProviderMediaId = providerMediaId;
         if (isSyncHeld)
         {
             details.AvailabilityLinks = [];
             details.AvailabilityRefreshSucceeded = false;
+            details.StremioTarget = null;
+            details.StremioTargets = [];
+            details.AioStreamsIdentityConflict = false;
         }
+        else
+        {
+            await _aioStreamsAnimeEnricher.EnrichAsync(details, cancellationToken);
+        }
+        var now = DateTimeOffset.UtcNow;
+        details.ProviderId = provider.ProviderId;
+        details.ProviderMediaId = providerMediaId;
         var titleId = await PersistTitleDetailsAsync(details, now, cancellationToken);
         if (titleId is null)
         {
@@ -417,6 +422,16 @@ public class MediaProvidersController(
             await using var db = new ApplicationDbContext(options);
             try
             {
+                if (details.ProviderId == MediaObservationSiteIdentifiers.Simkl)
+                {
+                    // Keep the identity lookup and cache write serialized with SIMKL link replacements.
+                    return await MediaProviderSeasonMappingService.WithWriteAsync(db, () =>
+                    {
+                        db.ChangeTracker.Clear();
+                        return PersistTitleDetailsCoreAsync(db, details, now, cancellationToken);
+                    }, cancellationToken);
+                }
+
                 return await PersistTitleDetailsCoreAsync(db, details, now, cancellationToken);
             }
             catch (DbUpdateException exception) when (attempt < 2

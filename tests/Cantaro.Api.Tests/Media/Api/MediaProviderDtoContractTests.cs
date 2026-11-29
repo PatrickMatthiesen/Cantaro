@@ -192,7 +192,7 @@ public class MediaProviderDtoContractTests
     }
 
     [Fact]
-    public async Task GetTitleDetails_EnrichesStremioTargetsBeforeMappingTheResponse()
+    public async Task GetTitleDetails_EnrichesAniListTargetsOnTitleWithHeldSimklLink()
     {
         var provider = new StubMediaProvider
         {
@@ -215,11 +215,33 @@ public class MediaProviderDtoContractTests
             ]
         };
         await using var fixture = await MediaControllerFixture.CreateAsync(provider, enricher);
+        var titleId = Guid.NewGuid();
+        fixture.DbContext.MediaTitles.Add(new MediaTitle
+        {
+            Id = titleId,
+            CanonicalTitle = "Spy x Family",
+            MediaKind = MediaKinds.Anime,
+            PrimaryProgressDimension = MediaProgressDimensions.Episode,
+            ReleaseStatusDimension = MediaProgressDimensions.Episode
+        });
+        fixture.DbContext.MediaProviderLinks.AddRange(
+            new MediaProviderLink
+            {
+                Id = Guid.NewGuid(), MediaTitleId = titleId, Provider = "anilist", ExternalId = "140960",
+                LinkSource = MediaMappingSources.Imported
+            },
+            new MediaProviderLink
+            {
+                Id = Guid.NewGuid(), MediaTitleId = titleId, Provider = "simkl", ExternalId = "anime:1883416",
+                LinkSource = MediaMappingSources.Imported
+            });
+        await fixture.DbContext.SaveChangesAsync();
 
         var result = await fixture.Controller.GetTitleDetails("anilist", "140960", CancellationToken.None);
 
         var payload = Assert.IsType<MediaProviderTitleDetailsDto>(
             Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal(titleId, payload.MediaTitleId);
         Assert.Equal(1, enricher.CallCount);
         var target = Assert.Single(payload.StremioTargets);
         Assert.Equal("tt0213338", target.Id);
@@ -431,7 +453,7 @@ public class MediaProviderDtoContractTests
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task HeldSimklDetailDoesNotExposeOrPersistAvailability(bool detailsRequestFails, bool hasCachedAvailability)
+    public async Task HeldSimklDetailSuppressesPlaybackAndAvailability(bool detailsRequestFails, bool hasCachedAvailability)
     {
         var details = CreateTitleDetails(new MediaProviderAvailabilityLink
         {
@@ -445,13 +467,17 @@ public class MediaProviderDtoContractTests
         details.Title = "Combined anime";
         details.EpisodeCount = 24;
         details.CrossReferences = [new MediaProviderCrossReference { ProviderId = "anilist", ProviderMediaId = "140960" }];
+        details.StremioTarget = new MediaProviderStremioTarget { Type = "series", Id = "kitsu:1" };
+        details.StremioTargets = [new MediaProviderStremioTarget { Type = "series", Id = "tt0213338" }];
+        details.AioStreamsIdentityConflict = true;
         var provider = new StubMediaProvider
         {
             ProviderId = "simkl",
             TitleDetails = details,
             ThrowOnTitleDetails = detailsRequestFails
         };
-        await using var fixture = await MediaControllerFixture.CreateAsync(provider);
+        var enricher = new StubAioStreamsAnimeEnricher();
+        await using var fixture = await MediaControllerFixture.CreateAsync(provider, enricher);
         var titleId = Guid.NewGuid();
         var cachedAvailability = new MediaProviderAvailabilityLink
         {
@@ -492,6 +518,10 @@ public class MediaProviderDtoContractTests
         Assert.Equal("unavailable", payload.AvailabilityStatus);
         Assert.Null(payload.AvailabilityLastVerifiedAt);
         Assert.Empty(payload.AvailabilityLinks);
+        Assert.Equal(0, enricher.CallCount);
+        Assert.Null(payload.StremioTarget);
+        Assert.Empty(payload.StremioTargets);
+        Assert.False(payload.AioStreamsIdentityConflict);
 
         var savedLink = await fixture.DbContext.MediaProviderLinks.AsNoTracking().SingleAsync();
         Assert.Equal(cachedSnapshot, savedLink.AvailabilitySnapshot);

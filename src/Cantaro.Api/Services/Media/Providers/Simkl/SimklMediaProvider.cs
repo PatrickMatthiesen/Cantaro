@@ -165,11 +165,7 @@ public sealed class SimklMediaProvider(
             : JsonSerializer.Deserialize<Dictionary<string, MediaProviderLibraryItem>>(snapshot!.ItemsJson, JsonOptions) ?? [];
         if (cursor?.All != activityAll || snapshot is null)
         {
-            var query = new Dictionary<string, string?>
-            {
-                ["extended"] = "full", ["episode_watched_at"] = "yes", ["include_all_episodes"] = "yes",
-                ["language"] = "en"
-            };
+            var query = CreateLibraryItemsQuery();
             if (snapshot is null || cursor is null)
             {
                 foreach (var type in new[] { "shows", "movies", "anime" })
@@ -216,6 +212,12 @@ public sealed class SimklMediaProvider(
             Items = items.Values.ToList()
         };
     }
+
+    private static Dictionary<string, string?> CreateLibraryItemsQuery() => new()
+    {
+        ["extended"] = "full", ["episode_watched_at"] = "yes", ["include_all_episodes"] = "yes",
+        ["language"] = "en"
+    };
 
     public async Task<IReadOnlyList<MediaProviderSearchResult>> SearchAsync(int userId, MediaCatalogSearchRequest request, CancellationToken cancellationToken)
     {
@@ -352,7 +354,8 @@ public sealed class SimklMediaProvider(
 
     public async Task<MediaProviderMutationResult> SyncLibraryStateAsync(int userId, MediaLibraryStateSyncRequest request, CancellationToken cancellationToken)
     {
-        var canonicalMediaId = SimklJson.ParseId(request.ProviderMediaId).ProviderMediaId;
+        var id = SimklJson.ParseId(request.ProviderMediaId);
+        var canonicalMediaId = id.ProviderMediaId;
         MediaProviderLibraryItem? remoteItem = null;
         var expectedVersion = request.SimklWatchWrite?.RemoteVersion ?? request.LastKnownRemoteUpdateAt;
         var expectMissing = request.ExpectMissingRemote && request.SimklWatchWrite is null;
@@ -379,8 +382,26 @@ public sealed class SimklMediaProvider(
         var expectedEpisodes = remoteItem?.WatchedEpisodes;
         if (request.UpdateProgress && (request.WatchedEpisodes is not null || request.ProgressEpisodes is not null))
         {
+            IReadOnlyList<MediaProviderWatchedEpisode>? verifiedEpisodes = null;
+            if (checkVersion && id.Type != "movie")
+            {
+                // Read the category directly so a saved snapshot cannot hide an episode edit.
+                using var page = await GetAuthenticatedAsync(userId, $"/sync/all-items/{SimklJson.ListType(id.Type)}",
+                    CreateLibraryItemsQuery(), cancellationToken, request.WriteAccount);
+                var current = SimklJson.MapLibraryItems(page.RootElement)
+                    .FirstOrDefault(item => item.ProviderMediaId == canonicalMediaId);
+                verifiedEpisodes = current?.WatchedEpisodes ?? [];
+                var currentEpisodeKeys = verifiedEpisodes.Select(SimklJson.EpisodeKey).ToHashSet();
+                if ((current is null) != (remoteItem is null)
+                    || current?.LastRemoteUpdateAt != remoteItem?.LastRemoteUpdateAt
+                    || !currentEpisodeKeys.SetEquals((expectedEpisodes ?? []).Select(SimklJson.EpisodeKey)))
+                {
+                    throw new PlatformApiException(
+                        "platform_sync_conflict", "SIMKL changed after the sync preview. Create a new preview.", 409);
+                }
+            }
             (result, expectedEpisodes) = await WriteProgressAsync(userId, request.ProviderMediaId,
-                request.ProgressEpisodes, request.WatchedEpisodes, cancellationToken, request.WriteAccount);
+                request.ProgressEpisodes, request.WatchedEpisodes, cancellationToken, request.WriteAccount, verifiedEpisodes);
         }
         var historyResolvedCompletedToCurrent = request.Status == MediaLibraryStatuses.Completed
             && result.AppliedStatus == MediaLibraryStatuses.Current;
@@ -437,7 +458,8 @@ public sealed class SimklMediaProvider(
     }
 
     private async Task<(MediaProviderMutationResult Result, IReadOnlyList<MediaProviderWatchedEpisode>? Episodes)> WriteProgressAsync(int userId, string providerMediaId, int? progress,
-        IReadOnlyList<MediaProviderWatchedEpisode>? exactEpisodes, CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount)
+        IReadOnlyList<MediaProviderWatchedEpisode>? exactEpisodes, CancellationToken cancellationToken,
+        MediaProviderWriteAccount? writeAccount, IReadOnlyList<MediaProviderWatchedEpisode>? verifiedEpisodes = null)
     {
         var id = SimklJson.ParseId(providerMediaId);
         if (id.Type == "movie")
@@ -451,7 +473,7 @@ public sealed class SimklMediaProvider(
             }
             return (Result(providerMediaId), null);
         }
-        var current = await ReadWatchedEpisodesAsync(userId, id, cancellationToken, writeAccount);
+        var current = verifiedEpisodes ?? await ReadWatchedEpisodesAsync(userId, id, cancellationToken, writeAccount);
         IReadOnlyList<MediaProviderWatchedEpisode> target;
         if (exactEpisodes is not null) target = exactEpisodes;
         else

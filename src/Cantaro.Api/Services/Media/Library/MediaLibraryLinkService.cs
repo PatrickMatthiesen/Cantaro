@@ -171,6 +171,15 @@ public class MediaLibraryLinkService(
                 await InvalidateAniListRelationsAsync(db, currentLink, cancellationToken);
                 currentLink.ExternalUrl = null;
             }
+            else if (normalizedProvider == MediaObservationSiteIdentifiers.Simkl)
+            {
+                // These fields describe the outgoing SIMKL identity. Canonical episode data is stored separately.
+                currentLink.ExternalUrl = null;
+                currentLink.AvailabilitySnapshot = null;
+                currentLink.AvailabilityLastVerifiedAt = null;
+                currentLink.SpecialEpisodeCatalogSnapshot = null;
+                currentLink.EpisodeCatalogLastVerifiedAt = null;
+            }
 
             currentLink.ExternalId = providerMediaId;
             currentLink.LinkSource = MediaMappingSources.UserConfirmed;

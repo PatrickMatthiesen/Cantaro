@@ -244,8 +244,8 @@ public class MediaEpisodeIdentityService(
         var canonical = await _dbContext.MediaEpisodes.AsNoTracking()
             .Where(episode => episode.MediaTitleId == mediaTitleId)
             .ToDictionaryAsync(episode => episode.EpisodeNumber, cancellationToken);
-        var simklCoordinates = await QueryVerifiedSimklEpisodeCoordinates(_dbContext, mediaTitleId)
-            .ToDictionaryAsync(item => item.MediaEpisodeId, cancellationToken);
+        var coordinatesQuery = await QueryVerifiedSimklEpisodeCoordinatesAsync(_dbContext, [mediaTitleId], cancellationToken);
+        var simklCoordinates = await coordinatesQuery.ToDictionaryAsync(item => item.MediaEpisodeId, cancellationToken);
         var mapped = await MediaProviderSeasonMappingService.GetMappedEpisodesAsync(_dbContext, [mediaTitleId], cancellationToken);
         var variants = mapped.Where(item => item.EpisodeNumber is not null).ToLookup(item => item.EpisodeNumber!.Value);
         var preferredTrack = MediaReleaseTrackPreferences.TryNormalize(preferredReleaseTrack, out var track)
@@ -268,7 +268,9 @@ public class MediaEpisodeIdentityService(
             Episodes = episodes,
             StandaloneDestinations = standalone,
             Specials = title.ProviderLinks
-                .Where(link => link.Provider == MediaObservationSiteIdentifiers.Simkl && link.SpecialEpisodeCatalogSnapshot is not null)
+                .Where(link => link.Provider == MediaObservationSiteIdentifiers.Simkl
+                    && link.SpecialEpisodeCatalogSnapshot is not null
+                    && !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
                 .SelectMany(link => DeserializeSpecialEpisodeCatalog(link.SpecialEpisodeCatalogSnapshot!))
                 .OrderBy(item => item.SpecialEpisodeNumber).ToList(),
             ReleaseAvailability = BuildReleaseAvailability(episodes, standalone, title.ReleasedCount)
@@ -279,30 +281,39 @@ public class MediaEpisodeIdentityService(
     {
         public Guid MediaTitleId { get; init; }
         public Guid MediaEpisodeId { get; init; }
+        public int EpisodeNumber { get; init; }
         public int SeasonNumber { get; init; }
         public int SeasonEpisodeNumber { get; init; }
     }
 
-    internal static IQueryable<SimklEpisodeCoordinates> QueryVerifiedSimklEpisodeCoordinates(
-        ApplicationDbContext db, Guid mediaTitleId) =>
-        QueryVerifiedSimklEpisodeCoordinates(db, [mediaTitleId]);
-
-    internal static IQueryable<SimklEpisodeCoordinates> QueryVerifiedSimklEpisodeCoordinates(
-        ApplicationDbContext db, Guid[] mediaTitleIds)
+    internal static async Task<IQueryable<SimklEpisodeCoordinates>> QueryVerifiedSimklEpisodeCoordinatesAsync(
+        ApplicationDbContext db, Guid[] mediaTitleIds, CancellationToken cancellationToken)
     {
+        const string provider = MediaObservationSiteIdentifiers.Simkl;
+        var verifiedSeriesIds = await db.MediaProviderLinks
+            .Where(link => mediaTitleIds.Contains(link.MediaTitleId)
+                && link.Provider == provider && link.LastVerifiedAt != null)
+            .Select(link => link.ExternalId)
+            .ToArrayAsync(cancellationToken);
+        var allowedSeriesIds = verifiedSeriesIds
+            .Where(externalId => !MediaProviderIdentitySafety.IsSyncHeld(provider, externalId))
+            .ToArray();
+
+        // Keep the verified link check in the coordinate query in case a link changes after the ID lookup.
         var candidates = from episode in db.MediaEpisodes
                          from content in episode.ProviderContents
                          where mediaTitleIds.Contains(episode.MediaTitleId)
-                             && content.Provider == MediaObservationSiteIdentifiers.Simkl
+                             && content.Provider == provider && allowedSeriesIds.Contains(content.ProviderSeriesId!)
                              && content.ProviderSeasonNumber > 0 && content.ProviderEpisodeNumber > 0
                              && content.ProviderSequenceNumber == episode.EpisodeNumber
                              && episode.MediaTitle!.ProviderLinks.Any(link =>
-                                 link.Provider == MediaObservationSiteIdentifiers.Simkl
+                                 link.Provider == provider
                                  && link.LastVerifiedAt != null && link.ExternalId == content.ProviderSeriesId)
                          select new
                          {
                              episode.MediaTitleId,
                              MediaEpisodeId = episode.Id,
+                             episode.EpisodeNumber,
                              SeasonNumber = content.ProviderSeasonNumber!.Value,
                              SeasonEpisodeNumber = content.ProviderEpisodeNumber!.Value
                          };
@@ -319,6 +330,7 @@ public class MediaEpisodeIdentityService(
             {
                 MediaTitleId = candidate.MediaTitleId,
                 MediaEpisodeId = candidate.MediaEpisodeId,
+                EpisodeNumber = candidate.EpisodeNumber,
                 SeasonNumber = candidate.SeasonNumber,
                 SeasonEpisodeNumber = candidate.SeasonEpisodeNumber
             })

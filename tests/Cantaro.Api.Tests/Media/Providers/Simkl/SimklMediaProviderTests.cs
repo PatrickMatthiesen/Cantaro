@@ -387,6 +387,65 @@ public sealed class SimklMediaProviderTests
     }
 
     [Theory]
+    [InlineData("anime:123", "episode-added")]
+    [InlineData("anime:00123", "episode-added")]
+    [InlineData("anime:123", "episode-added-with-snapshot")]
+    [InlineData("anime:123", "version-changed")]
+    [InlineData("anime:123", "item-removed")]
+    [InlineData("anime:123", "item-added")]
+    public async Task ConfirmedProgressSyncRejectsChangesAfterPreflight(string providerMediaId, string change)
+    {
+        var animeReads = 0;
+        HttpResponseMessage ReadAnime()
+        {
+            var repeatedRead = ++animeReads > 1;
+            if (repeatedRead ? change == "item-removed" : change == "item-added")
+                return Json("{}");
+
+            var version = repeatedRead && change == "version-changed" ? 2 : 1;
+            var addedEpisode = repeatedRead && change is "episode-added" or "episode-added-with-snapshot"
+                ? """,{"number":4}""" : "";
+            return Json($$$"""
+                {"anime":[{"status":"watching","updated_at":"2026-09-0{{{version}}}T00:00:00Z",
+                  "show":{"title":"Anime","ids":{"simkl":123}},
+                  "seasons":[{"number":1,"episodes":[{"number":1},{"number":2},{"number":3}{{{addedEpisode}}}]}]}]}
+                """);
+        }
+
+        await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/sync/activities" => Json("""{"all":"2026-09-01T00:00:00Z"}"""),
+            "/sync/all-items/shows" or "/sync/all-items/movies" => Json("{}"),
+            "/sync/all-items/anime" => ReadAnime(),
+            "/sync/history" or "/sync/history/remove" or "/sync/add-to-list" or "/sync/ratings" => Json("{}"),
+            _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
+        });
+        if (change == "episode-added-with-snapshot")
+            await fixture.Provider.ImportLibraryAsync(1, CancellationToken.None);
+
+        var account = await fixture.Db.ConnectedServiceAccounts.SingleAsync();
+        var expectMissing = change == "item-added";
+        var request = new MediaLibraryStateSyncRequest
+        {
+            ProviderMediaId = providerMediaId,
+            Status = MediaLibraryStatuses.Planned,
+            Score = 80m,
+            WatchedEpisodes = [new() { EpisodeNumber = 1 }, new() { EpisodeNumber = 2 }],
+            LastKnownRemoteUpdateAt = expectMissing ? null : new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero),
+            ExpectMissingRemote = expectMissing,
+            WriteAccount = MediaProviderWriteAccount.From(account)
+        };
+
+        var exception = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None));
+
+        Assert.Equal("platform_sync_conflict", exception.Code);
+        Assert.Equal(409, exception.StatusCode);
+        Assert.Equal(2, animeReads);
+        Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
+    }
+
+    [Theory]
     [InlineData("movie:123", false)]
     [InlineData("movie:00123", false)]
     [InlineData("movie:123", true)]

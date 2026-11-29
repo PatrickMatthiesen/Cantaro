@@ -566,6 +566,7 @@ public sealed class AioStreamsWatchStateTests
 
     [PostgresTheory]
     [InlineData("unlinked")]
+    [InlineData("held-link")]
     [InlineData("ambiguous-canonical-episode")]
     [InlineData("ambiguous-provider-coordinates")]
     public async Task CatalogAndImdbTrackerRejectUnusableSimklCoordinates(string reason)
@@ -600,6 +601,16 @@ public sealed class AioStreamsWatchStateTests
         {
             var link = Assert.Single(series.ProviderLinks, item => item.Provider == "simkl");
             schema.Db.Remove(link);
+        }
+        else if (reason == "held-link")
+        {
+            const string heldId = " anime:01883416 ";
+            var link = Assert.Single(series.ProviderLinks, item => item.Provider == "simkl");
+            link.ExternalId = heldId;
+            var contents = await schema.Db.MediaEpisodeProviderContents
+                .Where(content => content.MediaEpisode!.MediaTitleId == series.Id).ToListAsync();
+            foreach (var content in contents)
+                content.ProviderSeriesId = heldId;
         }
         else
         {
@@ -1810,7 +1821,7 @@ public sealed class AioStreamsWatchStateTests
         var animeApi = new AnimeApiFixture("TV", MetaId, 2, 10, []) { SimklId = mappedSimklId };
         await using var fixture = await Fixture.StartAsync(schema.Db, animeApi: animeApi);
         var entry = await schema.Db.MediaLibraryEntries.Include(entry => entry.MediaTitle).SingleAsync();
-        (await schema.Db.MediaProviderLinks.SingleAsync()).ExternalId = "anime:1883416";
+        (await schema.Db.MediaProviderLinks.SingleAsync()).ExternalId = " anime:01883416 ";
         entry.ProgressEpisodes = 1;
         var title = entry.MediaTitle!;
         title.EpisodeCount = 2;
@@ -1841,6 +1852,48 @@ public sealed class AioStreamsWatchStateTests
             { MetaId = "kitsu:1", VideoId = "kitsu:1:2", Episode = 2 };
         await fixture.ExpectPushAsync(played, HttpStatusCode.NoContent, EpisodeRoute(1, 2));
         Assert.Equal(2, await schema.Db.MediaLibraryEntries.Select(entry => entry.ProgressEpisodes).SingleAsync());
+    }
+
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacySimklAliasMapsAnimeOnlyWhenItHasASingleOwner(bool hasOtherOwner)
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var fixture = await Fixture.StartAsync(schema.Db);
+        (await schema.Db.MediaProviderLinks.SingleAsync()).ExternalId = " anime:037089 ";
+        if (hasOtherOwner)
+        {
+            var other = new MediaTitle
+            {
+                Id = Guid.NewGuid(),
+                CanonicalTitle = "Other title",
+                MediaKind = MediaKinds.Anime,
+                PrimaryProgressDimension = MediaProgressDimensions.Episode,
+                ReleaseStatusDimension = MediaProgressDimensions.Episode
+            };
+            AddLink(schema.Db, other, "simkl", "anime:37089");
+            Assert.Single(other.ProviderLinks).LastVerifiedAt = null;
+        }
+        await schema.Db.SaveChangesAsync();
+
+        var catalog = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/anime/cantaro-watching.json"));
+        var metas = catalog.GetProperty("metas").EnumerateArray();
+        if (hasOtherOwner)
+        {
+            Assert.Empty(metas);
+        }
+        else
+        {
+            var meta = Assert.Single(metas);
+            Assert.Equal("kitsu:1", meta.GetProperty("id").GetString());
+            Assert.Equal("37089", meta.GetProperty("ids").GetProperty("simkl").GetString());
+        }
+
+        var played = Event("legacy-simkl-alias", "played", At) with { MetaId = "kitsu:1" };
+        await fixture.ExpectPushAsync(played, hasOtherOwner ? HttpStatusCode.NotFound : HttpStatusCode.NoContent);
+        Assert.Equal(!hasOtherOwner, await schema.Db.AioStreamsWatchEvents.AnyAsync());
     }
 
     [PostgresFact]
