@@ -21,9 +21,24 @@ public sealed class AioStreamsPairingController(ApplicationDbContext db, UserMan
     {
         if (!int.TryParse(users.GetUserId(User), out var userId)) return Unauthorized();
         var pairing = await db.Set<AioStreamsPairing>().Where(p => p.UserId == userId)
-            .Select(p => new { p.PlaybackInstanceUrl }).SingleOrDefaultAsync(cancellationToken);
+            .Select(p => new { p.PlaybackInstanceUrl, p.SyncLibraryWatchState }).SingleOrDefaultAsync(cancellationToken);
         var playbackInstanceUrl = pairing?.PlaybackInstanceUrl is { } saved ? NormalizePlaybackInstance(saved) : null;
-        return Ok(new { paired = pairing is not null, playbackInstanceUrl });
+        return Ok(new
+        {
+            paired = pairing is not null,
+            playbackInstanceUrl,
+            syncLibraryWatchState = pairing?.SyncLibraryWatchState ?? false
+        });
+    }
+
+    [HttpPut("watch-state")]
+    public async Task<IActionResult> SetWatchStateSync(WatchStateSyncSettings settings, CancellationToken cancellationToken)
+    {
+        if (!int.TryParse(users.GetUserId(User), out var userId)) return Unauthorized();
+        var updated = await db.Set<AioStreamsPairing>().Where(p => p.UserId == userId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(p => p.SyncLibraryWatchState, settings.SyncLibraryWatchState),
+                cancellationToken);
+        return updated == 0 ? Conflict() : Ok(new { syncLibraryWatchState = settings.SyncLibraryWatchState });
     }
 
     [HttpPut("playback")]
@@ -97,4 +112,5 @@ public sealed class AioStreamsPairingController(ApplicationDbContext db, UserMan
     }
 
     public sealed record PlaybackSettings(string? InstanceUrl);
+    public sealed record WatchStateSyncSettings(bool SyncLibraryWatchState);
 }
