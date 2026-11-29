@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { musicLibraryApi, type LyricsResult } from '@cantaro/client-shared/music';
-import { lyricsForDisplay } from '../src/music/musicLyrics';
+import { displayLyricsText, musicLibraryApi, type LyricsResult } from '@cantaro/client-shared/music';
 
 const originalFetch = globalThis.fetch;
 
@@ -13,7 +12,7 @@ const availableLyrics: LyricsResult = {
   matchStatus: 'exact',
   provider: 'lrclib',
   syncedLyrics: '[00:01.20]First line\n[00:04.00][00:05.00]Second line',
-  plainLyrics: 'First line\nSecond line\n\nThird line\nFourth line',
+  plainLyrics: '\r\n  First line\r\nSecond line\r\n\r\nThird line\r\nFourth line\r\n\r\n',
   confidence: 0.98,
   attribution: 'Lyrics provided by LRCLIB',
 };
@@ -41,14 +40,14 @@ describe('song details lyrics', () => {
   });
 
   test('prefers plain lyrics so the song page preserves authored stanza breaks', () => {
-    expect(lyricsForDisplay(availableLyrics)).toEqual({
+    expect(displayLyricsText(availableLyrics)).toEqual({
       synchronized: false,
       text: 'First line\nSecond line\n\nThird line\nFourth line',
     });
   });
 
   test('falls back to timed lyrics without consuming structural blank lines', () => {
-    expect(lyricsForDisplay({
+    expect(displayLyricsText({
       ...availableLyrics,
       plainLyrics: undefined,
       syncedLyrics: '[00:01.20]First line\n[00:04.00]\n[00:05.00]Second line',
@@ -59,6 +58,6 @@ describe('song details lyrics', () => {
   });
 
   test('handles empty provider results', () => {
-    expect(lyricsForDisplay({ ...availableLyrics, syncedLyrics: ' ', plainLyrics: undefined })).toBeNull();
+    expect(displayLyricsText({ ...availableLyrics, syncedLyrics: ' ', plainLyrics: undefined })).toBeNull();
   });
 });

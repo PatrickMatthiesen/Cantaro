@@ -8,6 +8,7 @@ export function useMediaApiConfiguration(baseUrl: string) {
       baseUrl,
       accessToken: await runtimeAccessTokenProvider.getAccessToken(baseUrl) || undefined,
       includeCredentials: false,
+      forceRefresh: () => runtimeAccessTokenProvider.getAccessToken(baseUrl, true),
     }));
   }, [baseUrl]);
 }

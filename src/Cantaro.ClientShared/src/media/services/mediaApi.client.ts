@@ -35,54 +35,48 @@ import type {
 
 const libraryImportTimeoutMs = 120_000;
 
+async function withConnectionError<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+        return await operation();
+    } catch (error) {
+        if ((error instanceof Error || error instanceof DOMException) && error.name === 'AbortError') throw error;
+        throw createMediaApiConnectionError(error);
+    }
+}
+
 export class MediaApiClient {
     private async getRuntimeConfig(): Promise<MediaApiRuntimeConfig> {
         return resolveMediaApiRuntimeConfig();
     }
 
-    private async getHeaders(): Promise<HeadersInit> {
-        const { accessToken } = await this.getRuntimeConfig();
-        return {
-            'Content-Type': 'application/json',
-            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-        };
+    private buildUrl(path: string, { baseUrl }: MediaApiRuntimeConfig): string {
+        return `${normalizeMediaApiBaseUrl(baseUrl)}${path}`;
     }
 
-    private async buildUrl(path: string): Promise<string> {
-        const { baseUrl } = await this.getRuntimeConfig();
-        const normalizedBaseUrl = normalizeMediaApiBaseUrl(baseUrl);
-        return baseUrl ? `${normalizedBaseUrl}${path}` : path;
+    private getCredentialsMode({ accessToken, includeCredentials = true }: MediaApiRuntimeConfig): RequestCredentials {
+        return accessToken || !includeCredentials ? 'omit' : 'include';
     }
 
-    private async getCredentialsMode(): Promise<RequestCredentials> {
-        const { accessToken, includeCredentials = true } = await this.getRuntimeConfig();
-        if (accessToken) {
-            return 'omit';
-        }
-
-        return includeCredentials ? 'include' : 'omit';
+    private getHeaders(init?: HeadersInit, accessToken?: string): Headers {
+        const headers = new Headers(init);
+        if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+        if (accessToken && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${accessToken}`);
+        return headers;
     }
 
     private async request(path: string, init: RequestInit = {}): Promise<Response> {
-        const url = await this.buildUrl(path);
-        const credentials = await this.getCredentialsMode();
-        const headers = await this.getHeaders();
-
-        try {
-            return await fetch(url, {
-                ...init,
-                credentials,
-                headers: {
-                    ...headers,
-                    ...(init.headers ?? {}),
-                },
-            });
-        } catch (error) {
-            if (error instanceof DOMException && error.name === 'AbortError') {
-                throw error;
-            }
-            throw createMediaApiConnectionError(error);
-        }
+        const config = await this.getRuntimeConfig();
+        const url = this.buildUrl(path, config);
+        const send = (accessToken?: string) => withConnectionError(() => fetch(url, {
+            ...init,
+            credentials: this.getCredentialsMode({ ...config, accessToken }),
+            headers: this.getHeaders(init.headers, accessToken),
+        }));
+        const response = await send(config.accessToken);
+        const { forceRefresh } = config;
+        if (response.status !== 401 || !forceRefresh || init.signal?.aborted) return response;
+        const refreshedToken = await withConnectionError(() => forceRefresh.call(config));
+        return refreshedToken ? send(refreshedToken) : response;
     }
 
     private async ensureOk(response: Response, fallbackMessage: string): Promise<void> {
@@ -204,7 +198,7 @@ export class MediaApiClient {
         const query = new URLSearchParams();
         if (options.route) query.set('route', options.route);
         if (options.trigger) query.set('trigger', options.trigger);
-        window.location.assign(await this.buildUrl(`/api/media/providers/${encodeURIComponent(providerId)}/connect?${query.toString()}`));
+        window.location.assign(this.buildUrl(`/api/media/providers/${encodeURIComponent(providerId)}/connect?${query.toString()}`, await this.getRuntimeConfig()));
     }
 
     async disconnectProvider(providerId: string): Promise<void> {
@@ -314,15 +308,16 @@ export class MediaApiClient {
         onEvent: (event: MediaLibraryImportEventDto) => void,
         onError?: () => void,
     ): Promise<EventSource> {
-        const { accessToken } = await this.getRuntimeConfig();
+        const config = await this.getRuntimeConfig();
+        const { accessToken } = config;
         const query = new URLSearchParams();
         if (importId) query.set('importId', importId);
         if (accessToken) query.set('access_token', accessToken);
         const suffix = query.size > 0 ? `?${query.toString()}` : '';
 
         const eventSource = new EventSource(
-            await this.buildUrl(`/api/media/providers/${encodeURIComponent(providerId)}/import/events${suffix}`),
-            { withCredentials: await this.getCredentialsMode() === 'include' },
+            this.buildUrl(`/api/media/providers/${encodeURIComponent(providerId)}/import/events${suffix}`, config),
+            { withCredentials: this.getCredentialsMode(config) === 'include' },
         );
 
         eventSource.onmessage = (message) => {

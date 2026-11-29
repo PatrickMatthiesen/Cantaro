@@ -1,6 +1,8 @@
-import type { MusicLibraryResponse } from '@cantaro/client-shared/music';
-import { useEffect, useState } from 'react';
+import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
+import { useCallback, useEffect, useState } from 'react';
 import { loadMusicLibrary } from './musicService';
+
+export type UpdateLibrarySong = (songId: string, update: (song: MusicLibrarySong) => MusicLibrarySong) => void;
 
 export function useMusicLibraryState() {
   const [library, setLibrary] = useState<MusicLibraryResponse | null>(null);
@@ -19,5 +21,12 @@ export function useMusicLibraryState() {
     return () => { active = false; };
   }, []);
 
-  return { library, error };
+  const updateSong: UpdateLibrarySong = useCallback((songId, update) => {
+    setLibrary(current => current && {
+      ...current,
+      songs: current.songs.map(song => song.id === songId ? update(song) : song),
+    });
+  }, []);
+
+  return { library, error, updateSong };
 }

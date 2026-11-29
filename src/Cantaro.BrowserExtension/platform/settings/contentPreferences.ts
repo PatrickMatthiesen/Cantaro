@@ -1,10 +1,11 @@
-import { isEpisodeTrackingPaused } from '../../features/media/settings/episodeTrackingPreference';
+import { readActiveEpisodeTrackingPause } from '../../features/media/settings/episodeTrackingPreference';
 import { createCorrelationId, messageSuccess, type MessageResult } from '../messaging/messageResult';
 import { browserSettingsRepository, SETTINGS_STORAGE_KEY } from './settingsRepository';
 
 interface ContentPreferences {
   verboseLogging: boolean;
   trackingPaused: boolean;
+  trackingPausedUntil?: string | null;
 }
 
 interface ContentPreferencesRequest {
@@ -19,10 +20,15 @@ export function isContentPreferencesRequest(value: unknown): value is ContentPre
 }
 
 async function currentPreferences(): Promise<ContentPreferences> {
-  const [settings, trackingPaused] = await Promise.all([
-    browserSettingsRepository.read(), isEpisodeTrackingPaused(),
+  const [settings, pause] = await Promise.all([
+    browserSettingsRepository.read(), readActiveEpisodeTrackingPause(),
   ]);
-  return { verboseLogging: settings.verboseLogging, trackingPaused };
+  const trackingPausedUntil = pause.disabledUntil ?? null;
+  return {
+    verboseLogging: settings.verboseLogging,
+    trackingPaused: Boolean(trackingPausedUntil),
+    trackingPausedUntil,
+  };
 }
 
 export async function handleContentPreferencesRequest(request: ContentPreferencesRequest) {
@@ -37,7 +43,7 @@ export async function readContentPreferences(): Promise<ContentPreferences> {
   return result.value;
 }
 
-export function watchContentPreferences(listener: (preferences: ContentPreferences) => void): () => void {
+export function watchContentPreferences(listener: (preferences: ContentPreferences | undefined) => void): () => void {
   let revision = 0;
   const onMessage = (message: unknown) => {
     if (message && typeof message === 'object' && 'type' in message && message.type === 'content.preferences.changed') {
@@ -46,7 +52,7 @@ export function watchContentPreferences(listener: (preferences: ContentPreferenc
       void readContentPreferences().then(preferences => {
         if (revision === requestRevision) listener(preferences);
       }).catch(() => {
-        if (revision === requestRevision) listener({ verboseLogging: false, trackingPaused: true });
+        if (revision === requestRevision) listener(undefined);
       });
     }
   };
@@ -57,7 +63,7 @@ export function watchContentPreferences(listener: (preferences: ContentPreferenc
 export function initializeContentPreferences(): void {
   browser.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local' || !(SETTINGS_STORAGE_KEY in changes || 'cantaro.media.trackingPause.v1' in changes)) return;
-    void browser.tabs.query({ url: 'https://www.crunchyroll.com/*' }).then(tabs => Promise.all(
+    void browser.tabs.query({}).then(tabs => Promise.all(
       tabs.flatMap(tab => tab.id === undefined ? [] : [
         browser.tabs.sendMessage(tab.id, { type: 'content.preferences.changed' }).catch(() => undefined),
       ]),

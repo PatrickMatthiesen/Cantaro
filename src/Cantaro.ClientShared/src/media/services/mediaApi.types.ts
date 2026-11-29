@@ -476,4 +476,5 @@ export interface MediaApiRuntimeConfig {
     baseUrl?: string;
     accessToken?: string;
     includeCredentials?: boolean;
+    forceRefresh?: () => Promise<string | null>;
 }

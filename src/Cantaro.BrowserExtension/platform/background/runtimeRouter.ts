@@ -1,8 +1,7 @@
 import { isMediaBackgroundRequest } from '../../features/media/contracts/mediaMessages';
 import { mediaRequestHandler, type MediaRequestHandler } from '../../features/media/background/mediaRequestHandler';
 import { browserAuthService, type AuthService } from '../auth/authService';
-import { browserSessionRepository } from '../auth/sessionRepository';
-import { browserConsentService, type ConsentService } from '../consent/consentService';
+import { browserConsentService, type ConsentService, type ConsentStatus } from '../consent/consentService';
 import { CURRENT_CONSENT_VERSION } from '../consent/consentRepository';
 import { createExtensionLogger } from '../diagnostics/logger';
 import { isAuthBackgroundRequest, type AuthBackgroundRequest } from '../messaging/authMessages';
@@ -12,7 +11,8 @@ import { normalizeBaseUrl } from '../settings/extensionSettings';
 import { browserSettingsRepository, type SettingsRepository } from '../settings/settingsRepository';
 import { handleContentPreferencesRequest, isContentPreferencesRequest } from '../settings/contentPreferences';
 import { isYouTubeLyricsRequest } from '../../features/music/youtube/youtubeLyrics';
-import { handleYouTubeLyrics } from '../../features/music/youtube/youtubeLyricsHandler';
+import { hasYouTubeLyricsPermission, syncYouTubeLyricsScript } from '../../features/music/youtube/youtubeLyricsPermission';
+import { clearYouTubeLibraryCache, handleYouTubeLyrics } from '../../features/music/youtube/youtubeLyricsHandler';
 
 const logger = createExtensionLogger({ scope: 'background' });
 
@@ -57,7 +57,9 @@ function refreshConsentStatus(
   dependencies: RuntimeRouterDependencies,
 ): void {
   void dependencies.consentService.getStatus(baseUrl)
-    .then(next => broadcastConsentChanged(next))
+    .then(next => {
+      if (next.authenticated || !next.needsReview) broadcastConsentChanged(next);
+    })
     .catch(() => undefined);
 }
 
@@ -65,10 +67,11 @@ async function revokeConsentAndSignOut(
   baseUrl: string,
   dependencies: RuntimeRouterDependencies,
 ): Promise<void> {
+  clearYouTubeLibraryCache();
   broadcastConsentChanged(consentDenyStatus(false));
   let revokeError: unknown;
   try {
-    await dependencies.consentService.revoke();
+    await Promise.all([dependencies.consentService.revoke(), syncYouTubeLyricsScript(false)]);
   } catch (error) {
     revokeError = error;
     logger.warn('Could not persist consent revocation during sign-out', {
@@ -91,6 +94,17 @@ async function handleConsentStatus(
   dependencies: RuntimeRouterDependencies,
 ) {
   const status = await dependencies.consentService.getStatus(baseUrl);
+  if (status.authenticated && status.musicLyricsAllowed) {
+    try {
+      if (await hasYouTubeLyricsPermission()) {
+        await syncYouTubeLyricsScript(true);
+        if (await hasYouTubeLyricsPermission()) return messageSuccess(status, correlationId);
+      }
+    } catch (error) {
+      logger.error('YouTube lyrics script registration failed', error);
+    }
+    return messageSuccess({ ...status, musicLyricsAllowed: false }, correlationId);
+  }
   return messageSuccess(status, correlationId);
 }
 
@@ -100,10 +114,11 @@ async function handleConsentRevoke(
   dependencies: RuntimeRouterDependencies,
 ) {
   const status = consentDenyStatus(false);
+  clearYouTubeLibraryCache();
   broadcastConsentChanged(status);
   let revokeError: unknown;
   try {
-    await dependencies.consentService.revoke();
+    await Promise.all([dependencies.consentService.revoke(), syncYouTubeLyricsScript(false)]);
   } catch (error) {
     revokeError = error;
   }
@@ -118,18 +133,36 @@ async function handleConsentSave(
   choices: Extract<ConsentBackgroundRequest, { type: 'consent.save' }>['payload'],
   dependencies: RuntimeRouterDependencies,
 ) {
-  broadcastConsentChanged(consentDenyStatus(false));
+  if (choices.musicLyrics && !await hasYouTubeLyricsPermission()) {
+    throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
+  }
+  const disabled = !choices.watchTracking && !choices.catalogCollection && !choices.musicLyrics;
+  if (disabled) broadcastConsentChanged(consentDenyStatus(false));
+  const synchronize = async (status: ConsentStatus) => {
+    if (!status.musicLyricsAllowed) clearYouTubeLibraryCache();
+    try {
+      await syncYouTubeLyricsScript(status.musicLyricsAllowed, { removePermission: !choices.musicLyrics });
+      if (status.musicLyricsAllowed && !await hasYouTubeLyricsPermission()) {
+        throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
+      }
+    } catch (error) {
+      if (status.musicLyricsAllowed) {
+        clearYouTubeLibraryCache();
+        await syncYouTubeLyricsScript(false, { removePermission: false }).catch(() => undefined);
+      }
+      throw error;
+    }
+  };
   let status;
   try {
-    status = await dependencies.consentService.save(baseUrl, choices);
+    status = await dependencies.consentService.save(baseUrl, choices, synchronize);
   } catch (error) {
-    // A failed write leaves the consent service latched closed. Notify tabs
-    // immediately so an old allow cannot keep a content controller active.
-    broadcastConsentChanged(consentDenyStatus(false));
+    // Notify tabs that may still be applying the previous choices.
+    if (!disabled) broadcastConsentChanged(consentDenyStatus(false));
     throw error;
   }
-  broadcastConsentChanged(status);
-  refreshConsentStatus(baseUrl, dependencies);
+  if (disabled) refreshConsentStatus(baseUrl, dependencies);
+  else broadcastConsentChanged(status);
   return messageSuccess(status, correlationId);
 }
 

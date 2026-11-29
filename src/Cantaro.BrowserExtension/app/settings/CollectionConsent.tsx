@@ -64,7 +64,7 @@ export function CollectionConsent(props: CollectionConsentProps) {
         <p>Watch progress stays in your library. Matching details are deleted when resolved or dismissed.
           Shared episode data can stay after account deletion.</p>
         <p>Turning a feature off stops new collection. Saved data stays.</p>
-        <p>Library lyrics send titles and artists to LRCLIB even with YouTube lyrics off.
+        <p>Library lyrics are loaded through your Cantaro server.
           {' '}<a href="https://github.com/PatrickMatthiesen/Cantaro/blob/main/PRIVACY.md" target="_blank" rel="noreferrer"
             className="font-semibold text-personal-accent-strong underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-focus">Privacy policy</a>
         </p>
@@ -78,7 +78,7 @@ export function CollectionConsent(props: CollectionConsentProps) {
 function ConsentActions(props: CollectionConsentProps & { draft: CollectionChoices; changed: boolean; enabling: boolean }) {
   const signInAndSave = async () => {
     const choices = { ...props.draft };
-    if (await props.onSignIn()) await props.onSave(choices);
+    if (await props.onSignIn() && !choices.musicLyrics) await props.onSave(choices);
   };
 
   return (

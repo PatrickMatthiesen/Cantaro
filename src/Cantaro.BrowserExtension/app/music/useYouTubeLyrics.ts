@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ConsentStatus } from '../../platform/consent/consentService';
-import { getRuntimeConsentStatus, subscribeRuntimeConsent } from '../../platform/consent/runtimeConsentClient';
 import { requestYouTubeLyrics, youtubeVideoId } from '../../features/music/youtube/youtubeLyrics';
-import type { LyricsResult } from './musicLyrics';
+import type { LyricsResult } from '@cantaro/client-shared/music';
 
 export type CurrentYouTubeState =
   | { kind: 'disabled' }
@@ -15,10 +13,6 @@ export type CurrentYouTubeState =
   | { kind: 'error'; message: string };
 
 const initialState: CurrentYouTubeState = { kind: 'checking' };
-
-function permitsLyrics(status: ConsentStatus): boolean {
-  return status.authenticated && status.musicLyricsAllowed;
-}
 
 function lookupFailure(error: unknown): CurrentYouTubeState {
   return { kind: 'error', message: error instanceof Error
@@ -36,24 +30,16 @@ async function loadVideo(videoId: string): Promise<CurrentYouTubeState> {
   }
 }
 
-export function useYouTubeLyrics(enabled: boolean): CurrentYouTubeState {
+export function useYouTubeLyrics(musicLyricsAllowed: boolean): CurrentYouTubeState {
   const [state, setState] = useState<CurrentYouTubeState>(initialState);
   const requestRevision = useRef(0);
-  const consentAllowed = useRef(false);
 
   useEffect(() => {
-    if (!enabled) {
-      consentAllowed.current = false;
-      requestRevision.current++;
-      setState({ kind: 'disabled' });
-      return;
-    }
+    if (!musicLyricsAllowed) return;
 
     let active = true;
     let activeTabId: number | undefined;
-    let consentRevision = 0;
-    const isCurrent = (revision: number) => active && revision === requestRevision.current
-      && consentAllowed.current;
+    const isCurrent = (revision: number) => active && revision === requestRevision.current;
 
     const refresh = async () => {
       const revision = ++requestRevision.current;
@@ -77,54 +63,24 @@ export function useYouTubeLyrics(enabled: boolean): CurrentYouTubeState {
 
     const handleActivated = () => {
       activeTabId = undefined;
-      requestRevision.current++;
-      setState({ kind: 'checking' });
-      if (consentAllowed.current) void refresh();
+      void refresh();
     };
     const handleUpdated = (tabId: number, change: { status?: string; url?: string }) => {
       if (activeTabId !== tabId || (change.status !== 'complete' && !change.url)) return;
-      requestRevision.current++;
-      setState({ kind: 'checking' });
-      if (consentAllowed.current) void refresh();
+      void refresh();
     };
 
-    const stopConsent = subscribeRuntimeConsent(status => {
-      consentRevision++;
-      if (!permitsLyrics(status)) {
-        consentAllowed.current = false;
-        requestRevision.current++;
-        setState({ kind: 'disabled' });
-        return;
-      }
-      consentAllowed.current = true;
-      void refresh();
-    });
     browser.tabs.onActivated.addListener(handleActivated);
     browser.tabs.onUpdated.addListener(handleUpdated);
-
-    const currentConsentRevision = consentRevision;
-    void getRuntimeConsentStatus().then(status => {
-      if (!active || consentRevision !== currentConsentRevision) return;
-      consentAllowed.current = permitsLyrics(status);
-      if (consentAllowed.current) void refresh();
-      else setState({ kind: 'disabled' });
-    }).catch(() => {
-      if (active && consentRevision === currentConsentRevision) {
-        consentAllowed.current = false;
-        requestRevision.current++;
-        setState({ kind: 'disabled' });
-      }
-    });
+    void refresh();
 
     return () => {
       active = false;
-      consentAllowed.current = false;
       requestRevision.current++;
-      stopConsent();
       browser.tabs.onActivated.removeListener(handleActivated);
       browser.tabs.onUpdated.removeListener(handleUpdated);
     };
-  }, [enabled]);
+  }, [musicLyricsAllowed]);
 
-  return state;
+  return musicLyricsAllowed ? state : { kind: 'disabled' };
 }

@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { parseHTML } from 'linkedom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { LyricsResultContent } from './LyricsResultContent';
-import type { LyricsResult } from './musicLyrics';
+import type { LyricsResult } from '@cantaro/client-shared/music';
 
 let root: Root;
 let container: HTMLElement;

@@ -4,6 +4,7 @@ import {
   MusicPlatformIcon,
   MusicUiIcon,
   musicLibraryApi,
+  displayLyricsText,
   type LyricsResult,
   type MusicLibraryResponse,
   type MusicLibraryRelatedRecording,
@@ -12,7 +13,6 @@ import {
 } from '@cantaro/client-shared/music';
 import { ActionButton, SelectField, actionClassName } from '@cantaro/client-shared/ui';
 import { MusicPageShell } from './MusicPageShell';
-import { lyricsForDisplay } from './musicLyrics';
 import { formatDuration, isPlatformId, platformName, songArtist, songArtwork } from './musicPresentation';
 import { MusicArtwork } from './MusicArtwork';
 import { requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
@@ -279,7 +279,7 @@ function AvailableLyrics({ result, text, synchronized }: { result: LyricsResult;
 }
 
 function LyricsResultContent({ result }: { result: LyricsResult }) {
-  const selected = result.state === 'available' ? lyricsForDisplay(result) : null;
+  const selected = result.state === 'available' ? displayLyricsText(result) : null;
   return selected ? <AvailableLyrics result={result} {...selected} /> : <LyricsNotice result={result} />;
 }
 

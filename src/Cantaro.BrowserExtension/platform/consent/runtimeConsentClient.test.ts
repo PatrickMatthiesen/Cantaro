@@ -78,3 +78,57 @@ describe('runtimeConsentClient', () => {
     stop();
   });
 });
+
+it('asks for host access before sending an enabled YouTube consent message', async () => {
+  const grant = Promise.withResolvers<boolean>();
+  const contains = vi.fn(async () => false);
+  const request = vi.fn(() => grant.promise);
+  const sendMessage = vi.fn(async () => ({ ok: true, value: { musicLyricsAllowed: true } }));
+  vi.stubGlobal('browser', { permissions: { contains, request }, runtime: { sendMessage } });
+  try {
+    const save = saveRuntimeConsent('https://api.example.test', {
+      watchTracking: false, catalogCollection: false, musicLyrics: true,
+    });
+    expect(request).toHaveBeenCalledOnce();
+    expect(contains).toHaveBeenCalledBefore(request);
+    expect(sendMessage).not.toHaveBeenCalled();
+    grant.resolve(true);
+    await expect(save).resolves.toMatchObject({ musicLyricsAllowed: true });
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: 'consent.save', payload: expect.objectContaining({ musicLyrics: true }),
+    }));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+describe('YouTube host access rollback', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    { alreadyGranted: false, transportFailure: false },
+    { alreadyGranted: false, transportFailure: true },
+    { alreadyGranted: true, transportFailure: false },
+  ])('preserves the previous grant after a failed save ($alreadyGranted, $transportFailure)', async ({ alreadyGranted, transportFailure }) => {
+    let granted = alreadyGranted;
+    const contains = vi.fn(async () => granted);
+    const request = vi.fn(async () => { granted = true; return true; });
+    const remove = vi.fn(async () => { granted = false; return true; });
+    const sendMessage = vi.fn(async () => {
+      expect(granted).toBe(true);
+      if (transportFailure) throw new Error('Save failed');
+      return { ok: false, error: { message: 'Save failed' } };
+    });
+    vi.stubGlobal('browser', { permissions: { contains, request, remove }, runtime: { sendMessage } });
+
+    await expect(saveRuntimeConsent('https://api.example.test', {
+      watchTracking: false, catalogCollection: false, musicLyrics: true,
+    })).rejects.toThrow('Save failed');
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'consent.save' }));
+    if (alreadyGranted) expect(remove).not.toHaveBeenCalled();
+    else expect(remove).toHaveBeenCalledExactlyOnceWith({
+      origins: ['https://www.youtube.com/*', 'https://music.youtube.com/*'],
+    });
+    expect(granted).toBe(alreadyGranted);
+  });
+});

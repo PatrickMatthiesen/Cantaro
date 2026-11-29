@@ -1,28 +1,21 @@
 import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { addSongToPlaylist, loadCanonicalSong, removeSongFromPlaylist } from './musicService';
+import type { UpdateLibrarySong } from './useMusicLibraryState';
 
 type Playlist = MusicLibraryResponse['playlists'][number];
 export type PlaylistMembership = MusicLibrarySong['playlists'][number];
 
-function selectedYouTubeVersion(youtubeIds: string[], selectedId: string) {
-  if (youtubeIds.length <= 1) return selectedId || undefined;
-  if (selectedId) return selectedId;
-  throw new Error('Choose which YouTube version to sync.');
-}
-
-export function usePlaylistController(song: MusicLibrarySong, playlists: MusicLibraryResponse['playlists']) {
-  const [memberships, setMemberships] = useState(song.playlists);
+export function usePlaylistController(
+  song: MusicLibrarySong,
+  playlists: MusicLibraryResponse['playlists'],
+  updateSong: UpdateLibrarySong,
+) {
+  const memberships = song.playlists;
   const [busy, setBusy] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
   const [confirmingRemoval, setConfirmingRemoval] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const youtubeIds = useMemo(() => song.sourceIdentities
-    .filter((identity) => identity.source === 'youtube')
-    .map((identity) => identity.externalId), [song.sourceIdentities]);
-  const [selectedYouTubeId, setSelectedYouTubeId] = useState(
-    youtubeIds.length === 1 ? youtubeIds[0]! : '',
-  );
   const trackId = song.id.startsWith('track:') ? song.id.slice(6) : null;
   const availablePlaylists = playlists.filter((playlist) => playlist.allowDuplicateTracks
     || !memberships.some((membership) => membership.playlistId === playlist.id));
@@ -32,9 +25,9 @@ export function usePlaylistController(song: MusicLibrarySong, playlists: MusicLi
     setBusy(playlist.id);
     setMessage(null);
     try {
-      await addSongToPlaylist(trackId, playlist.id, selectedYouTubeVersion(youtubeIds, selectedYouTubeId));
+      await addSongToPlaylist(trackId, playlist.id);
       const refreshedSong = await loadCanonicalSong(trackId).catch(() => null);
-      if (refreshedSong) setMemberships(refreshedSong.playlists);
+      if (refreshedSong) updateSong(song.id, () => refreshedSong);
       setMessage(refreshedSong ? `Added to ${playlist.name}.` : `Added to ${playlist.name}. Reopen this song to refresh its playlists.`);
       setShowPicker(false);
     } catch (error) {
@@ -49,8 +42,11 @@ export function usePlaylistController(song: MusicLibrarySong, playlists: MusicLi
     setBusy(membership.entryId);
     setMessage(null);
     try {
-      await removeSongFromPlaylist(trackId, membership.playlistId, selectedYouTubeId || undefined, membership.entryId);
-      setMemberships((current) => current.filter((item) => item.entryId !== membership.entryId));
+      await removeSongFromPlaylist(trackId, membership.playlistId, membership.entryId);
+      updateSong(song.id, current => ({
+        ...current,
+        playlists: current.playlists.filter(item => item.entryId !== membership.entryId),
+      }));
       setMessage(`Removed from ${membership.playlistName}.`);
       setConfirmingRemoval(null);
     } catch (error) {
@@ -68,9 +64,6 @@ export function usePlaylistController(song: MusicLibrarySong, playlists: MusicLi
     confirmingRemoval,
     setConfirmingRemoval,
     message,
-    youtubeIds,
-    selectedYouTubeId,
-    setSelectedYouTubeId,
     trackId,
     availablePlaylists,
     addToPlaylist,

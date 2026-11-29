@@ -29,18 +29,22 @@ export interface SettingsController {
 
 type ResolvedSettingsController = SettingsController & {
   disabledWatchProviders: string[];
+  preferredMediaReleaseTrack?: string;
 };
 
 export function useSettings(notify: SettingsNotice): ResolvedSettingsController {
   const state = useSettingsState(notify);
   const [blurEmailAddress, setBlurEmailAddress] = useState(true);
   const [disabledWatchProviders, setDisabledWatchProviders] = useState<string[]>([]);
+  const [preferredMediaReleaseTrack, setPreferredMediaReleaseTrack] = useState<string>();
   const updateProfilePreferences = useCallback((preferences: {
     blurEmailAddress: boolean;
     disabledWatchProviders: string[];
+  preferredMediaReleaseTrack?: string;
   }) => {
     setBlurEmailAddress(preferences.blurEmailAddress);
     setDisabledWatchProviders(preferences.disabledWatchProviders);
+    setPreferredMediaReleaseTrack(preferences.preferredMediaReleaseTrack);
   }, []);
   const [isCheckingSession, setIsCheckingSession] = useState(false);
   const actions = useSettingsActions({
@@ -60,7 +64,7 @@ export function useSettings(notify: SettingsNotice): ResolvedSettingsController 
     onEmail: state.setSessionEmail,
     onChecking: setIsCheckingSession,
   });
-  useProfilePreferences(state.savedSettings, Boolean(state.session), updateProfilePreferences);
+  useProfilePreferences(state.savedSettings, state.sessionEmail, updateProfilePreferences);
 
   return {
     savedSettings: state.savedSettings,
@@ -68,6 +72,7 @@ export function useSettings(notify: SettingsNotice): ResolvedSettingsController 
     sessionEmail: state.sessionEmail,
     blurEmailAddress,
     disabledWatchProviders,
+    preferredMediaReleaseTrack,
     loading: state.loading,
     isSigningIn: actions.isSigningIn,
     isDisconnecting: actions.isDisconnecting,

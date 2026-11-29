@@ -6,6 +6,9 @@ import { restrictLocalStorageToTrustedContexts } from '../platform/storage/stora
 import { initializeContentPreferences } from '../platform/settings/contentPreferences';
 import { browserSettingsRepository } from '../platform/settings/settingsRepository';
 
+import { syncYouTubeLyricsScript, watchYouTubeLyricsPermissionRemoval } from '../features/music/youtube/youtubeLyricsPermission';
+import { clearYouTubeLibraryCache } from '../features/music/youtube/youtubeLyricsHandler';
+
 export default defineBackground(() => {
   const storageReady = restrictLocalStorageToTrustedContexts();
   // Chrome can dispatch the message that woke this worker during initialization.
@@ -21,7 +24,24 @@ export default defineBackground(() => {
   });
   void storageReady.then(() => browser.storage.local.remove('cantaro.deliveryQueue.v1')).catch(() => undefined);
   initializeContentPreferences();
+  browser.runtime.onInstalled.addListener(() => {
+    void storageReady.then(async () => {
+      const settings = await browserSettingsRepository.read();
+      const status = await browserConsentService.getStatus(settings.baseUrl);
+      if (status.authenticated) await syncYouTubeLyricsScript(status.musicLyricsAllowed);
+    }).catch(() => undefined);
+  });
+  watchYouTubeLyricsPermissionRemoval(() => {
+    clearYouTubeLibraryCache();
+    broadcastConsentChanged(consentDenyStatus(false));
+    void browserSettingsRepository.read().then(async settings => {
+      const status = await browserConsentService.getStatus(settings.baseUrl);
+      broadcastConsentChanged({ ...status, musicLyricsAllowed: false });
+    }).catch(() => undefined);
+  });
   watchSessionIdentityChanges(() => {
+    clearYouTubeLibraryCache();
+    void syncYouTubeLyricsScript(false).catch(() => undefined);
     const revocation = browserConsentService.revoke();
     broadcastConsentChanged(consentDenyStatus(false));
     void revocation.catch(() => undefined).then(async () => {

@@ -3,6 +3,7 @@ export type ExtensionMessageErrorCode =
   | 'invalid_request'
   | 'not_authenticated'
   | 'consent_required'
+  | 'paused'
   | 'delivery_failed'
   | 'api_rejected'
   | 'not_found'

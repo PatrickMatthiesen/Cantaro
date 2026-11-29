@@ -1,9 +1,5 @@
 import type { ContentScriptContext } from 'wxt/utils/content-script-context';
-import {
-  readContentPreferences,
-  watchContentPreferences,
-} from '../../../../../../platform/settings/contentPreferences';
-import { contentCollectionConsent } from '../../../../../../platform/consent/runtimeConsentClient';
+import type { CrunchyrollContentState } from '../contentState';
 import type {
   CatalogSubmissionResult,
   SeriesCatalogObservation,
@@ -12,12 +8,12 @@ import type { MediaBackgroundRequest } from '../../../../contracts/mediaMessages
 import type { MessageResult } from '../../../../../../platform/messaging/messageResult';
 import { createCrunchyrollSeriesController } from './seriesController';
 
-export function startCrunchyrollSeriesContent(ctx: ContentScriptContext): void {
-  const catalogConsent = contentCollectionConsent('catalog');
+export function startCrunchyrollSeriesContent(ctx: ContentScriptContext, state: CrunchyrollContentState): void {
+  const catalogConsent = state.collectionConsent('catalog');
   createCrunchyrollSeriesController(ctx, {
     submitCatalog,
-    readVerboseLogging: async () => (await readContentPreferences()).verboseLogging,
-    watchVerboseLogging: listener => watchContentPreferences(preferences => listener(preferences.verboseLogging)),
+    readVerboseLogging: state.readVerboseLogging,
+    watchVerboseLogging: state.watchVerboseLogging,
     readCollectionConsent: catalogConsent.read,
     watchCollectionConsent: catalogConsent.watch,
   });

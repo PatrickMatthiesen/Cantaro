@@ -9,7 +9,8 @@ it('registers the waking message and waits for storage protection before routing
   const storageReady = Promise.withResolvers<void>();
   const addListener = vi.fn<typeof browser.runtime.onMessage.addListener>();
   vi.stubGlobal('browser', {
-    runtime: { onMessage: { addListener } },
+    runtime: { onMessage: { addListener }, onInstalled: { addListener: vi.fn() } },
+    permissions: { onRemoved: { addListener: vi.fn() } },
     storage: {
       local: {
         setAccessLevel: vi.fn(() => storageReady.promise),

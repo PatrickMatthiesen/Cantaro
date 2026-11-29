@@ -6,6 +6,43 @@ import type { SessionRepository } from './sessionRepository';
 describe('authService', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it('deduplicates concurrent verification and invalidates on token, origin and sign-out changes', async () => {
+    let session: ExtensionSession | null = {
+      ...expiredSession('first', 'refresh'),
+      accessTokenExpiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+    };
+    const repository: SessionRepository = {
+      read: async () => session,
+      save: async value => { session = value; return value; },
+      clear: async () => { session = null; },
+    };
+    const fetchMock = vi.fn(async (url: string) => url.endsWith('/revoke')
+      ? new Response(null, { status: 204 })
+      : Response.json({ email: 'user@example.test' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const original = session;
+    const service = createAuthService(repository, authBrowser());
+
+    const user = { email: original.email };
+    const verify = () => service.getVerifiedUser(original.baseUrl);
+    expect(await Promise.all([verify(), verify(), verify()])).toEqual([user, user, user]);
+    expect(await verify()).toEqual(user);
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    session = { ...original, accessToken: 'second' };
+    expect(await verify()).toEqual(user);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    session = { ...original, baseUrl: 'https://other.example.test', accessToken: 'second' };
+    expect(await service.getVerifiedUser(session.baseUrl)).toEqual(user);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await service.signOut(session.baseUrl);
+    session = { ...original, baseUrl: 'https://other.example.test', accessToken: 'second' };
+    expect(await service.getVerifiedUser(session.baseUrl)).toEqual(user);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
   it('uses a fresh session without starting a refresh grant', async () => {
     const session: ExtensionSession = {
       baseUrl: 'https://api.example.test',
@@ -29,6 +66,37 @@ describe('authService', () => {
     expect(await service.getAccessToken('https://api.example.test'))
       .toBe('fresh-access');
     expect(launchWebAuthFlow).not.toHaveBeenCalled();
+  });
+
+  it('uses the newer verification when a token rotates during a same-origin request', async () => {
+    let session = {
+      ...expiredSession('first', 'refresh'),
+      accessTokenExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    };
+    const repository: SessionRepository = {
+      read: async () => session,
+      save: async value => { session = value; return value; },
+      clear: vi.fn(),
+    };
+    const firstResponse = Promise.withResolvers<Response>();
+    const secondResponse = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn((_url: string, init: RequestInit) =>
+      new Headers(init.headers).get('Authorization') === 'Bearer first'
+        ? firstResponse.promise : secondResponse.promise,
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const service = createAuthService(repository, authBrowser());
+    const first = service.getVerifiedUser(session.baseUrl);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    session = { ...session, accessToken: 'second', refreshToken: 'rotated-refresh' };
+    const second = service.getVerifiedUser(session.baseUrl);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    firstResponse.resolve(new Response(null, { status: 401 }));
+    secondResponse.resolve(Response.json({ email: session.email }));
+    expect(await Promise.all([first, second])).toEqual([{ email: session.email }, { email: session.email }]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(repository.clear).not.toHaveBeenCalled();
   });
 
   it('keeps a newer rotated session when an older refresh attempt loses the race', async () => {

@@ -82,7 +82,7 @@ describe('collection consent popup state', () => {
     await act(async () => notify(denied));
     expect(current.busy).toBe(true);
     await act(async () => { rejectSave(new Error('Storage unavailable')); await pending; });
-    expect(current.error).toContain('Could not save collection choices');
+    expect(current.error).toBe('Storage unavailable');
     expect(current.busy).toBe(false);
     expect(current.status?.watchTrackingAllowed).toBe(false);
   });

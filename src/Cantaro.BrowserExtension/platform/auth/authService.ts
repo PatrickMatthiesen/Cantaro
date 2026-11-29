@@ -125,9 +125,11 @@ async function verifyUser(baseUrl: string, token: string): Promise<UserVerificat
 async function saveVerifiedEmail(
   repository: SessionRepository,
   user: ExtensionUser,
+  baseUrl: string,
+  token: string,
 ): Promise<void> {
   const session = await repository.read();
-  if (session && session.email !== user.email) {
+  if (isSessionForApi(session, baseUrl) && session.accessToken === token && session.email !== user.email) {
     await repository.save({ ...session, email: user.email });
   }
 }
@@ -148,6 +150,19 @@ export function createAuthService(
   authBrowser: AuthBrowser,
 ): AuthService {
   let refreshInFlight: Promise<string | null> | null = null;
+  let signingOut = false;
+  let verificationGeneration = 0;
+  let verification: {
+    baseUrl: string;
+    token: string;
+    expiresAt: number;
+    result: Promise<ExtensionUser | null>;
+  } | undefined;
+
+  function invalidateVerification() {
+    verificationGeneration++;
+    verification = undefined;
+  }
 
   async function refreshToken(baseUrl: string, session: ExtensionSession): Promise<string | null> {
     if (!session.refreshToken) return session.accessToken || null;
@@ -172,9 +187,12 @@ export function createAuthService(
   }
 
   async function getAccessToken(baseUrl: string, forceRefresh = false): Promise<string | null> {
+    if (signingOut) return null;
     const normalizedbaseUrl = normalizeBaseUrl(baseUrl);
+    if (verification && verification.baseUrl !== normalizedbaseUrl) invalidateVerification();
     const session = await repository.read();
     if (!isSessionForApi(session, normalizedbaseUrl)) {
+      invalidateVerification();
       if (session) await repository.clear();
       return null;
     }
@@ -217,6 +235,7 @@ export function createAuthService(
         redirect_uri: redirectUri,
         code_verifier: verifier,
       }));
+      invalidateVerification();
       return repository.save(toSession(normalizedbaseUrl, grant));
     },
 
@@ -226,38 +245,69 @@ export function createAuthService(
       const normalizedbaseUrl = normalizeBaseUrl(baseUrl);
       const token = await getAccessToken(normalizedbaseUrl);
       if (!token) return null;
-      const first = await verifyUser(normalizedbaseUrl, token);
-      if (first.status === 'verified') {
-        await saveVerifiedEmail(repository, first.user);
-        return first.user;
-      }
-      if (first.status === 'unavailable') return null;
+      if (signingOut) return null;
+      if (verification?.baseUrl === normalizedbaseUrl && verification.token === token
+        && verification.expiresAt > Date.now()) return verification.result;
 
-      const refreshedToken = await getAccessToken(normalizedbaseUrl, true);
-      if (!refreshedToken) return null;
-      const second = await verifyUser(normalizedbaseUrl, refreshedToken);
-      if (second.status === 'verified') return second.user;
-      if (second.status === 'rejected') {
-        await clearRejectedAccessToken(repository, normalizedbaseUrl, refreshedToken);
-      }
-      return null;
+      const generation = verificationGeneration;
+      const replacementUser = () =>
+        verificationGeneration === generation && verification?.baseUrl === normalizedbaseUrl
+          ? verification.result
+          : null;
+      const entry = {
+        baseUrl: normalizedbaseUrl,
+        token,
+        expiresAt: Infinity,
+        result: Promise.resolve().then(async (): Promise<ExtensionUser | null> => {
+          const first = await verifyUser(normalizedbaseUrl, token);
+          if (verification !== entry) return replacementUser();
+          if (first.status === 'verified') {
+            await saveVerifiedEmail(repository, first.user, normalizedbaseUrl, token);
+            return verification === entry ? first.user : replacementUser();
+          }
+          if (first.status === 'unavailable') return null;
+          const refreshedToken = await getAccessToken(normalizedbaseUrl, true);
+          if (verification !== entry) return replacementUser();
+          if (!refreshedToken) return null;
+          entry.token = refreshedToken;
+          const second = await verifyUser(normalizedbaseUrl, refreshedToken);
+          if (verification !== entry) return replacementUser();
+          if (second.status === 'verified') return second.user;
+          if (second.status === 'rejected') {
+            await clearRejectedAccessToken(repository, normalizedbaseUrl, refreshedToken);
+          }
+          return null;
+        }),
+      };
+      verification = entry;
+      void entry.result.then(user => {
+        if (user) entry.expiresAt = Date.now() + 15_000;
+        else if (verification === entry) verification = undefined;
+      }, () => { if (verification === entry) verification = undefined; });
+      return entry.result;
     },
 
     async signOut(baseUrl) {
       const normalizedbaseUrl = normalizeBaseUrl(baseUrl);
-      await refreshInFlight?.catch(() => null);
-      const session = await repository.read();
-      if (isSessionForApi(session, normalizedbaseUrl) && session.refreshToken) {
-        await fetch(`${normalizedbaseUrl}/api/auth/extension/revoke`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: authBrowser.runtimeId(),
-            refresh_token: session.refreshToken,
-          }).toString(),
-        }).catch(() => null);
+      signingOut = true;
+      invalidateVerification();
+      try {
+        await refreshInFlight?.catch(() => null);
+        const session = await repository.read();
+        if (isSessionForApi(session, normalizedbaseUrl) && session.refreshToken) {
+          await fetch(`${normalizedbaseUrl}/api/auth/extension/revoke`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: authBrowser.runtimeId(),
+              refresh_token: session.refreshToken,
+            }).toString(),
+          }).catch(() => null);
+        }
+        await repository.clear();
+      } finally {
+        signingOut = false;
       }
-      await repository.clear();
     },
   };
 }

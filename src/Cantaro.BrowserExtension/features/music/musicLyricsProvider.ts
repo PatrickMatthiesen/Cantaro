@@ -1,5 +1,5 @@
 import type { MusicLibrarySong } from '@cantaro/client-shared/music';
-import { displayLyricsText, type LyricsCandidate, type LyricsResult } from '../../app/music/musicLyrics';
+import { displayLyricsText, type LyricsCandidate, type LyricsResult } from '@cantaro/client-shared/music';
 
 const attribution = 'Lyrics provided by LRCLIB (https://lrclib.net)';
 const endpoint = 'https://lrclib.net/api/search';

@@ -115,15 +115,16 @@ jobs:
           CHROME_ZIP: .output/${{ steps.package.outputs.chrome_filename }}
           FIREFOX_ZIP: .output/${{ steps.package.outputs.firefox_filename }}
           FIREFOX_SOURCES_ZIP: .output/${{ steps.package.outputs.firefox_sources_filename }}
-          CHROME_MANIFEST: ${{ runner.temp }}/chrome-manifest.json
-          FIREFOX_MANIFEST: ${{ runner.temp }}/firefox-manifest.json
         run: |
           set -euo pipefail
 
-          CHROME_MANIFEST="$RUNNER_TEMP/chrome-manifest.json"
-          FIREFOX_MANIFEST="$RUNNER_TEMP/firefox-manifest.json"
+          export CHROME_MANIFEST="$RUNNER_TEMP/chrome-manifest.json"
+          export FIREFOX_MANIFEST="$RUNNER_TEMP/firefox-manifest.json"
           unzip -p "$CHROME_ZIP" manifest.json > "$CHROME_MANIFEST"
           unzip -p "$FIREFOX_ZIP" manifest.json > "$FIREFOX_MANIFEST"
+          for archive in "$CHROME_ZIP" "$FIREFOX_ZIP"; do
+            unzip -p "$archive" content-scripts/youtube-lyrics.js > /dev/null
+          done
           if ! unzip -Z1 "$FIREFOX_SOURCES_ZIP" > "$RUNNER_TEMP/firefox-source-files.txt"; then
             echo "::error::Firefox source archive is empty or invalid: $FIREFOX_SOURCES_ZIP"
             exit 1
@@ -163,15 +164,26 @@ jobs:
             }
 
             const requiredHost = `${expectedOrigin}/*`;
-            const grantedHosts = [
-              ...(manifest.host_permissions ?? []),
-              ...(manifest.permissions ?? []),
-            ];
-            if (!grantedHosts.includes(requiredHost)) {
-              throw new Error(`${browser} manifest is missing production host permission ${requiredHost}`);
+            const grantedHosts = manifest.host_permissions ?? [];
+            if (grantedHosts.length !== 1 || grantedHosts[0] !== requiredHost) {
+              throw new Error(`${browser} manifest must grant only the production host ${requiredHost}`);
             }
             if (grantedHosts.some(host => host.includes('localhost'))) {
               throw new Error(`${browser} manifest contains a localhost host permission`);
+            }
+            const expectedPermissions = ['identity', 'scripting', 'storage'];
+            if ((manifest.permissions ?? []).slice().sort().join() !== expectedPermissions.join()) {
+              throw new Error(`${browser} manifest has unexpected browser permissions`);
+            }
+            const expectedOptionalHosts = ['https://*/*', 'https://music.youtube.com/*', 'https://www.youtube.com/*'];
+            if ((manifest.optional_host_permissions ?? []).slice().sort().join() !== expectedOptionalHosts.join()) {
+              throw new Error(`${browser} manifest has unexpected optional hosts`);
+            }
+            const staticScripts = manifest.content_scripts ?? [];
+            if (staticScripts.length !== 1
+              || staticScripts[0].matches?.join() !== 'https://www.crunchyroll.com/*'
+              || staticScripts[0].js?.join() !== 'content-scripts/crunchyroll.js') {
+              throw new Error(`${browser} manifest must register only the Crunchyroll script statically`);
             }
           }
 

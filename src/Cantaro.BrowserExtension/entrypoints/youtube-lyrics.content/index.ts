@@ -1,7 +1,7 @@
 import { startYouTubeLyrics } from '../../features/music/youtube/startYouTubeLyrics';
 
 export default defineContentScript({
-  matches: ['https://www.youtube.com/*', 'https://music.youtube.com/*'],
+  registration: 'runtime',
   main(ctx) {
     startYouTubeLyrics(ctx);
   },

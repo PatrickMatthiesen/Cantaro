@@ -1,5 +1,4 @@
 import { GradientButton } from '@cantaro/client-shared/ui';
-import type { ActiveTabContextState } from '../shell/extensionAppTypes';
 import { MusicResults } from './MusicResults';
 import { MusicState } from './MusicState';
 import { SongDetail } from './SongDetail';
@@ -9,7 +8,7 @@ import { useMusicPage } from './useMusicPage';
 interface MusicPageProps {
   configured: boolean;
   isSigningIn: boolean;
-  activeTabContext: ActiveTabContextState;
+  musicLyricsAllowed: boolean;
   onSignIn: () => Promise<boolean>;
 }
 
@@ -23,17 +22,21 @@ export function MusicPage(props: MusicPageProps) {
       </MusicState>
     );
   }
-  return <ConfiguredMusicPage />;
+  return <ConfiguredMusicPage musicLyricsAllowed={props.musicLyricsAllowed} />;
 }
 
-function ConfiguredMusicPage() {
+function ConfiguredMusicPage({ musicLyricsAllowed }: { musicLyricsAllowed: boolean }) {
   const page = useMusicPage();
   if (page.error) return <MusicState title="Music is unavailable" detail={page.error} />;
   if (!page.library) return <MusicState title="Loading your library…" detail="Fetching canonical songs and playlists." />;
-  if (page.route.kind === 'song') {
+  if (page.selectedSong) {
     return (
       <SongDetail
-        song={page.route.song}
+        key={page.selectedSong.id}
+        song={page.selectedSong}
+        librarySongs={page.library.songs}
+        onSelectSong={(song) => page.setRoute({ kind: 'song', songId: song.id })}
+        onUpdateSong={page.updateSong}
         playlists={page.library.playlists}
         onBack={() => page.setRoute({ kind: 'home' })}
       />
@@ -42,7 +45,7 @@ function ConfiguredMusicPage() {
 
   return (
     <section className="space-y-3 p-1" aria-label="Music">
-      <YouTubeLyricsCard enabled />
+      <YouTubeLyricsCard enabled={musicLyricsAllowed} />
       <label className="block">
         <span className="sr-only">Search music</span>
         <input
@@ -55,7 +58,7 @@ function ConfiguredMusicPage() {
       <MusicResults
         songs={page.results}
         hasLibrarySongs={page.library.songs.length > 0}
-        onSelect={(song) => page.setRoute({ kind: 'song', song })}
+        onSelect={(song) => page.setRoute({ kind: 'song', songId: song.id })}
       />
     </section>
   );

@@ -9,65 +9,40 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as YoutubeRouteImport } from './routes/youtube'
-import { Route as SettingsRouteImport } from './routes/settings'
-import { Route as SearchRouteImport } from './routes/search'
-import { Route as MusicRouteImport } from './routes/music'
-import { Route as MediaRouteImport } from './routes/media'
-import { Route as MatchingRouteImport } from './routes/matching'
-import { Route as ExtensionAuthRouteImport } from './routes/extension-auth'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as MusicIndexRouteImport } from './routes/music.index'
+import { Route as ExtensionAuthRouteImport } from './routes/extension-auth'
+import { Route as MatchingRouteImport } from './routes/matching'
+import { Route as MediaRouteImport } from './routes/media'
+import { Route as MusicRouteImport } from './routes/music'
+import { Route as SearchRouteImport } from './routes/search'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as YoutubeRouteImport } from './routes/youtube'
 import { Route as MediaIndexRouteImport } from './routes/media.index'
-import { Route as MusicSongsRouteImport } from './routes/music.songs'
-import { Route as MusicPlaylistsRouteImport } from './routes/music.playlists'
-import { Route as MusicPlatformsRouteImport } from './routes/music.platforms'
-import { Route as MusicMatchingRouteImport } from './routes/music.matching'
-import { Route as MediaReviewRouteImport } from './routes/media.review'
-import { Route as MediaProvidersRouteImport } from './routes/media.providers'
-import { Route as MediaLibraryRouteImport } from './routes/media.library'
 import { Route as MediaMediaTitleIdRouteImport } from './routes/media.$mediaTitleId'
-import { Route as MusicSongsIndexRouteImport } from './routes/music.songs.index'
-import { Route as MusicPlaylistsIndexRouteImport } from './routes/music.playlists.index'
-import { Route as MusicPlatformsIndexRouteImport } from './routes/music.platforms.index'
+import { Route as MediaLibraryRouteImport } from './routes/media.library'
+import { Route as MediaProvidersRouteImport } from './routes/media.providers'
+import { Route as MediaReviewRouteImport } from './routes/media.review'
+import { Route as MusicIndexRouteImport } from './routes/music.index'
+import { Route as MusicMatchingRouteImport } from './routes/music.matching'
+import { Route as MusicPlatformsRouteImport } from './routes/music.platforms'
+import { Route as MusicPlaylistsRouteImport } from './routes/music.playlists'
+import { Route as MusicSongsRouteImport } from './routes/music.songs'
 import { Route as MediaLibraryIndexRouteImport } from './routes/media.library.index'
-import { Route as YoutubePlaylistsPlaylistIdRouteImport } from './routes/youtube.playlists.$playlistId'
-import { Route as MusicSongsSongIdRouteImport } from './routes/music.songs.$songId'
-import { Route as MusicPlaylistsPlaylistIdRouteImport } from './routes/music.playlists.$playlistId'
-import { Route as MusicPlatformsSyncRouteImport } from './routes/music.platforms.sync'
+import { Route as MusicPlatformsIndexRouteImport } from './routes/music.platforms.index'
 import { Route as MusicPlatformsPlatformIdRouteImport } from './routes/music.platforms.$platformId'
-import { Route as MusicPlatformsPlatformIdIndexRouteImport } from './routes/music.platforms.$platformId.index'
+import { Route as MusicPlatformsSyncRouteImport } from './routes/music.platforms.sync'
+import { Route as MusicPlaylistsIndexRouteImport } from './routes/music.playlists.index'
+import { Route as MusicPlaylistsPlaylistIdRouteImport } from './routes/music.playlists.$playlistId'
+import { Route as MusicSongsIndexRouteImport } from './routes/music.songs.index'
+import { Route as MusicSongsSongIdRouteImport } from './routes/music.songs.$songId'
+import { Route as YoutubePlaylistsPlaylistIdRouteImport } from './routes/youtube.playlists.$playlistId'
 import { Route as MediaCatalogProviderIdProviderMediaIdRouteImport } from './routes/media.catalog.$providerId.$providerMediaId'
+import { Route as MusicPlatformsPlatformIdIndexRouteImport } from './routes/music.platforms.$platformId.index'
 import { Route as MusicPlatformsPlatformIdPlaylistsPlaylistIdRouteImport } from './routes/music.platforms.$platformId.playlists.$playlistId'
 
-const YoutubeRoute = YoutubeRouteImport.update({
-  id: '/youtube',
-  path: '/youtube',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const SettingsRoute = SettingsRouteImport.update({
-  id: '/settings',
-  path: '/settings',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const SearchRoute = SearchRouteImport.update({
-  id: '/search',
-  path: '/search',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const MusicRoute = MusicRouteImport.update({
-  id: '/music',
-  path: '/music',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const MediaRoute = MediaRouteImport.update({
-  id: '/media',
-  path: '/media',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const MatchingRoute = MatchingRouteImport.update({
-  id: '/matching',
-  path: '/matching',
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ExtensionAuthRoute = ExtensionAuthRouteImport.update({
@@ -75,54 +50,39 @@ const ExtensionAuthRoute = ExtensionAuthRouteImport.update({
   path: '/extension-auth',
   getParentRoute: () => rootRouteImport,
 } as any)
-const IndexRoute = IndexRouteImport.update({
-  id: '/',
-  path: '/',
+const MatchingRoute = MatchingRouteImport.update({
+  id: '/matching',
+  path: '/matching',
   getParentRoute: () => rootRouteImport,
 } as any)
-const MusicIndexRoute = MusicIndexRouteImport.update({
-  id: '/',
-  path: '/',
-  getParentRoute: () => MusicRoute,
+const MediaRoute = MediaRouteImport.update({
+  id: '/media',
+  path: '/media',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MusicRoute = MusicRouteImport.update({
+  id: '/music',
+  path: '/music',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SearchRoute = SearchRouteImport.update({
+  id: '/search',
+  path: '/search',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const YoutubeRoute = YoutubeRouteImport.update({
+  id: '/youtube',
+  path: '/youtube',
+  getParentRoute: () => rootRouteImport,
 } as any)
 const MediaIndexRoute = MediaIndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => MediaRoute,
-} as any)
-const MusicSongsRoute = MusicSongsRouteImport.update({
-  id: '/songs',
-  path: '/songs',
-  getParentRoute: () => MusicRoute,
-} as any)
-const MusicPlaylistsRoute = MusicPlaylistsRouteImport.update({
-  id: '/playlists',
-  path: '/playlists',
-  getParentRoute: () => MusicRoute,
-} as any)
-const MusicPlatformsRoute = MusicPlatformsRouteImport.update({
-  id: '/platforms',
-  path: '/platforms',
-  getParentRoute: () => MusicRoute,
-} as any)
-const MusicMatchingRoute = MusicMatchingRouteImport.update({
-  id: '/matching',
-  path: '/matching',
-  getParentRoute: () => MusicRoute,
-} as any)
-const MediaReviewRoute = MediaReviewRouteImport.update({
-  id: '/review',
-  path: '/review',
-  getParentRoute: () => MediaRoute,
-} as any)
-const MediaProvidersRoute = MediaProvidersRouteImport.update({
-  id: '/providers',
-  path: '/providers',
-  getParentRoute: () => MediaRoute,
-} as any)
-const MediaLibraryRoute = MediaLibraryRouteImport.update({
-  id: '/library',
-  path: '/library',
   getParentRoute: () => MediaRoute,
 } as any)
 const MediaMediaTitleIdRoute = MediaMediaTitleIdRouteImport.update({
@@ -130,46 +90,54 @@ const MediaMediaTitleIdRoute = MediaMediaTitleIdRouteImport.update({
   path: '/$mediaTitleId',
   getParentRoute: () => MediaRoute,
 } as any)
-const MusicSongsIndexRoute = MusicSongsIndexRouteImport.update({
-  id: '/',
-  path: '/',
-  getParentRoute: () => MusicSongsRoute,
+const MediaLibraryRoute = MediaLibraryRouteImport.update({
+  id: '/library',
+  path: '/library',
+  getParentRoute: () => MediaRoute,
 } as any)
-const MusicPlaylistsIndexRoute = MusicPlaylistsIndexRouteImport.update({
-  id: '/',
-  path: '/',
-  getParentRoute: () => MusicPlaylistsRoute,
+const MediaProvidersRoute = MediaProvidersRouteImport.update({
+  id: '/providers',
+  path: '/providers',
+  getParentRoute: () => MediaRoute,
 } as any)
-const MusicPlatformsIndexRoute = MusicPlatformsIndexRouteImport.update({
+const MediaReviewRoute = MediaReviewRouteImport.update({
+  id: '/review',
+  path: '/review',
+  getParentRoute: () => MediaRoute,
+} as any)
+const MusicIndexRoute = MusicIndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => MusicPlatformsRoute,
+  getParentRoute: () => MusicRoute,
+} as any)
+const MusicMatchingRoute = MusicMatchingRouteImport.update({
+  id: '/matching',
+  path: '/matching',
+  getParentRoute: () => MusicRoute,
+} as any)
+const MusicPlatformsRoute = MusicPlatformsRouteImport.update({
+  id: '/platforms',
+  path: '/platforms',
+  getParentRoute: () => MusicRoute,
+} as any)
+const MusicPlaylistsRoute = MusicPlaylistsRouteImport.update({
+  id: '/playlists',
+  path: '/playlists',
+  getParentRoute: () => MusicRoute,
+} as any)
+const MusicSongsRoute = MusicSongsRouteImport.update({
+  id: '/songs',
+  path: '/songs',
+  getParentRoute: () => MusicRoute,
 } as any)
 const MediaLibraryIndexRoute = MediaLibraryIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => MediaLibraryRoute,
 } as any)
-const YoutubePlaylistsPlaylistIdRoute =
-  YoutubePlaylistsPlaylistIdRouteImport.update({
-    id: '/playlists/$playlistId',
-    path: '/playlists/$playlistId',
-    getParentRoute: () => YoutubeRoute,
-  } as any)
-const MusicSongsSongIdRoute = MusicSongsSongIdRouteImport.update({
-  id: '/$songId',
-  path: '/$songId',
-  getParentRoute: () => MusicSongsRoute,
-} as any)
-const MusicPlaylistsPlaylistIdRoute =
-  MusicPlaylistsPlaylistIdRouteImport.update({
-    id: '/$playlistId',
-    path: '/$playlistId',
-    getParentRoute: () => MusicPlaylistsRoute,
-  } as any)
-const MusicPlatformsSyncRoute = MusicPlatformsSyncRouteImport.update({
-  id: '/sync',
-  path: '/sync',
+const MusicPlatformsIndexRoute = MusicPlatformsIndexRouteImport.update({
+  id: '/',
+  path: '/',
   getParentRoute: () => MusicPlatformsRoute,
 } as any)
 const MusicPlatformsPlatformIdRoute =
@@ -178,17 +146,49 @@ const MusicPlatformsPlatformIdRoute =
     path: '/$platformId',
     getParentRoute: () => MusicPlatformsRoute,
   } as any)
-const MusicPlatformsPlatformIdIndexRoute =
-  MusicPlatformsPlatformIdIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => MusicPlatformsPlatformIdRoute,
+const MusicPlatformsSyncRoute = MusicPlatformsSyncRouteImport.update({
+  id: '/sync',
+  path: '/sync',
+  getParentRoute: () => MusicPlatformsRoute,
+} as any)
+const MusicPlaylistsIndexRoute = MusicPlaylistsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => MusicPlaylistsRoute,
+} as any)
+const MusicPlaylistsPlaylistIdRoute =
+  MusicPlaylistsPlaylistIdRouteImport.update({
+    id: '/$playlistId',
+    path: '/$playlistId',
+    getParentRoute: () => MusicPlaylistsRoute,
+  } as any)
+const MusicSongsIndexRoute = MusicSongsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => MusicSongsRoute,
+} as any)
+const MusicSongsSongIdRoute = MusicSongsSongIdRouteImport.update({
+  id: '/$songId',
+  path: '/$songId',
+  getParentRoute: () => MusicSongsRoute,
+} as any)
+const YoutubePlaylistsPlaylistIdRoute =
+  YoutubePlaylistsPlaylistIdRouteImport.update({
+    id: '/playlists/$playlistId',
+    path: '/playlists/$playlistId',
+    getParentRoute: () => YoutubeRoute,
   } as any)
 const MediaCatalogProviderIdProviderMediaIdRoute =
   MediaCatalogProviderIdProviderMediaIdRouteImport.update({
     id: '/catalog/$providerId/$providerMediaId',
     path: '/catalog/$providerId/$providerMediaId',
     getParentRoute: () => MediaRoute,
+  } as any)
+const MusicPlatformsPlatformIdIndexRoute =
+  MusicPlatformsPlatformIdIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => MusicPlatformsPlatformIdRoute,
   } as any)
 const MusicPlatformsPlatformIdPlaylistsPlaylistIdRoute =
   MusicPlatformsPlatformIdPlaylistsPlaylistIdRouteImport.update({
@@ -392,46 +392,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/youtube': {
-      id: '/youtube'
-      path: '/youtube'
-      fullPath: '/youtube'
-      preLoaderRoute: typeof YoutubeRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/settings': {
-      id: '/settings'
-      path: '/settings'
-      fullPath: '/settings'
-      preLoaderRoute: typeof SettingsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/search': {
-      id: '/search'
-      path: '/search'
-      fullPath: '/search'
-      preLoaderRoute: typeof SearchRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/music': {
-      id: '/music'
-      path: '/music'
-      fullPath: '/music'
-      preLoaderRoute: typeof MusicRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/media': {
-      id: '/media'
-      path: '/media'
-      fullPath: '/media'
-      preLoaderRoute: typeof MediaRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/matching': {
-      id: '/matching'
-      path: '/matching'
-      fullPath: '/matching'
-      preLoaderRoute: typeof MatchingRouteImport
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/extension-auth': {
@@ -441,74 +406,53 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ExtensionAuthRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/': {
-      id: '/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof IndexRouteImport
+    '/matching': {
+      id: '/matching'
+      path: '/matching'
+      fullPath: '/matching'
+      preLoaderRoute: typeof MatchingRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/music/': {
-      id: '/music/'
-      path: '/'
-      fullPath: '/music/'
-      preLoaderRoute: typeof MusicIndexRouteImport
-      parentRoute: typeof MusicRoute
+    '/media': {
+      id: '/media'
+      path: '/media'
+      fullPath: '/media'
+      preLoaderRoute: typeof MediaRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/music': {
+      id: '/music'
+      path: '/music'
+      fullPath: '/music'
+      preLoaderRoute: typeof MusicRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/search': {
+      id: '/search'
+      path: '/search'
+      fullPath: '/search'
+      preLoaderRoute: typeof SearchRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/youtube': {
+      id: '/youtube'
+      path: '/youtube'
+      fullPath: '/youtube'
+      preLoaderRoute: typeof YoutubeRouteImport
+      parentRoute: typeof rootRouteImport
     }
     '/media/': {
       id: '/media/'
       path: '/'
       fullPath: '/media/'
       preLoaderRoute: typeof MediaIndexRouteImport
-      parentRoute: typeof MediaRoute
-    }
-    '/music/songs': {
-      id: '/music/songs'
-      path: '/songs'
-      fullPath: '/music/songs'
-      preLoaderRoute: typeof MusicSongsRouteImport
-      parentRoute: typeof MusicRoute
-    }
-    '/music/playlists': {
-      id: '/music/playlists'
-      path: '/playlists'
-      fullPath: '/music/playlists'
-      preLoaderRoute: typeof MusicPlaylistsRouteImport
-      parentRoute: typeof MusicRoute
-    }
-    '/music/platforms': {
-      id: '/music/platforms'
-      path: '/platforms'
-      fullPath: '/music/platforms'
-      preLoaderRoute: typeof MusicPlatformsRouteImport
-      parentRoute: typeof MusicRoute
-    }
-    '/music/matching': {
-      id: '/music/matching'
-      path: '/matching'
-      fullPath: '/music/matching'
-      preLoaderRoute: typeof MusicMatchingRouteImport
-      parentRoute: typeof MusicRoute
-    }
-    '/media/review': {
-      id: '/media/review'
-      path: '/review'
-      fullPath: '/media/review'
-      preLoaderRoute: typeof MediaReviewRouteImport
-      parentRoute: typeof MediaRoute
-    }
-    '/media/providers': {
-      id: '/media/providers'
-      path: '/providers'
-      fullPath: '/media/providers'
-      preLoaderRoute: typeof MediaProvidersRouteImport
-      parentRoute: typeof MediaRoute
-    }
-    '/media/library': {
-      id: '/media/library'
-      path: '/library'
-      fullPath: '/media/library'
-      preLoaderRoute: typeof MediaLibraryRouteImport
       parentRoute: typeof MediaRoute
     }
     '/media/$mediaTitleId': {
@@ -518,26 +462,61 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof MediaMediaTitleIdRouteImport
       parentRoute: typeof MediaRoute
     }
-    '/music/songs/': {
-      id: '/music/songs/'
-      path: '/'
-      fullPath: '/music/songs/'
-      preLoaderRoute: typeof MusicSongsIndexRouteImport
-      parentRoute: typeof MusicSongsRoute
+    '/media/library': {
+      id: '/media/library'
+      path: '/library'
+      fullPath: '/media/library'
+      preLoaderRoute: typeof MediaLibraryRouteImport
+      parentRoute: typeof MediaRoute
     }
-    '/music/playlists/': {
-      id: '/music/playlists/'
-      path: '/'
-      fullPath: '/music/playlists/'
-      preLoaderRoute: typeof MusicPlaylistsIndexRouteImport
-      parentRoute: typeof MusicPlaylistsRoute
+    '/media/providers': {
+      id: '/media/providers'
+      path: '/providers'
+      fullPath: '/media/providers'
+      preLoaderRoute: typeof MediaProvidersRouteImport
+      parentRoute: typeof MediaRoute
     }
-    '/music/platforms/': {
-      id: '/music/platforms/'
+    '/media/review': {
+      id: '/media/review'
+      path: '/review'
+      fullPath: '/media/review'
+      preLoaderRoute: typeof MediaReviewRouteImport
+      parentRoute: typeof MediaRoute
+    }
+    '/music/': {
+      id: '/music/'
       path: '/'
-      fullPath: '/music/platforms/'
-      preLoaderRoute: typeof MusicPlatformsIndexRouteImport
-      parentRoute: typeof MusicPlatformsRoute
+      fullPath: '/music/'
+      preLoaderRoute: typeof MusicIndexRouteImport
+      parentRoute: typeof MusicRoute
+    }
+    '/music/matching': {
+      id: '/music/matching'
+      path: '/matching'
+      fullPath: '/music/matching'
+      preLoaderRoute: typeof MusicMatchingRouteImport
+      parentRoute: typeof MusicRoute
+    }
+    '/music/platforms': {
+      id: '/music/platforms'
+      path: '/platforms'
+      fullPath: '/music/platforms'
+      preLoaderRoute: typeof MusicPlatformsRouteImport
+      parentRoute: typeof MusicRoute
+    }
+    '/music/playlists': {
+      id: '/music/playlists'
+      path: '/playlists'
+      fullPath: '/music/playlists'
+      preLoaderRoute: typeof MusicPlaylistsRouteImport
+      parentRoute: typeof MusicRoute
+    }
+    '/music/songs': {
+      id: '/music/songs'
+      path: '/songs'
+      fullPath: '/music/songs'
+      preLoaderRoute: typeof MusicSongsRouteImport
+      parentRoute: typeof MusicRoute
     }
     '/media/library/': {
       id: '/media/library/'
@@ -546,32 +525,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof MediaLibraryIndexRouteImport
       parentRoute: typeof MediaLibraryRoute
     }
-    '/youtube/playlists/$playlistId': {
-      id: '/youtube/playlists/$playlistId'
-      path: '/playlists/$playlistId'
-      fullPath: '/youtube/playlists/$playlistId'
-      preLoaderRoute: typeof YoutubePlaylistsPlaylistIdRouteImport
-      parentRoute: typeof YoutubeRoute
-    }
-    '/music/songs/$songId': {
-      id: '/music/songs/$songId'
-      path: '/$songId'
-      fullPath: '/music/songs/$songId'
-      preLoaderRoute: typeof MusicSongsSongIdRouteImport
-      parentRoute: typeof MusicSongsRoute
-    }
-    '/music/playlists/$playlistId': {
-      id: '/music/playlists/$playlistId'
-      path: '/$playlistId'
-      fullPath: '/music/playlists/$playlistId'
-      preLoaderRoute: typeof MusicPlaylistsPlaylistIdRouteImport
-      parentRoute: typeof MusicPlaylistsRoute
-    }
-    '/music/platforms/sync': {
-      id: '/music/platforms/sync'
-      path: '/sync'
-      fullPath: '/music/platforms/sync'
-      preLoaderRoute: typeof MusicPlatformsSyncRouteImport
+    '/music/platforms/': {
+      id: '/music/platforms/'
+      path: '/'
+      fullPath: '/music/platforms/'
+      preLoaderRoute: typeof MusicPlatformsIndexRouteImport
       parentRoute: typeof MusicPlatformsRoute
     }
     '/music/platforms/$platformId': {
@@ -581,12 +539,47 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof MusicPlatformsPlatformIdRouteImport
       parentRoute: typeof MusicPlatformsRoute
     }
-    '/music/platforms/$platformId/': {
-      id: '/music/platforms/$platformId/'
+    '/music/platforms/sync': {
+      id: '/music/platforms/sync'
+      path: '/sync'
+      fullPath: '/music/platforms/sync'
+      preLoaderRoute: typeof MusicPlatformsSyncRouteImport
+      parentRoute: typeof MusicPlatformsRoute
+    }
+    '/music/playlists/': {
+      id: '/music/playlists/'
       path: '/'
-      fullPath: '/music/platforms/$platformId/'
-      preLoaderRoute: typeof MusicPlatformsPlatformIdIndexRouteImport
-      parentRoute: typeof MusicPlatformsPlatformIdRoute
+      fullPath: '/music/playlists/'
+      preLoaderRoute: typeof MusicPlaylistsIndexRouteImport
+      parentRoute: typeof MusicPlaylistsRoute
+    }
+    '/music/playlists/$playlistId': {
+      id: '/music/playlists/$playlistId'
+      path: '/$playlistId'
+      fullPath: '/music/playlists/$playlistId'
+      preLoaderRoute: typeof MusicPlaylistsPlaylistIdRouteImport
+      parentRoute: typeof MusicPlaylistsRoute
+    }
+    '/music/songs/': {
+      id: '/music/songs/'
+      path: '/'
+      fullPath: '/music/songs/'
+      preLoaderRoute: typeof MusicSongsIndexRouteImport
+      parentRoute: typeof MusicSongsRoute
+    }
+    '/music/songs/$songId': {
+      id: '/music/songs/$songId'
+      path: '/$songId'
+      fullPath: '/music/songs/$songId'
+      preLoaderRoute: typeof MusicSongsSongIdRouteImport
+      parentRoute: typeof MusicSongsRoute
+    }
+    '/youtube/playlists/$playlistId': {
+      id: '/youtube/playlists/$playlistId'
+      path: '/playlists/$playlistId'
+      fullPath: '/youtube/playlists/$playlistId'
+      preLoaderRoute: typeof YoutubePlaylistsPlaylistIdRouteImport
+      parentRoute: typeof YoutubeRoute
     }
     '/media/catalog/$providerId/$providerMediaId': {
       id: '/media/catalog/$providerId/$providerMediaId'
@@ -594,6 +587,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/media/catalog/$providerId/$providerMediaId'
       preLoaderRoute: typeof MediaCatalogProviderIdProviderMediaIdRouteImport
       parentRoute: typeof MediaRoute
+    }
+    '/music/platforms/$platformId/': {
+      id: '/music/platforms/$platformId/'
+      path: '/'
+      fullPath: '/music/platforms/$platformId/'
+      preLoaderRoute: typeof MusicPlatformsPlatformIdIndexRouteImport
+      parentRoute: typeof MusicPlatformsPlatformIdRoute
     }
     '/music/platforms/$platformId/playlists/$playlistId': {
       id: '/music/platforms/$platformId/playlists/$playlistId'

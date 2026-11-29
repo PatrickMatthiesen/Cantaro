@@ -2,28 +2,19 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { parseHTML } from 'linkedom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConsentStatus } from '../../platform/consent/consentService';
 import type { CurrentYouTubeState } from './useYouTubeLyrics';
 import { useYouTubeLyrics } from './useYouTubeLyrics';
 
 const mocks = vi.hoisted(() => ({
-  getStatus: vi.fn(), subscribe: vi.fn(), requestLyrics: vi.fn(),
-}));
-vi.mock('../../platform/consent/runtimeConsentClient', () => ({
-  getRuntimeConsentStatus: mocks.getStatus,
-  subscribeRuntimeConsent: mocks.subscribe,
+  requestLyrics: vi.fn(),
 }));
 vi.mock('../../features/music/youtube/youtubeLyrics', async importOriginal => ({
   ...await importOriginal<typeof import('../../features/music/youtube/youtubeLyrics')>(),
   requestYouTubeLyrics: mocks.requestLyrics,
 }));
 
-const denied: ConsentStatus = { consentVersion: 1, needsReview: false, authenticated: true,
-  watchTrackingAllowed: false, catalogCollectionAllowed: false, musicLyricsAllowed: false };
-const allowed: ConsentStatus = { ...denied, musicLyricsAllowed: true };
 let root: Root;
 let current: CurrentYouTubeState;
-let notifyConsent: (status: ConsentStatus) => void;
 let notifyUpdated: (tabId: number, change: { status?: string; url?: string; title?: string }) => void;
 let activeUrl = 'https://www.youtube.com/watch?v=abcdefghijk';
 let tabTitle: string;
@@ -47,11 +38,6 @@ beforeEach(() => {
   const queried = vi.fn(async () => [{ id: 7, url: activeUrl, title: tabTitle }]);
   vi.stubGlobal('browser', { tabs: { query: queried, onActivated: activated, onUpdated: listener } });
   root = createRoot(dom.document.getElementById('root') as unknown as HTMLElement);
-  mocks.getStatus.mockResolvedValue(allowed);
-  mocks.subscribe.mockImplementation((callback: typeof notifyConsent) => {
-    notifyConsent = callback;
-    return vi.fn();
-  });
   mocks.requestLyrics.mockResolvedValue({ song: { id: 'song-1', title: 'Song' }, lyrics: null });
 });
 
@@ -59,8 +45,7 @@ afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGloba
 
 describe('current YouTube lyrics hook', () => {
   it('does not inspect tabs until authenticated lyrics consent is enabled', async () => {
-    mocks.getStatus.mockResolvedValue(denied);
-    await act(async () => root.render(createElement(Harness)));
+    await act(async () => root.render(createElement(Harness, { enabled: false })));
     await act(async () => Promise.resolve());
     expect(current.kind).toBe('disabled');
     expect(mocks.requestLyrics).not.toHaveBeenCalled();
@@ -72,7 +57,7 @@ describe('current YouTube lyrics hook', () => {
     await act(async () => root.render(createElement(Harness)));
     await act(async () => Promise.resolve());
     expect(current.kind).toBe('loading');
-    await act(async () => notifyConsent(denied));
+    await act(async () => root.render(createElement(Harness, { enabled: false })));
     expect(current.kind).toBe('disabled');
     await act(async () => finishLookup({ song: { id: 'stale', title: 'Stale' }, lyrics: null }));
     expect(current.kind).toBe('disabled');

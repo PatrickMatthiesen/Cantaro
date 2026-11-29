@@ -86,7 +86,7 @@ describe('extension consent sign-in', () => {
       watchTracking: true, catalogCollection: false, musicLyrics: false,
     });
     if (saveFails) {
-      expect(container.querySelector('[role="alert"]')?.textContent).toContain('Could not save collection choices');
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('Storage unavailable');
       expect(Array.from(container.querySelectorAll('input')).map(input => input.checked)).toEqual([true, false, false]);
       expect(container.textContent).toContain('Allow selected collection');
     } else {

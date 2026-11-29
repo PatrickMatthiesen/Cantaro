@@ -54,8 +54,10 @@ export function useCollectionConsent(baseUrl: string, configured: boolean, setti
     try {
       const next = await saveRuntimeConsent(baseUrl, choices);
       if (revision.current === saveRevision) setStatus(next);
-    } catch {
-      if (operation.current === saveOperation) setError('Could not save collection choices. Check your Cantaro connection and try again.');
+    } catch (error) {
+      if (operation.current === saveOperation) {
+        setError(error instanceof Error ? error.message : 'Could not save collection choices.');
+      }
     } finally {
       if (operation.current === saveOperation) setBusy(false);
     }

@@ -1,3 +1,8 @@
+import {
+  hasYouTubeLyricsPermission,
+  removeYouTubeLyricsPermission,
+  requestYouTubeLyricsPermission,
+} from '../../features/music/youtube/youtubeLyricsPermission';
 import type {
   ConsentBackgroundRequest,
   ConsentBackgroundResponse,
@@ -48,10 +53,24 @@ export function getRuntimeConsentStatus(baseUrl?: string): Promise<ConsentStatus
   });
 }
 
-export function saveRuntimeConsent(baseUrl: string, choices: ConsentChoices): Promise<ConsentStatus> {
-  return sendConsentRequest({
-    type: 'consent.save', correlationId: createCorrelationId(), payload: { baseUrl, ...choices },
-  });
+export async function saveRuntimeConsent(baseUrl: string, choices: ConsentChoices): Promise<ConsentStatus> {
+  let newlyGranted = false;
+  if (choices.musicLyrics) {
+    // Start the permission check first, without awaiting it before the Firefox user gesture is used.
+    const [alreadyGranted] = await Promise.all([
+      hasYouTubeLyricsPermission(),
+      requestYouTubeLyricsPermission(),
+    ]);
+    newlyGranted = !alreadyGranted;
+  }
+  try {
+    return await sendConsentRequest({
+      type: 'consent.save', correlationId: createCorrelationId(), payload: { baseUrl, ...choices },
+    });
+  } catch (error) {
+    if (newlyGranted) await removeYouTubeLyricsPermission().catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function revokeRuntimeConsent(baseUrl: string): Promise<void> {
@@ -101,12 +120,4 @@ export function watchContentConsentStatus(
   listener: (status: ContentConsentStatus) => void,
 ): () => void {
   return subscribeRuntimeConsent(status => listener(toContentStatus(status)));
-}
-
-export function contentCollectionConsent(purpose: 'watch' | 'catalog') {
-  const isAllowed = (status: ContentConsentStatus) => status.authenticated && status[purpose];
-  return {
-    read: () => readContentConsentStatus().then(isAllowed),
-    watch: (listener: (allowed: boolean) => void) => watchContentConsentStatus(status => listener(isAllowed(status))),
-  };
 }

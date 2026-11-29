@@ -23,7 +23,7 @@ export interface ConsentAuthProvider {
 
 export interface ConsentService {
   getStatus(baseUrl: string): Promise<ConsentStatus>;
-  save(baseUrl: string, choices: ConsentChoices): Promise<ConsentStatus>;
+  save(baseUrl: string, choices: ConsentChoices, synchronize?: (status: ConsentStatus) => Promise<void>): Promise<ConsentStatus>;
   revoke(): Promise<void>;
 }
 
@@ -87,22 +87,22 @@ function canReuseIdentity(
     && (!choices.musicLyrics || existing.musicLyrics);
 }
 
-async function resolveSaveIdentity(
-  repository: ConsentRepository,
-  authProvider: ConsentAuthProvider,
+function resolveConsentEmail(
+  existing: Awaited<ReturnType<ConsentRepository['read']>>,
   baseUrl: string,
   choices: ConsentChoices,
-): Promise<{
-  existing: Awaited<ReturnType<ConsentRepository['read']>>;
-  user: ExtensionUser | null;
-}> {
-  const existing = await repository.read();
-  if (!collectionEnabled(choices) || canReuseIdentity(existing, baseUrl, choices)) {
-    return { existing, user: null };
+  user: ExtensionUser | null,
+): string {
+  if (!collectionEnabled(choices)) return '';
+  const reuse = canReuseIdentity(existing, baseUrl, choices);
+  if (reuse && existing?.userEmail) {
+    if (user && !sameIdentity(existing.userEmail, user.email)) {
+      throw new Error('Collection consent belongs to a different Cantaro account. Review your choices again.');
+    }
+    return existing.userEmail;
   }
-  const user = await authProvider.getVerifiedUser(baseUrl);
   if (!user) throw new Error('Sign in to Cantaro before enabling extension collection.');
-  return { existing, user };
+  return user.email;
 }
 
 async function verifyConsentUser(
@@ -160,18 +160,16 @@ export function createConsentService(
       return statusFromStoredConsent(stored, normalizedBaseUrl, user);
     },
 
-    async save(baseUrl, choices) {
+    async save(baseUrl, choices, synchronize) {
       const saveRevision = ++revision;
       inMemoryRevoked = true;
       const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
-      const { existing, user } = await resolveSaveIdentity(
-        repository, authProvider, normalizedBaseUrl, choices,
-      );
+      const enabled = collectionEnabled(choices);
+      const existing = enabled ? await repository.read() : null;
+      const user = enabled ? await verifyConsentUser(authProvider, normalizedBaseUrl) : null;
+      const userEmail = resolveConsentEmail(existing, normalizedBaseUrl, choices, user);
       if (saveRevision !== revision) throw new Error('Collection consent changed while it was being saved.');
-      const userEmail = collectionEnabled(choices)
-        ? user?.email ?? existing?.userEmail ?? ''
-        : '';
-      await enqueueWrite(() => repository.save({
+      const stored = {
         version: CURRENT_CONSENT_VERSION,
         baseUrl: normalizedBaseUrl,
         userEmail,
@@ -179,14 +177,23 @@ export function createConsentService(
         watchTracking: choices.watchTracking === true,
         catalogCollection: choices.catalogCollection === true,
         musicLyrics: choices.musicLyrics === true,
-      }));
+      };
+      const status = statusFromStoredConsent(stored, normalizedBaseUrl, user);
+      await enqueueWrite(async () => {
+        if (saveRevision !== revision) throw new Error('Collection consent changed while it was being saved.');
+        await repository.save(stored);
+        if (!synchronize || saveRevision !== revision) return;
+        try {
+          await synchronize(status);
+        } catch (error) {
+          if (enabled) await repository.clear();
+          else if (saveRevision === revision) inMemoryRevoked = false;
+          throw error;
+        }
+      });
       if (saveRevision !== revision) throw new Error('Collection consent changed while it was being saved.');
       inMemoryRevoked = false;
-      return statusForConsent(Boolean(user), {
-        watchTracking: user ? choices.watchTracking === true : false,
-        catalogCollection: user ? choices.catalogCollection === true : false,
-        musicLyrics: user ? choices.musicLyrics === true : false,
-      });
+      return status;
     },
 
     revoke() {

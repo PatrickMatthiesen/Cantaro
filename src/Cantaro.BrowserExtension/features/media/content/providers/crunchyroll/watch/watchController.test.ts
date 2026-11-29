@@ -234,6 +234,41 @@ it('resolves the observation version shown in the overlay', async () => {
   controller.dispose();
 });
 
+it('shows a pause when the background rejects a watch submission before the tab is notified', async () => {
+  vi.useFakeTimers();
+  const page = parseHTML('<html><head><title>Episode 5 - My Show - Crunchyroll</title></head><body><video></video></body></html>');
+  vi.stubGlobal('window', page.window);
+  vi.stubGlobal('document', page.document);
+  vi.stubGlobal('location', new URL('https://www.crunchyroll.com/watch/EPISODE5/episode-5'));
+  vi.stubGlobal('MutationObserver', page.window.MutationObserver);
+  vi.stubGlobal('Element', page.window.Element);
+  const video = page.document.querySelector('video')!;
+  setVideoProgress(video, 40);
+  const submitWatch = vi.fn<Parameters<typeof createCrunchyrollWatchController>[1]['submitWatch']>()
+    .mockResolvedValue({ ok: false, correlationId: '', error: { code: 'paused', message: 'Episode tracking is temporarily paused.' } });
+  const controller = createCrunchyrollWatchController(createContext(), {
+    isTrackingPaused: async () => false,
+    watchTrackingPause: () => () => undefined,
+    readVerboseLogging: async () => false,
+    watchVerboseLogging: () => () => undefined,
+    readCollectionConsent: async () => true,
+    watchCollectionConsent: () => () => undefined,
+    readCatalogCollectionConsent: async () => false,
+    watchCatalogCollectionConsent: () => () => undefined,
+    submitWatch,
+    resolveWatch: async () => ({ ok: true, correlationId: '', value: { resolved: true } }),
+    showResolution: () => ({ close: () => undefined }),
+  });
+
+  await vi.advanceTimersByTimeAsync(500);
+  video.currentTime = 85;
+  video.dispatchEvent(new page.window.Event('timeupdate'));
+  await vi.advanceTimersByTimeAsync(500);
+  expect(submitWatch).toHaveBeenCalledOnce();
+  expect(controller.getSnapshot().status).toBe('paused');
+  controller.dispose();
+});
+
 describe('Crunchyroll watch controller consent gate', () => {
   it('does not inspect the player before consent and clears state when revoked', async () => {
     const page = parseHTML(`

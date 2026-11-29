@@ -1,9 +1,5 @@
 import type { ContentScriptContext } from 'wxt/utils/content-script-context';
-import {
-  readContentPreferences,
-  watchContentPreferences,
-} from '../../../../../../platform/settings/contentPreferences';
-import { contentCollectionConsent } from '../../../../../../platform/consent/runtimeConsentClient';
+import type { CrunchyrollContentState } from '../contentState';
 import type { MediaBackgroundRequest } from '../../../../contracts/mediaMessages';
 import type {
   ResolveWatchObservationRequest,
@@ -14,17 +10,17 @@ import type { MessageResult } from '../../../../../../platform/messaging/message
 import { createCrunchyrollWatchController } from './watchController';
 import { showWatchResolutionOverlay } from './watchResolutionOverlay';
 
-export function startCrunchyrollWatchContent(ctx: ContentScriptContext): void {
-  const watchConsent = contentCollectionConsent('watch');
-  const catalogConsent = contentCollectionConsent('catalog');
+export function startCrunchyrollWatchContent(ctx: ContentScriptContext, state: CrunchyrollContentState): void {
+  const watchConsent = state.collectionConsent('watch');
+  const catalogConsent = state.collectionConsent('catalog');
   createCrunchyrollWatchController(ctx, {
-    isTrackingPaused: async () => (await readContentPreferences()).trackingPaused,
-    watchTrackingPause: listener => watchContentPreferences(() => listener()),
+    isTrackingPaused: state.isTrackingPaused,
+    watchTrackingPause: state.watchTrackingPause,
     submitWatch,
     resolveWatch,
     showResolution: showWatchResolutionOverlay,
-    readVerboseLogging: async () => (await readContentPreferences()).verboseLogging,
-    watchVerboseLogging: listener => watchContentPreferences(preferences => listener(preferences.verboseLogging)),
+    readVerboseLogging: state.readVerboseLogging,
+    watchVerboseLogging: state.watchVerboseLogging,
     readCollectionConsent: watchConsent.read,
     watchCollectionConsent: watchConsent.watch,
     readCatalogCollectionConsent: catalogConsent.read,
