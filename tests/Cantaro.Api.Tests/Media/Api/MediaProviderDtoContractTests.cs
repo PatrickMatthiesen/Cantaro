@@ -427,6 +427,85 @@ public class MediaProviderDtoContractTests
         Assert.Equal(verifiedAt, persistedLink.AvailabilityLastVerifiedAt);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task HeldSimklDetailDoesNotExposeOrPersistAvailability(bool detailsRequestFails, bool hasCachedAvailability)
+    {
+        var details = CreateTitleDetails(new MediaProviderAvailabilityLink
+        {
+            ServiceId = "crunchyroll",
+            DisplayName = "Crunchyroll",
+            Url = "https://www.crunchyroll.com/series/GEXH3W8XG",
+            AvailabilityKind = "streaming"
+        });
+        details.ProviderId = "simkl";
+        details.ProviderMediaId = "anime:1883416";
+        details.Title = "Combined anime";
+        details.EpisodeCount = 24;
+        details.CrossReferences = [new MediaProviderCrossReference { ProviderId = "anilist", ProviderMediaId = "140960" }];
+        var provider = new StubMediaProvider
+        {
+            ProviderId = "simkl",
+            TitleDetails = details,
+            ThrowOnTitleDetails = detailsRequestFails
+        };
+        await using var fixture = await MediaControllerFixture.CreateAsync(provider);
+        var titleId = Guid.NewGuid();
+        var cachedAvailability = new MediaProviderAvailabilityLink
+        {
+            ServiceId = "netflix",
+            DisplayName = "Netflix",
+            Url = "https://www.netflix.com/title/80001305",
+            AvailabilityKind = "streaming"
+        };
+        var cachedSnapshot = hasCachedAvailability ? MediaProviderAvailabilitySnapshotCodec.Serialize([cachedAvailability]) : null;
+        DateTimeOffset? verifiedAt = hasCachedAvailability ? new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero) : null;
+        fixture.DbContext.MediaProviderLinks.Add(new MediaProviderLink
+        {
+            Id = Guid.NewGuid(),
+            Provider = "simkl",
+            ExternalId = "anime:01883416",
+            LinkSource = MediaMappingSources.Imported,
+            AvailabilitySnapshot = cachedSnapshot,
+            AvailabilityLastVerifiedAt = verifiedAt,
+            MediaTitle = new MediaTitle
+            {
+                Id = titleId,
+                CanonicalTitle = "Legacy part",
+                MediaKind = MediaKinds.Anime,
+                EpisodeCount = 12,
+                PrimaryProgressDimension = MediaProgressDimensions.Episode,
+                ReleaseStatusDimension = MediaProgressDimensions.Episode
+            }
+        });
+        await fixture.DbContext.SaveChangesAsync();
+
+        var result = await fixture.Controller.GetTitleDetails("simkl", "anime:1883416", CancellationToken.None);
+
+        var payload = Assert.IsType<MediaProviderTitleDetailsDto>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal(titleId, payload.MediaTitleId);
+        Assert.Equal("anime:1883416", payload.ProviderMediaId);
+        Assert.Equal(detailsRequestFails ? "Legacy part" : "Combined anime", payload.Title);
+        Assert.Equal(detailsRequestFails ? 12 : 24, payload.EpisodeCount);
+        Assert.Equal("unavailable", payload.AvailabilityStatus);
+        Assert.Null(payload.AvailabilityLastVerifiedAt);
+        Assert.Empty(payload.AvailabilityLinks);
+
+        var savedLink = await fixture.DbContext.MediaProviderLinks.AsNoTracking().SingleAsync();
+        Assert.Equal(cachedSnapshot, savedLink.AvailabilitySnapshot);
+        Assert.Equal(verifiedAt, savedLink.AvailabilityLastVerifiedAt);
+        var libraryTitle = Assert.IsType<MediaTitleDetailDto>(await new MediaLibraryQueryService(fixture.DbContext)
+            .GetMediaTitleAsync(titleId, CancellationToken.None));
+        Assert.Equal("Legacy part", libraryTitle.CanonicalTitle);
+        Assert.Equal(12, libraryTitle.EpisodeCount);
+        var libraryLink = Assert.Single(libraryTitle.ProviderLinks);
+        Assert.Equal("anime:01883416", libraryLink.ExternalId);
+        Assert.Empty(libraryLink.AvailabilityLinks);
+        Assert.Null(libraryLink.AvailabilityLastVerifiedAt);
+    }
+
     [Fact]
     public async Task GetTitleDetails_RejectsAmbiguousSimklAlias()
     {
@@ -546,17 +625,22 @@ public class MediaProviderDtoContractTests
         Assert.Equal(titleDetails.AvailabilityLastVerifiedAt, providerLink.AvailabilityLastVerifiedAt);
     }
 
-    [Fact]
-    public async Task Search_ResolvesLibraryStateThroughCanonicalProviderLink()
+    [Theory]
+    [InlineData("anilist", "140960", "140960", false)]
+    [InlineData("simkl", "anime:123", "anime:00123", false)]
+    [InlineData("simkl", "anime:123", "anime:00123", true)]
+    public async Task Search_ResolvesLibraryStateThroughUnambiguousProviderLink(
+        string providerId, string resultId, string storedId, bool ambiguous)
     {
         var provider = new StubMediaProvider
         {
+            ProviderId = providerId,
             SearchResults =
             [
                 new MediaProviderSearchResult
                 {
-                    ProviderId = "anilist",
-                    ProviderMediaId = "140960",
+                    ProviderId = providerId,
+                    ProviderMediaId = resultId,
                     Title = "Spy x Family",
                     MediaKind = MediaKinds.Anime,
                     PrimaryProgressDimension = MediaProgressDimensions.Episode,
@@ -581,8 +665,8 @@ public class MediaProviderDtoContractTests
         {
             Id = Guid.NewGuid(),
             MediaTitleId = title.Id,
-            Provider = "anilist",
-            ExternalId = "140960",
+            Provider = providerId,
+            ExternalId = storedId,
             LinkSource = MediaMappingSources.Imported,
             CreatedAt = now,
             UpdatedAt = now
@@ -596,16 +680,34 @@ public class MediaProviderDtoContractTests
             CreatedAt = now,
             UpdatedAt = now
         });
+        if (ambiguous)
+        {
+            fixture.DbContext.MediaProviderLinks.Add(new MediaProviderLink
+            {
+                Id = Guid.NewGuid(),
+                Provider = providerId,
+                ExternalId = resultId,
+                LinkSource = MediaMappingSources.Imported,
+                MediaTitle = new MediaTitle
+                {
+                    Id = Guid.NewGuid(),
+                    CanonicalTitle = "Different title",
+                    MediaKind = MediaKinds.Anime,
+                    PrimaryProgressDimension = MediaProgressDimensions.Episode,
+                    ReleaseStatusDimension = MediaProgressDimensions.Episode
+                }
+            });
+        }
         await fixture.DbContext.SaveChangesAsync();
 
-        var result = await fixture.Controller.Search("anilist", "spy", null, 25, CancellationToken.None);
+        var result = await fixture.Controller.Search(providerId, "spy", null, 25, CancellationToken.None);
 
         var ok = Assert.IsType<OkObjectResult>(result.Result);
         var payload = Assert.IsAssignableFrom<IReadOnlyList<MediaProviderSearchResultDto>>(ok.Value);
         var state = Assert.Single(payload).LibraryState;
         Assert.NotNull(state);
-        Assert.True(state.IsInLibrary);
-        Assert.Equal(title.Id, state.MediaTitleId);
+        Assert.Equal(!ambiguous, state.IsInLibrary);
+        Assert.Equal(ambiguous ? null : (Guid?)title.Id, state.MediaTitleId);
     }
 
     [Fact]

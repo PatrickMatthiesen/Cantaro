@@ -560,10 +560,17 @@ public class MediaProviderOperationProcessor(
         IMediaProvider provider, MediaProviderOperation operation, MediaLibraryProviderBinding binding,
         MediaLibraryEntry entry, MediaLibraryStateSyncRequest request, CancellationToken cancellationToken)
     {
+        var targetProvider = binding.MediaProviderLink!.Provider;
         var sourceVerified = request.VerifiedSourceBindingId is { } sourceBindingId && request.VerifiedSourceVersion.HasValue
             && await _dbContext.MediaLibraryProviderBindings.AnyAsync(candidate =>
                 candidate.Id == sourceBindingId && candidate.MediaLibraryEntryId == binding.MediaLibraryEntryId
-                && candidate.ConnectedServiceAccountId.HasValue
+                && candidate.MediaProviderLink!.MediaTitleId == entry.MediaTitleId
+                && (candidate.MediaProviderLink.Provider == "anilist" || candidate.MediaProviderLink.Provider == "myanimelist")
+                && candidate.MediaProviderLink.Provider != targetProvider
+                && candidate.ConnectedServiceAccount!.UserId == entry.UserId
+                && candidate.ConnectedServiceAccount.Service == candidate.MediaProviderLink.Provider
+                && candidate.ConnectedServiceAccount.ExternalAccountId == candidate.ProviderAccountId
+                && candidate.ConnectedServiceAccount.ConnectionState == "connected"
                 && candidate.LastRemoteUpdateAt == request.VerifiedSourceVersion, cancellationToken);
 
         request.SaveCheckpointAsync = async token =>

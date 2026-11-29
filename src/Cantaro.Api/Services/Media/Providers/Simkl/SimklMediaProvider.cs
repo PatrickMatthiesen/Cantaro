@@ -260,7 +260,11 @@ public sealed class SimklMediaProvider(
                 new Dictionary<string, string?> { ["extended"] = "full" },
                 cancellationToken);
             var details = SimklJson.MapDetails(result.RootElement, id.Type, id.Id);
-            if (id.Type == "anime" && includeAvailability)
+            if (MediaProviderIdentitySafety.IsSyncHeld(ProviderName, id.ProviderMediaId))
+            {
+                details.AvailabilityRefreshSucceeded = false;
+            }
+            else if (id.Type == "anime" && includeAvailability)
             {
                 await ApplyAnimeAvailabilityAsync(details, cancellationToken);
             }
@@ -348,6 +352,7 @@ public sealed class SimklMediaProvider(
 
     public async Task<MediaProviderMutationResult> SyncLibraryStateAsync(int userId, MediaLibraryStateSyncRequest request, CancellationToken cancellationToken)
     {
+        var canonicalMediaId = SimklJson.ParseId(request.ProviderMediaId).ProviderMediaId;
         MediaProviderLibraryItem? remoteItem = null;
         var expectedVersion = request.SimklWatchWrite?.RemoteVersion ?? request.LastKnownRemoteUpdateAt;
         var expectMissing = request.ExpectMissingRemote && request.SimklWatchWrite is null;
@@ -355,7 +360,7 @@ public sealed class SimklMediaProvider(
         if (checkVersion || request.UpdateStatus && !request.UpdateProgress)
         {
             var library = await ReadLibraryForSyncAsync(userId, cancellationToken, request.WriteAccount);
-            remoteItem = library.Items.FirstOrDefault(item => item.ProviderMediaId == request.ProviderMediaId);
+            remoteItem = library.Items.FirstOrDefault(item => item.ProviderMediaId == canonicalMediaId);
             if (checkVersion && (expectMissing ? remoteItem is not null
                 : remoteItem?.LastRemoteUpdateAt != expectedVersion))
             {
@@ -390,7 +395,7 @@ public sealed class SimklMediaProvider(
                 // Record the version left by these writes so a score retry can
                 // skip completed steps and still reject an intervening edit.
                 var library = await ReadLibraryForSyncAsync(userId, cancellationToken, request.WriteAccount);
-                var current = library.Items.FirstOrDefault(item => item.ProviderMediaId == request.ProviderMediaId);
+                var current = library.Items.FirstOrDefault(item => item.ProviderMediaId == canonicalMediaId);
                 var observedEpisodes = (current?.WatchedEpisodes ?? []).Select(SimklJson.EpisodeKey).ToHashSet();
                 if (current?.LastRemoteUpdateAt is not { } version
                     || current.Score != remoteItem?.Score

@@ -231,6 +231,27 @@ public sealed class SimklMediaProviderTests
     }
 
     [Fact]
+    public async Task HeldAnimeTitleDetailsSkipAniListAvailability()
+    {
+        var enricher = new StubAniListAvailabilityEnricher { Availability = [] };
+        await using var fixture = await Fixture.CreateAsync(
+            request => request.RequestUri!.AbsolutePath == "/anime/1883416"
+                ? Json("""{"title":"Combined anime","anime_type":"tv","total_episodes":24,"ids":{"simkl":1883416,"anilist":1}}""")
+                : throw new InvalidOperationException(request.RequestUri!.AbsolutePath),
+            enricher);
+
+        var details = Assert.IsType<MediaProviderTitleDetails>(
+            await fixture.Provider.GetTitleDetailsAsync(1, "anime:01883416", CancellationToken.None));
+
+        Assert.Equal("anime:1883416", details.ProviderMediaId);
+        Assert.Equal("Combined anime", details.Title);
+        Assert.Equal(24, details.EpisodeCount);
+        Assert.Empty(details.AvailabilityLinks);
+        Assert.False(details.AvailabilityRefreshSucceeded);
+        Assert.Equal(0, enricher.CallCount);
+    }
+
+    [Fact]
     public async Task AnimeAvailabilityFailurePreservesCachedSnapshot()
     {
         var enricher = new StubAniListAvailabilityEnricher
@@ -334,10 +355,43 @@ public sealed class SimklMediaProviderTests
         Assert.DoesNotContain("/sync/add-to-list", fixture.Handler.Paths);
     }
 
+    [Fact]
+    public async Task SyncExpectingMissingAliasRejectsExistingCanonicalItemBeforeMutation()
+    {
+        await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/sync/activities" => Json("""{"all":"2026-09-01T00:00:00Z"}"""),
+            "/sync/all-items/anime" => Json("""
+                {"anime":[{"status":"completed","updated_at":"2026-09-01T00:00:00Z","show":{"title":"Anime","ids":{"simkl":123}}}]}
+                """),
+            "/sync/all-items/shows" or "/sync/all-items/movies" => Json("{}"),
+            "/sync/add-to-list" or "/sync/ratings" => Json("""{"not_found":{"anime":[]}}"""),
+            _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
+        });
+        var request = new MediaLibraryStateSyncRequest
+        {
+            ProviderMediaId = "anime:00123",
+            Status = MediaLibraryStatuses.Planned,
+            UpdateProgress = false,
+            Score = 80m,
+            ExpectMissingRemote = true
+        };
+
+        var exception = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None));
+
+        Assert.Equal("platform_sync_conflict", exception.Code);
+        Assert.Equal(409, exception.StatusCode);
+        Assert.Contains("/sync/all-items/anime", fixture.Handler.Paths);
+        Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task StatusOnlySyncUsesLiveStateInsteadOfTheSavedSnapshot(bool changedAfterApply)
+    [InlineData("movie:123", false)]
+    [InlineData("movie:00123", false)]
+    [InlineData("movie:123", true)]
+    [InlineData("movie:00123", true)]
+    public async Task StatusOnlySyncUsesLiveStateInsteadOfTheSavedSnapshot(string providerMediaId, bool changedAfterApply)
     {
         var version = 1;
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -357,7 +411,7 @@ public sealed class SimklMediaProviderTests
         version = changedAfterApply ? 3 : 2;
         var request = new MediaLibraryStateSyncRequest
         {
-            ProviderMediaId = "movie:123", Status = MediaLibraryStatuses.Planned,
+            ProviderMediaId = providerMediaId, Status = MediaLibraryStatuses.Planned,
             UpdateProgress = false, UpdateScore = false,
             LastKnownRemoteUpdateAt = new DateTimeOffset(2026, 9, 2, 0, 0, 0, TimeSpan.Zero)
         };
@@ -366,6 +420,7 @@ public sealed class SimklMediaProviderTests
             var exception = await Assert.ThrowsAsync<PlatformApiException>(() =>
                 fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None));
             Assert.Equal("platform_sync_conflict", exception.Code);
+            Assert.Equal(409, exception.StatusCode);
             Assert.DoesNotContain("/sync/add-to-list", fixture.Handler.Paths);
             return;
         }
@@ -377,11 +432,13 @@ public sealed class SimklMediaProviderTests
     }
 
     [Theory]
-    [InlineData("retry")]
-    [InlineData("changed-before-retry")]
-    [InlineData("episode-edit")]
-    [InlineData("unversioned")]
-    public async Task SyncResumesScoreOnlyAfterAVerifiedWatchWrite(string scenario)
+    [InlineData("anime:123", "retry")]
+    [InlineData("anime:00123", "retry")]
+    [InlineData("anime:123", "changed-before-retry")]
+    [InlineData("anime:00123", "changed-before-retry")]
+    [InlineData("anime:123", "episode-edit")]
+    [InlineData("anime:123", "unversioned")]
+    public async Task SyncResumesScoreOnlyAfterAVerifiedWatchWrite(string providerMediaId, string scenario)
     {
         var remoteVersion = 0;
         var scoreAttempts = 0;
@@ -418,7 +475,7 @@ public sealed class SimklMediaProviderTests
         string? persisted = null;
         var request = new MediaLibraryStateSyncRequest
         {
-            ProviderMediaId = "anime:123", Status = MediaLibraryStatuses.Planned,
+            ProviderMediaId = providerMediaId, Status = MediaLibraryStatuses.Planned,
             UpdateProgress = false, Score = 80m, ExpectMissingRemote = true
         };
         request.SaveCheckpointAsync = _ =>
@@ -440,6 +497,8 @@ public sealed class SimklMediaProviderTests
         await Assert.ThrowsAsync<SimklRequestException>(() =>
             fixture.Provider.SyncLibraryStateAsync(1, request, CancellationToken.None));
         var retry = JsonSerializer.Deserialize<MediaLibraryStateSyncRequest>(Assert.IsType<string>(persisted))!;
+        Assert.Equal(providerMediaId, retry.ProviderMediaId);
+        Assert.Equal(new DateTimeOffset(2026, 9, 2, 0, 0, 0, TimeSpan.Zero), retry.SimklWatchWrite?.RemoteVersion);
         if (scenario == "changed-before-retry")
         {
             remoteVersion = 3;
@@ -732,12 +791,14 @@ public sealed class SimklMediaProviderTests
 
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {
+        public List<HttpMethod> Methods { get; } = [];
         public List<string> Paths { get; } = [];
         public List<Uri> Uris { get; } = [];
         public List<string> Bodies { get; } = [];
         public List<string?> Authorizations { get; } = [];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Methods.Add(request.Method);
             Paths.Add(request.RequestUri!.AbsolutePath);
             Uris.Add(request.RequestUri);
             Bodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken));

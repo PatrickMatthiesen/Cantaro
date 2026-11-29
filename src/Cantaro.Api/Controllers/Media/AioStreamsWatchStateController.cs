@@ -104,7 +104,7 @@ public sealed class AioStreamsWatchStateController(
                 entry.MediaTitle.StartYear,
                 Links = entry.MediaTitle.ProviderLinks
                     .Where(link => link.LastVerifiedAt != null)
-                    .Select(link => new { link.Provider, link.ExternalId })
+                    .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
                     .ToList()
             })
             .ToListAsync(cancellationToken);
@@ -122,11 +122,7 @@ public sealed class AioStreamsWatchStateController(
 
             if (type == "anime")
             {
-                var animeLink = entry.Links
-                    .Where(link => link.Provider is "simkl" or "anilist" or "myanimelist")
-                    .OrderBy(link => link.Provider != "simkl").ThenBy(link => link.Provider)
-                    .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
-                    .FirstOrDefault();
+                var animeLink = SelectAnimeLink(entry.Links);
 
                 if (animeLink is not null)
                 {
@@ -160,7 +156,7 @@ public sealed class AioStreamsWatchStateController(
                 continue;
             }
 
-            var ids = BuildMetaIds(imdbId, kitsuId, entry.Links.Select(link => (link.Provider, link.ExternalId)));
+            var ids = BuildMetaIds(imdbId, kitsuId, entry.Links);
             metas.Add(new CatalogMeta(
                 metaId,
                 type,
@@ -419,9 +415,9 @@ public sealed class AioStreamsWatchStateController(
                                   }).FirstOrDefault()
                           }).ToListAsync(cancellationToken);
         var tvTitleIds = rows.Select(row => row.ImdbTvTitleId).OfType<Guid>().Distinct().ToArray();
-        Dictionary<Guid, string> tvRoutes = tvTitleIds.Length == 0 ? [] : await QueryVerifiedImdbTvRoutes(tvTitleIds)
-            .ToDictionaryAsync(route => route.MediaEpisodeId,
-                route => FormattableString.Invariant($"{route.ImdbId}:{route.Season}:{route.Episode}"), cancellationToken);
+        var tvRoutes = (await GetVerifiedImdbTvRoutesAsync(tvTitleIds, cancellationToken))
+            .ToDictionary(route => route.MediaEpisodeId,
+                route => FormattableString.Invariant($"{route.ImdbId}:{route.Season}:{route.Episode}"));
 
         var imdbIds = rows.Where(row => row.ImdbTvTitleId is null && MatchesImdbRoute(row.Route))
             .Select(row => row.Route.MetaId!).Distinct().ToArray();
@@ -491,7 +487,7 @@ public sealed class AioStreamsWatchStateController(
                         : null,
                     Links = entry.MediaTitle.ProviderLinks
                         .Where(link => link.LastVerifiedAt != null)
-                        .Select(link => new { link.Provider, link.ExternalId })
+                        .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
                         .ToList()
                 })
                 .ToListAsync(cancellationToken);
@@ -502,11 +498,9 @@ public sealed class AioStreamsWatchStateController(
                 .Select(entry => entry.MediaTitleId)
                 .Distinct()
                 .ToArray();
-            var syncTvRoutesByTitle = syncTvTitleIds.Length == 0
-                ? new Dictionary<Guid, List<ImdbTvRoute>>()
-                : (await QueryVerifiedImdbTvRoutes(syncTvTitleIds).ToListAsync(cancellationToken))
-                    .GroupBy(route => route.MediaTitleId)
-                    .ToDictionary(group => group.Key, group => group.OrderBy(route => route.EpisodeNumber).ToList());
+            var syncTvRoutesByTitle = (await GetVerifiedImdbTvRoutesAsync(syncTvTitleIds, cancellationToken))
+                .GroupBy(route => route.MediaTitleId)
+                .ToDictionary(group => group.Key, group => group.OrderBy(route => route.EpisodeNumber).ToList());
 
             foreach (var entry in libraryEntries)
             {
@@ -557,11 +551,7 @@ public sealed class AioStreamsWatchStateController(
 
                 if (entry.MediaKind == MediaKinds.Anime && entry.Format != MediaFormats.Special)
                 {
-                    var animeLink = entry.Links
-                        .Where(link => link.Provider is "simkl" or "anilist" or "myanimelist")
-                        .OrderBy(link => link.Provider != "simkl").ThenBy(link => link.Provider)
-                        .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
-                        .FirstOrDefault();
+                    var animeLink = SelectAnimeLink(entry.Links);
                     if (animeLink is null) continue;
 
                     if (!linkedIdentities.TryGetValue(animeLink, out var identity))
@@ -728,7 +718,7 @@ public sealed class AioStreamsWatchStateController(
     private static Dictionary<string, string> BuildMetaIds(
         string? imdbId,
         int? kitsuId,
-        IEnumerable<(string Provider, string ExternalId)> links)
+        IEnumerable<AnimeProviderLink> links)
     {
         var ids = new Dictionary<string, string>(StringComparer.Ordinal);
         if (imdbId is not null) ids["imdb"] = imdbId;
@@ -744,7 +734,8 @@ public sealed class AioStreamsWatchStateController(
                 case "myanimelist" when !ids.ContainsKey("mal") && TryStripPrefix(externalId, "anime:", out var malId):
                     ids["mal"] = malId;
                     break;
-                case "simkl" when !ids.ContainsKey("simkl") && TryStripAnyPrefix(externalId, ["anime:", "tv:", "movie:"], out var simklId):
+                case "simkl" when !MediaProviderIdentitySafety.IsSyncHeld(provider, externalId)
+                    && !ids.ContainsKey("simkl") && TryStripAnyPrefix(externalId, ["anime:", "tv:", "movie:"], out var simklId):
                     ids["simkl"] = simklId;
                     break;
             }
@@ -921,34 +912,57 @@ public sealed class AioStreamsWatchStateController(
         return (episodeId is { } id ? new BoundEpisode(linked.Id, id, ImdbTvTitleId: linked.TitleId) : null, false);
     }
 
-    private Task<Guid?> FindVerifiedImdbTvEpisodeIdAsync(int userId, Guid entryId, Guid titleId, WatchRoute watchRoute,
-        CancellationToken cancellationToken) =>
-        QueryVerifiedImdbTvRoutes([titleId])
-            .Where(route => route.ImdbId == watchRoute.MetaId && route.Season == watchRoute.Season && route.Episode == watchRoute.Episode
+    private async Task<Guid?> FindVerifiedImdbTvEpisodeIdAsync(int userId, Guid entryId, Guid titleId, WatchRoute watchRoute,
+        CancellationToken cancellationToken)
+    {
+        var route = await QueryVerifiedImdbTvRoutes([titleId])
+            .Where(candidate => candidate.ImdbId == watchRoute.MetaId && candidate.Season == watchRoute.Season
+                && candidate.Episode == watchRoute.Episode
                 && db.MediaLibraryEntries.Any(entry => entry.Id == entryId && entry.UserId == userId
                     && entry.MediaTitleId == titleId))
-            .Select(route => (Guid?)route.MediaEpisodeId).SingleOrDefaultAsync(cancellationToken);
+            .SingleOrDefaultAsync(cancellationToken);
+        return route is not null && !MediaProviderIdentitySafety.IsSyncHeld("simkl", route.SimklExternalId)
+            ? route.MediaEpisodeId : null;
+    }
+
+    private async Task<List<ImdbTvRoute>> GetVerifiedImdbTvRoutesAsync(Guid[] titleIds, CancellationToken cancellationToken)
+    {
+        if (titleIds.Length == 0) return [];
+
+        var routes = await QueryVerifiedImdbTvRoutes(titleIds).ToListAsync(cancellationToken);
+        return routes.Where(route => !MediaProviderIdentitySafety.IsSyncHeld("simkl", route.SimklExternalId)).ToList();
+    }
 
     private IQueryable<ImdbTvRoute> QueryVerifiedImdbTvRoutes(Guid[] titleIds) =>
         from coordinates in MediaEpisodeIdentityService.QueryVerifiedSimklEpisodeCoordinates(db, titleIds)
         join episode in db.MediaEpisodes on coordinates.MediaEpisodeId equals episode.Id
         join link in db.MediaProviderLinks on coordinates.MediaTitleId equals link.MediaTitleId
+        join simkl in db.MediaProviderLinks on coordinates.MediaTitleId equals simkl.MediaTitleId
         where link.Provider == "imdb" && link.LastVerifiedAt != null && link.MediaTitle!.MediaKind == MediaKinds.Series
+            && simkl.Provider == "simkl"
         select new ImdbTvRoute
         {
             MediaTitleId = coordinates.MediaTitleId,
             MediaEpisodeId = coordinates.MediaEpisodeId,
             EpisodeNumber = episode.EpisodeNumber,
             ImdbId = link.ExternalId,
+            SimklExternalId = simkl.ExternalId,
             Season = coordinates.SeasonNumber,
             Episode = coordinates.SeasonEpisodeNumber
         };
 
-    private Task<AnimeProviderLink?> FindAnimeLinkAsync(Guid titleId, CancellationToken cancellationToken) =>
-        db.MediaProviderLinks.Where(link => link.MediaTitleId == titleId && link.LastVerifiedAt != null
-                && (link.Provider == "simkl" || link.Provider == "anilist" || link.Provider == "myanimelist"))
-            .OrderBy(link => link.Provider != "simkl").ThenBy(link => link.Provider)
-            .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId)).FirstOrDefaultAsync(cancellationToken);
+    private async Task<AnimeProviderLink?> FindAnimeLinkAsync(Guid titleId, CancellationToken cancellationToken)
+    {
+        var links = await db.MediaProviderLinks.Where(link => link.MediaTitleId == titleId && link.LastVerifiedAt != null)
+            .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId)).ToListAsync(cancellationToken);
+        return SelectAnimeLink(links);
+    }
+
+    private static AnimeProviderLink? SelectAnimeLink(IEnumerable<AnimeProviderLink> links) =>
+        links.Where(link => link.Provider is "simkl" or "anilist" or "myanimelist"
+                && !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
+            .OrderBy(link => link.Provider != "simkl").ThenBy(link => link.Provider, StringComparer.Ordinal)
+            .FirstOrDefault();
 
     private static AnimeEpisodeRoute? ResolveImdbAnimeRoute(WatchRoute route, Guid entryId,
         AioStreamsAnimeEnricher.AioStreamsAnimeEntry? identity)
@@ -1000,7 +1014,8 @@ public sealed class AioStreamsWatchStateController(
         CancellationToken cancellationToken, int? episodeNumber = null)
     {
         var (identity, imdb, imdbEntryId, hasMixedImdbParent) = route;
-        var simkl = identity.SimklId is > 0 ? $"anime:{identity.SimklId.Value}" : null;
+        var simkl = identity.SimklId is > 0 ? FormattableString.Invariant($"anime:{identity.SimklId.Value}") : null;
+        if (simkl is not null && MediaProviderIdentitySafety.IsSyncHeld("simkl", simkl)) simkl = null;
         var anilist = identity.AniListId is > 0 ? identity.AniListId.Value.ToString(CultureInfo.InvariantCulture) : null;
         var mal = identity.MalId is > 0 ? $"anime:{identity.MalId.Value}" : null;
         var matches = db.MediaProviderLinks.Where(link =>
@@ -1017,11 +1032,13 @@ public sealed class AioStreamsWatchStateController(
             return null;
 
         // Local links for the same providers must agree with the anime entry.
-        if (await db.MediaProviderLinks.AnyAsync(link => link.MediaTitleId == titleId
+        var conflictingLinks = await db.MediaProviderLinks.Where(link => link.MediaTitleId == titleId
             && ((simkl != null && link.Provider == "simkl" && link.ExternalId != simkl)
                 || (anilist != null && link.Provider == "anilist" && link.ExternalId != anilist)
                 || (mal != null && link.Provider == "myanimelist" && link.ExternalId != mal)
-                || (imdb != null && link.Provider == "imdb" && link.ExternalId != imdb)), cancellationToken))
+                || (imdb != null && link.Provider == "imdb" && link.ExternalId != imdb)))
+            .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId)).ToListAsync(cancellationToken);
+        if (conflictingLinks.Any(link => !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId)))
             return null;
 
         return await db.MediaLibraryEntries
@@ -1148,6 +1165,7 @@ public sealed class AioStreamsWatchStateController(
         public Guid MediaEpisodeId { get; init; }
         public int EpisodeNumber { get; init; }
         public required string ImdbId { get; init; }
+        public required string SimklExternalId { get; init; }
         public int Season { get; init; }
         public int Episode { get; init; }
     }

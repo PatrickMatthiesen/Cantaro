@@ -426,6 +426,7 @@ public sealed class MediaProviderInitialSyncService(
         return match.Entry.ProviderBindings
             .Where(binding => binding.ConnectedServiceAccountId.HasValue
                 && binding.MediaProviderLink?.Provider is "anilist" or "myanimelist"
+                && binding.MediaProviderLink.MediaTitleId == match.Entry.MediaTitleId
                 && binding.MediaProviderLink.Provider != targetProviderId
                 && MediaLibraryStateSyncRequest.IsNewerVersion(binding.LastRemoteUpdateAt, targetVersion))
             .OrderByDescending(binding => binding.LastRemoteUpdateAt)
@@ -466,7 +467,7 @@ public sealed class MediaProviderInitialSyncService(
     {
         var provider = _mediaProviderRegistry.GetRequired(expected.Provider);
         var account = await provider.GetConnectedAccountAsync(expected.UserId, cancellationToken);
-        if (account is null || MediaProviderWriteAccount.From(account) != expected)
+        if (account is not { ConnectionState: "connected" } || MediaProviderWriteAccount.From(account) != expected)
         {
             return new Dictionary<string, MediaProviderLibraryItem>();
         }
@@ -474,6 +475,11 @@ public sealed class MediaProviderInitialSyncService(
         try
         {
             var snapshot = await provider.ReadLibraryForSyncAsync(expected.UserId, cancellationToken);
+            // The provider read can outlive a reconnect, and the provider's context can track the old account.
+            if (!await expected.Match(_dbContext).AnyAsync(candidate => candidate.ConnectionState == "connected", cancellationToken))
+            {
+                return new Dictionary<string, MediaProviderLibraryItem>();
+            }
             return snapshot.Items.DistinctBy(item => item.ProviderMediaId).ToDictionary(item => item.ProviderMediaId, StringComparer.Ordinal);
         }
         catch (Exception exception) when (exception is PlatformApiException or AniListRequestException

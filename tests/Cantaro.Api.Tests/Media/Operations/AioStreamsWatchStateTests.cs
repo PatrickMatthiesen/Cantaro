@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -442,6 +443,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("coordinates-removed")]
     [InlineData("imdb-replaced")]
     [InlineData("imdb-unverified")]
+    [InlineData("simkl-held")]
     public async Task PullHidesStaleImdbTvRoutesAndRetainsCanonicalReceipts(string change)
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
@@ -476,12 +478,30 @@ public sealed class AioStreamsWatchStateTests
                 await schema.Db.MediaProviderLinks.Where(link => link.MediaTitleId == entry.MediaTitleId && link.Provider == "imdb")
                     .ExecuteUpdateAsync(setters => setters.SetProperty(link => link.LastVerifiedAt, (DateTimeOffset?)null));
                 break;
+            case "simkl-held":
+                const string heldAlias = " anime:01771537 ";
+                await schema.Db.MediaProviderLinks.Where(link => link.MediaTitleId == entry.MediaTitleId && link.Provider == "simkl")
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(link => link.ExternalId, heldAlias));
+                await schema.Db.MediaEpisodeProviderContents.Where(content => content.MediaEpisodeId == canonicalEpisodeId
+                        && content.Provider == "simkl")
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(content => content.ProviderSeriesId, heldAlias));
+                break;
         }
 
         var stale = await fixture.PullAsync(before.GetProperty("version").GetString());
         Assert.Empty(stale.GetProperty("items").EnumerateArray());
         Assert.Empty(stale.GetProperty("watched").GetProperty("episodes").EnumerateArray());
         await fixture.ExpectPushAsync(rewatch, HttpStatusCode.NoContent, ImdbTvPath(rewatch));
+        if (change == "simkl-held")
+        {
+            var fresh = rewatch with { Id = "held-coordinate-fresh", At = At + 2 };
+            await fixture.ExpectPushAsync(fresh, HttpStatusCode.NotFound, ImdbTvPath(fresh));
+
+            await schema.Db.Set<AioStreamsPairing>().ExecuteUpdateAsync(setters =>
+                setters.SetProperty(pairing => pairing.SyncLibraryWatchState, true));
+            var synced = (await fixture.PullAsync()).GetProperty("watched");
+            Assert.DoesNotContain(played.VideoId, synced.GetProperty("episodes").Deserialize<string[]>()!);
+        }
         var receipts = await schema.Db.AioStreamsWatchEvents.Where(watch => watch.MediaLibraryEntryId == entry.Id)
             .OrderBy(watch => watch.At).ToListAsync();
         Assert.Equal(new[] { played.Id, rewatch.Id }, receipts.Select(watch => watch.EventId));
@@ -1744,6 +1764,86 @@ public sealed class AioStreamsWatchStateTests
     }
 
     [PostgresFact]
+    public async Task HeldSimklLinkAloneCannotMapAnimeCatalogOrWatchState()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var animeApi = new AnimeApiFixture("TV", MetaId, 1, 1, []) { SimklId = 1883416 };
+        await using var fixture = await Fixture.StartAsync(schema.Db, animeApi: animeApi);
+        var entry = await schema.Db.MediaLibraryEntries.Include(entry => entry.MediaTitle).SingleAsync();
+        var link = await schema.Db.MediaProviderLinks.SingleAsync();
+        link.ExternalId = "anime:1883416";
+        entry.ProgressEpisodes = 1;
+        var title = entry.MediaTitle!;
+        title.EpisodeCount = 2;
+        (await schema.Db.Set<AioStreamsPairing>().SingleAsync()).SyncLibraryWatchState = true;
+        await schema.Db.SaveChangesAsync();
+
+        var catalog = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/anime/cantaro-watching.json"));
+        Assert.Empty(catalog.GetProperty("metas").EnumerateArray());
+        var watched = (await fixture.PullAsync()).GetProperty("watched");
+        Assert.Empty(watched.GetProperty("episodes").EnumerateArray());
+        Assert.False(watched.TryGetProperty("nextUp", out _));
+        Assert.Equal(0, animeApi.RequestCount);
+
+        var played = Event("held-kitsu", "played", At) with
+            { MetaId = "kitsu:1", VideoId = "kitsu:1:2", Episode = 2 };
+        await fixture.ExpectPushAsync(played, HttpStatusCode.NotFound, EpisodeRoute(1, 2));
+
+        AddLink(schema.Db, title, "imdb", MetaId);
+        await schema.Db.SaveChangesAsync();
+        var imdb = played with { Id = "held-imdb", MetaId = MetaId, VideoId = $"{MetaId}:1:2" };
+        await fixture.ExpectPushAsync(imdb, HttpStatusCode.NotFound,
+            $"{Route}/watch_state/push/anime/{Uri.EscapeDataString(imdb.VideoId!)}.json");
+        Assert.Equal(1, animeApi.RequestCount);
+        Assert.False(await schema.Db.AioStreamsWatchEvents.AnyAsync());
+        Assert.Equal(1, await schema.Db.MediaLibraryEntries.Select(entry => entry.ProgressEpisodes).SingleAsync());
+    }
+
+    [PostgresTheory]
+    [InlineData("anilist", "1", 1883416)]
+    [InlineData("myanimelist", "anime:1", 37089)]
+    public async Task IndependentAnimeMappingAllowsWatchStateAndOmitsHeldSimklHint(
+        string provider, string externalId, int mappedSimklId)
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var animeApi = new AnimeApiFixture("TV", MetaId, 2, 10, []) { SimklId = mappedSimklId };
+        await using var fixture = await Fixture.StartAsync(schema.Db, animeApi: animeApi);
+        var entry = await schema.Db.MediaLibraryEntries.Include(entry => entry.MediaTitle).SingleAsync();
+        (await schema.Db.MediaProviderLinks.SingleAsync()).ExternalId = "anime:1883416";
+        entry.ProgressEpisodes = 1;
+        var title = entry.MediaTitle!;
+        title.EpisodeCount = 2;
+        AddLink(schema.Db, title, provider, externalId);
+        AddLink(schema.Db, title, "imdb", MetaId);
+        (await schema.Db.Set<AioStreamsPairing>().SingleAsync()).SyncLibraryWatchState = true;
+        await schema.Db.SaveChangesAsync();
+
+        var catalog = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/anime/cantaro-watching.json"));
+        var meta = Assert.Single(catalog.GetProperty("metas").EnumerateArray());
+        Assert.Equal("kitsu:1", meta.GetProperty("id").GetString());
+        Assert.False(meta.GetProperty("ids").TryGetProperty("simkl", out _));
+        Assert.Equal(MetaId, meta.GetProperty("ids").GetProperty("imdb").GetString());
+
+        var watched = (await fixture.PullAsync()).GetProperty("watched");
+        Assert.Equal(VideoId, Assert.Single(watched.GetProperty("episodes").EnumerateArray()).GetString());
+        Assert.Equal("kitsu:1:2", Assert.Single(watched.GetProperty("nextUp").EnumerateArray()).GetProperty("videoId").GetString());
+
+        var pause = Event("independent-imdb", "pause", At, position: 2_500) with
+            { VideoId = $"{MetaId}:2:11", Season = 2, Episode = 11 };
+        await fixture.ExpectPushAsync(pause, HttpStatusCode.NoContent,
+            $"{Route}/watch_state/push/anime/{Uri.EscapeDataString(pause.VideoId!)}.json");
+        var resume = Assert.Single((await fixture.PullAsync()).GetProperty("items").EnumerateArray());
+        Assert.Equal(pause.VideoId, resume.GetProperty("videoId").GetString());
+
+        var played = Event("independent-kitsu", "played", At + 1) with
+            { MetaId = "kitsu:1", VideoId = "kitsu:1:2", Episode = 2 };
+        await fixture.ExpectPushAsync(played, HttpStatusCode.NoContent, EpisodeRoute(1, 2));
+        Assert.Equal(2, await schema.Db.MediaLibraryEntries.Select(entry => entry.ProgressEpisodes).SingleAsync());
+    }
+
+    [PostgresFact]
     public async Task PullOmitsLibraryAnimeWithConflictingProviderLinks()
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
@@ -2058,6 +2158,7 @@ public sealed class AioStreamsWatchStateTests
         public int RequestCount => Volatile.Read(ref _requestCount);
         public int? ImdbFromEpisode { get; set; } = imdbFromEpisode;
         public int? KitsuId { get; init; } = 1;
+        public int SimklId { get; init; } = 37089;
         public bool Unavailable { get; set; }
         public bool ReturnEmpty { get; set; }
 
@@ -2067,8 +2168,9 @@ public sealed class AioStreamsWatchStateTests
             var query = QueryHelpers.ParseQuery(request.RequestUri!.Query);
             var known = query["idType"].ToString() switch
             {
-                "simklId" => query["idValue"] == "37089",
+                "simklId" => query["idValue"] == SimklId.ToString(CultureInfo.InvariantCulture),
                 "kitsuId" => query["idValue"] == "1",
+                "anilistId" or "malId" => query["idValue"] == "1",
                 var type => throw new InvalidOperationException($"Unexpected anime lookup type {type}")
             };
             if (Unavailable || query["idType"] == "kitsuId" && query["idValue"] == "9")
@@ -2076,7 +2178,7 @@ public sealed class AioStreamsWatchStateTests
 
             var data = known && !ReturnEmpty
                 ? new { type = animeType, imdb = new { id = imdbHint, seasonNumber = imdbSeason, fromEpisode = ImdbFromEpisode, nonImdbEpisodes },
-                    mappings = new { kitsuId = KitsuId, simklId = 37089, anilistId = 1, malId = 1, imdbId = MetaId } }
+                    mappings = new { kitsuId = KitsuId, simklId = SimklId, anilistId = 1, malId = 1, imdbId = MetaId } }
                 : null;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {

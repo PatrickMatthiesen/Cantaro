@@ -63,7 +63,11 @@ public sealed class MediaProviderInitialSyncServiceTests
     [Theory]
     [InlineData("confirmed")]
     [InlineData("source-was-only-seen")]
+    [InlineData("source-link-has-wrong-title")]
     [InlineData("source-changed-after-apply")]
+    [InlineData("source-link-changed-after-apply")]
+    [InlineData("source-account-replaced-after-apply")]
+    [InlineData("source-reconnect-required-after-apply")]
     [InlineData("target-version-regressed")]
     public async Task ApplyAsync_ExportsImportedStateOnlyWithVerifiedSource(string scenario)
     {
@@ -76,6 +80,18 @@ public sealed class MediaProviderInitialSyncServiceTests
         var sourceVersion = fixture.Now.AddHours(-1);
         var targetVersion = fixture.Now.AddHours(-2);
         source.LastRemoteUpdateAt = sourceVersion;
+        const string otherMediaId = "154588";
+        MediaProviderLink? otherLink = null;
+        if (scenario is "source-link-has-wrong-title" or "source-link-changed-after-apply")
+        {
+            var otherEntry = await fixture.SeedEntryAsync(
+                includeTargetLink: false, includeExistingLink: true, existingMediaId: otherMediaId);
+            otherLink = otherEntry.MediaTitle!.ProviderLinks.Single();
+            if (scenario == "source-link-has-wrong-title")
+            {
+                source.MediaProviderLinkId = otherLink.Id;
+            }
+        }
         if (scenario == "target-version-regressed")
         {
             var target = await fixture.SeedTargetBindingAsync(entry);
@@ -85,14 +101,15 @@ public sealed class MediaProviderInitialSyncServiceTests
         fixture.Provider.Snapshot = Snapshot(RemoteItem(
             progressEpisodes: 4, score: entry.Score, remoteUpdatedAt: targetVersion));
         fixture.ExistingProvider!.Snapshot = SnapshotFor(InitialSyncFixture.ExistingProviderId, RemoteItem(
-            providerMediaId: InitialSyncFixture.ExistingMediaId, score: entry.Score, remoteUpdatedAt: sourceVersion,
+            providerMediaId: scenario == "source-link-has-wrong-title" ? otherMediaId : InitialSyncFixture.ExistingMediaId,
+            score: entry.Score, remoteUpdatedAt: sourceVersion,
             progressEpisodes: scenario == "source-was-only-seen" ? 20 : 18));
 
         var preview = await fixture.Service.PreviewAsync(
             fixture.User.Id, fixture.Provider.ProviderId, CancellationToken.None);
         var result = await fixture.Service.ApplyAsync(fixture.User.Id, fixture.Provider.ProviderId,
             Assert.IsType<string>(preview.Fingerprint), CancellationToken.None);
-        if (scenario is "source-was-only-seen" or "target-version-regressed")
+        if (scenario is "source-was-only-seen" or "source-link-has-wrong-title" or "target-version-regressed")
         {
             Assert.Equal(0, preview.WillUpdate);
             Assert.Equal(0, result.QueuedOperations);
@@ -100,18 +117,35 @@ public sealed class MediaProviderInitialSyncServiceTests
         }
 
         Assert.Equal(1, preview.WillUpdate);
+        Assert.Equal(1, result.QueuedOperations);
         var operation = await fixture.Db.MediaProviderOperations.SingleAsync();
-        if (scenario == "source-changed-after-apply")
+        var sourceAccountId = fixture.ExistingAccount!.Id;
+        switch (scenario)
         {
-            source.LastRemoteUpdateAt = sourceVersion.AddMinutes(1);
-            await fixture.Db.SaveChangesAsync();
+            case "source-changed-after-apply":
+                source.LastRemoteUpdateAt = sourceVersion.AddMinutes(1);
+                await fixture.Db.SaveChangesAsync();
+                break;
+            case "source-link-changed-after-apply":
+                source.MediaProviderLinkId = otherLink!.Id;
+                await fixture.Db.SaveChangesAsync();
+                break;
+            case "source-account-replaced-after-apply":
+                await fixture.Db.ConnectedServiceAccounts.Where(account => account.Id == sourceAccountId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(account => account.ExternalAccountId, "replacement-viewer"));
+                break;
+            case "source-reconnect-required-after-apply":
+                await fixture.Db.ConnectedServiceAccounts.Where(account => account.Id == sourceAccountId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(account => account.ConnectionState, "reconnect_required"));
+                break;
         }
         var worker = new MediaProviderOperationProcessor(fixture.Db,
             new MediaProviderRegistry([fixture.Provider]), NullLogger<MediaProviderOperationProcessor>.Instance);
         var execution = await worker.ProcessOperationAsync(operation.Id, CancellationToken.None);
-        if (scenario == "source-changed-after-apply")
+        if (scenario != "confirmed")
         {
             Assert.Equal(MediaProviderOperationExecutionOutcome.Failed, execution.Outcome);
+            Assert.Contains("Create a new sync preview", execution.LastError);
             Assert.Null(fixture.Provider.LastWrite);
         }
         else
