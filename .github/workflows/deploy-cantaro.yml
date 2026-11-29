@@ -20,9 +20,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify-ref:
-    name: Verify deployment ref
+  deploy:
+    name: Publish and deploy
     runs-on: ubuntu-latest
+    environment:
+      name: "Production"
+    env:
+      ASPIRE_VERSION: 17.0.0
+      DOCKER_CONTEXT_NAME: docker-host-${{ github.run_id }}
+
     steps:
       - name: Require main
         env:
@@ -33,16 +39,6 @@ jobs:
             exit 1
           fi
 
-  deploy:
-    name: Publish and deploy
-    needs: verify-ref
-    runs-on: ubuntu-latest
-    environment:
-      name: "Production"
-    env:
-      DOCKER_CONTEXT_NAME: docker-host-${{ github.run_id }}
-
-    steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
@@ -56,10 +52,34 @@ jobs:
         with:
           bun-version: 1.4.4
 
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ hashFiles('**/*.csproj', 'global.json', 'NuGet.config') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-nuget-
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-bun-
+
+      - name: Cache Aspire CLI
+        id: aspire-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.aspire/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-aspire-${{ env.ASPIRE_VERSION }}
+
       - name: Install Aspire CLI
-        run: |
-          curl -sSL https://aspire.dev/install.sh | bash
-          echo "$HOME/.aspire/bin" >> "$GITHUB_PATH"
+        if: steps.aspire-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: curl -fsSL https://aspire.dev/install.sh | bash -s -- --version "$ASPIRE_VERSION"
+
+      - name: Add Aspire CLI to PATH
+        run: echo "$HOME/.aspire/bin" >> "$GITHUB_PATH"
 
       - name: Restore dependencies
         run: |
@@ -157,7 +177,7 @@ jobs:
           aspire deploy --apphost "$apphost" --environment Production --non-interactive
 
       - name: Verify remote containers
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
         env:
           DEPLOY_HOST: ${{ secrets.SSH_HOST }}
           DEPLOY_USER: ${{ secrets.SSH_USER }}
@@ -177,7 +197,7 @@ jobs:
           REMOTE
 
       - name: Remove temporary Docker context
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
         run: |
           docker context use default
           docker context rm "$DOCKER_CONTEXT_NAME" || true
