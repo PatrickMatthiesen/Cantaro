@@ -326,6 +326,22 @@ describe('runtimeRouter', () => {
       payload: expect.objectContaining({ authenticated: true, musicLyricsAllowed: true }),
     });
   });
+
+  it('deduplicates concurrent permission-grant completion and popup consent.save', async () => {
+    const api = lyricsBrowser(true);
+    const write = Promise.withResolvers<void>();
+    const { route, repository, dependencies } = lyricsConsent(write.promise);
+    await recordPendingConsentSave(baseUrl, { watchTracking: false, catalogCollection: false, musicLyrics: true });
+
+    const pendingCompletion = completePendingConsentSave(dependencies);
+    const popupSave = route(lyricsSave, {});
+    write.resolve();
+
+    await expect(pendingCompletion).resolves.toBe(true);
+    await expect(popupSave).resolves.toMatchObject({ ok: true, value: { musicLyricsAllowed: true } });
+    expect(repository.save).toHaveBeenCalledOnce();
+    expect(api.permissions.remove).not.toHaveBeenCalled();
+  });
 });
 
 function testDependencies(): RuntimeRouterDependencies {

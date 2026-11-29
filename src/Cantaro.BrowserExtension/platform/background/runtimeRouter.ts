@@ -21,6 +21,12 @@ import { clearPendingConsentSave, takePendingConsentSave } from '../consent/pend
 
 const logger = createExtensionLogger({ scope: 'background' });
 
+let inFlightConsentSave: { key: string; promise: Promise<ConsentStatus> } | null = null;
+
+function consentSaveKey(baseUrl: string, choices: { watchTracking: boolean; catalogCollection: boolean; musicLyrics: boolean }): string {
+  return JSON.stringify([baseUrl, choices.watchTracking, choices.catalogCollection, choices.musicLyrics]);
+}
+
 function isTrustedExtensionPageSender(sender: Browser.runtime.MessageSender): boolean {
   if (!sender.tab) return true;
   const extensionRoot = typeof browser !== 'undefined' ? browser.runtime?.getURL?.('') : undefined;
@@ -140,43 +146,65 @@ async function handleConsentRevoke(
   return messageSuccess(status, correlationId);
 }
 
+async function runConsentSave(
+  baseUrl: string,
+  choices: Extract<ConsentBackgroundRequest, { type: 'consent.save' }>['payload'],
+  dependencies: RuntimeRouterDependencies,
+): Promise<ConsentStatus> {
+  const key = consentSaveKey(baseUrl, choices);
+  if (inFlightConsentSave?.key === key) {
+    return inFlightConsentSave.promise;
+  }
+  const promise = (async () => {
+    await clearPendingConsentSave();
+    if (choices.musicLyrics && !await hasYouTubeLyricsPermission()) {
+      throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
+    }
+    const disabled = !choices.watchTracking && !choices.catalogCollection && !choices.musicLyrics;
+    if (disabled) broadcastConsentChanged(consentDenyStatus(false));
+    const synchronize = async (status: ConsentStatus) => {
+      if (!status.musicLyricsAllowed) clearYouTubeLibraryCache();
+      try {
+        await syncYouTubeLyricsScript(status.musicLyricsAllowed, { removePermission: !choices.musicLyrics });
+        if (status.musicLyricsAllowed && !await hasYouTubeLyricsPermission()) {
+          throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
+        }
+      } catch (error) {
+        if (status.musicLyricsAllowed) {
+          clearYouTubeLibraryCache();
+          await syncYouTubeLyricsScript(false, { removePermission: false }).catch(() => undefined);
+        }
+        throw error;
+      }
+    };
+    let status;
+    try {
+      status = await dependencies.consentService.save(baseUrl, choices, synchronize);
+    } catch (error) {
+      // Notify tabs that may still be applying the previous choices.
+      if (!disabled) broadcastConsentChanged(consentDenyStatus(false));
+      throw error;
+    }
+    if (disabled) refreshConsentStatus(baseUrl, dependencies);
+    else broadcastConsentChanged(status);
+    return status;
+  })();
+  const entry = { key, promise };
+  inFlightConsentSave = entry;
+  try {
+    return await promise;
+  } finally {
+    if (inFlightConsentSave === entry) inFlightConsentSave = null;
+  }
+}
+
 async function handleConsentSave(
   baseUrl: string,
   correlationId: string,
   choices: Extract<ConsentBackgroundRequest, { type: 'consent.save' }>['payload'],
   dependencies: RuntimeRouterDependencies,
 ) {
-  await clearPendingConsentSave();
-  if (choices.musicLyrics && !await hasYouTubeLyricsPermission()) {
-    throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
-  }
-  const disabled = !choices.watchTracking && !choices.catalogCollection && !choices.musicLyrics;
-  if (disabled) broadcastConsentChanged(consentDenyStatus(false));
-  const synchronize = async (status: ConsentStatus) => {
-    if (!status.musicLyricsAllowed) clearYouTubeLibraryCache();
-    try {
-      await syncYouTubeLyricsScript(status.musicLyricsAllowed, { removePermission: !choices.musicLyrics });
-      if (status.musicLyricsAllowed && !await hasYouTubeLyricsPermission()) {
-        throw new Error('Allow access to YouTube and YouTube Music to enable lyrics.');
-      }
-    } catch (error) {
-      if (status.musicLyricsAllowed) {
-        clearYouTubeLibraryCache();
-        await syncYouTubeLyricsScript(false, { removePermission: false }).catch(() => undefined);
-      }
-      throw error;
-    }
-  };
-  let status;
-  try {
-    status = await dependencies.consentService.save(baseUrl, choices, synchronize);
-  } catch (error) {
-    // Notify tabs that may still be applying the previous choices.
-    if (!disabled) broadcastConsentChanged(consentDenyStatus(false));
-    throw error;
-  }
-  if (disabled) refreshConsentStatus(baseUrl, dependencies);
-  else broadcastConsentChanged(status);
+  const status = await runConsentSave(baseUrl, choices, dependencies);
   return messageSuccess(status, correlationId);
 }
 
