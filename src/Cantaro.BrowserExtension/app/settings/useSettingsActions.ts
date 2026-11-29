@@ -64,7 +64,7 @@ export function useSettingsActions(context: SettingsActionContext) {
       return true;
     } catch (error) {
       console.error('Error saving settings:', sanitizeDiagnosticDetails(error));
-      context.notify('Failed to save extension settings', 'error');
+      context.notify(error instanceof Error ? error.message : 'Failed to save extension settings', 'error');
       return false;
     }
   }, [context, persist]);

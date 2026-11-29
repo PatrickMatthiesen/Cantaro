@@ -136,15 +136,19 @@ export function createCrunchyrollWatchController(
     }
   };
 
+  const markTrackingPaused = () => {
+    tracker = disposeTracker(tracker);
+    updateSnapshot({
+      status: 'paused',
+      message: 'Episode tracking is temporarily paused.',
+    });
+  };
+
   const updateTracker = async () => {
     if (!collectionAllowed) return;
     const generation = collectionGate.getState().generation;
     if (await dependencies.isTrackingPaused()) {
-      tracker = disposeTracker(tracker);
-      updateSnapshot({
-        status: 'paused',
-        message: 'Episode tracking is temporarily paused.',
-      });
+      markTrackingPaused();
       return;
     }
     if (!collectionAllowed || generation !== collectionGate.getState().generation) return;
@@ -210,11 +214,7 @@ export function createCrunchyrollWatchController(
     );
     if (!collectionAllowed) return;
     if (decision === 'paused') {
-      tracker = disposeTracker(tracker);
-      updateSnapshot({
-        status: 'paused',
-        message: 'Episode tracking is temporarily paused.',
-      });
+      markTrackingPaused();
       return;
     }
     if (decision === 'stale' || submittedWatchIds.has(watchId)) return;
@@ -283,6 +283,11 @@ export function createCrunchyrollWatchController(
         || catalogGeneration !== catalogGate.getState().generation
         || !isCurrentDelivery(ctx, watchId, currentWatchId)) return;
       if (!result.ok) {
+        if (result.error.code === 'paused') {
+          submittedWatchIds.delete(watchId);
+          markTrackingPaused();
+          return;
+        }
         handleDeliveryFailure(watchId, correlationId, result.error);
         return;
       }

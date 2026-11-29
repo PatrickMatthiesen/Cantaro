@@ -41,7 +41,7 @@ export function ExtensionApp({ services = browserPopupServices }: ExtensionAppPr
         <main className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto bg-canvas" aria-label={`${navigation.section} content`}>
           <PopupContent settings={settings} consentLoading={consent.loading}
             navigation={navigation} consentProps={consentProps} consentKey={consentKey}
-            activeTabContext={activeTabContext} showNotice={showNotice} />
+            showNotice={showNotice} />
         </main>
       </div>
       <StatusToast notice={notice} />
@@ -68,13 +68,12 @@ function createConsentProps(settings: ReturnType<typeof useSettings>, consent: R
   };
 }
 
-function PopupContent({ settings, consentLoading, navigation, consentProps, consentKey, activeTabContext, showNotice }: {
+function PopupContent({ settings, consentLoading, navigation, consentProps, consentKey, showNotice }: {
   settings: ReturnType<typeof useSettings>;
   consentLoading: boolean;
   navigation: ReturnType<typeof usePopupNavigation>;
   consentProps: CollectionConsentProps;
   consentKey: string;
-  activeTabContext: ReturnType<typeof useActiveTabContext>;
   showNotice: ReturnType<typeof usePopupNotice>['showNotice'];
 }) {
   if (settings.loading || consentLoading) return <PopupLoadingState />;
@@ -84,12 +83,12 @@ function PopupContent({ settings, consentLoading, navigation, consentProps, cons
   }
   if (navigation.section === 'music') {
     return <MusicPage configured={settings.configured} isSigningIn={settings.isSigningIn}
-      activeTabContext={activeTabContext.state} onSignIn={settings.signIn} />;
+      musicLyricsAllowed={consentProps.choices.musicLyrics} onSignIn={settings.signIn} />;
   }
   if (consentProps.needsReview) return <div className="mx-auto max-w-3xl px-5">{collectionConsent}</div>;
-  return <MediaPage configured={settings.configured} watchCollectionAllowed={consentProps.choices.watchTracking}
-    isSigningIn={settings.isSigningIn} activeTabContext={activeTabContext.state} onSignIn={settings.signIn}
-    disabledWatchProviders={settings.disabledWatchProviders} onOpenSettings={navigation.openSettings} onNotice={showNotice} />;
+  return <MediaPage key={JSON.stringify([settings.savedSettings.baseUrl, settings.sessionEmail])} configured={settings.configured} watchCollectionAllowed={consentProps.choices.watchTracking}
+    isSigningIn={settings.isSigningIn} onSignIn={settings.signIn}
+    preferredMediaReleaseTrack={settings.preferredMediaReleaseTrack} disabledWatchProviders={settings.disabledWatchProviders} onOpenSettings={navigation.openSettings} onNotice={showNotice} />;
 }
 
 function PopupLoadingState() {

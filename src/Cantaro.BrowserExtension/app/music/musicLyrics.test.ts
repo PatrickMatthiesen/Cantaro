@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { displayLyricsText, type LyricsResult } from './musicLyrics';
+import { displayLyricsText, type LyricsResult } from '@cantaro/client-shared/music';
 
 function result(overrides: Partial<LyricsResult>): LyricsResult {
   return {
@@ -23,10 +23,10 @@ describe('displayLyricsText', () => {
     expect(displayLyricsText(result({ plainLyrics: 'Words' }))).toEqual({ synchronized: false, text: 'Words' });
   });
 
-  it('prefers plain lyrics and preserves their verse spacing exactly', () => {
-    const plainLyrics = 'First line\nSecond line\n\nNext verse\n';
+  it('normalizes plain lyrics while preserving internal stanza breaks', () => {
+    const plainLyrics = '\r\n  First line\r\nSecond line\r\n\r\nNext verse\r\n\r\n';
     expect(displayLyricsText(result({ plainLyrics, syncedLyrics: '[00:01]First line\n[00:02]Second line\n[00:03]Next verse' })))
-      .toEqual({ synchronized: false, text: plainLyrics });
+      .toEqual({ synchronized: false, text: 'First line\nSecond line\n\nNext verse' });
   });
 
   it.each(['\n', '\r\n'])('preserves blank lines and timestamp-only lines with newline %j', newline => {

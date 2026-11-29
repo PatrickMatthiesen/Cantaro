@@ -1,4 +1,4 @@
-import type { LyricsResult } from '../../../app/music/musicLyrics';
+import type { LyricsResult } from '@cantaro/client-shared/music';
 import { createCorrelationId, type MessageResult } from '../../../platform/messaging/messageResult';
 
 export interface YouTubeLyricsRequest {

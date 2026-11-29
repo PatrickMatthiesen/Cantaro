@@ -57,6 +57,29 @@ describe('consentService', () => {
       .resolves.toMatchObject({ needsReview: false, authenticated: false, watchTrackingAllowed: false });
   });
 
+  it('persists disabled choices while account verification is stalled', async () => {
+    const baseUrl = 'https://api.example.test';
+    const repository = createConsentRepository(storage({
+      version: CURRENT_CONSENT_VERSION, baseUrl, userEmail: 'user@example.test',
+      consentedAt: new Date().toISOString(), watchTracking: true, catalogCollection: true, musicLyrics: true,
+    }));
+    const verification = Promise.withResolvers<{ email: string }>();
+    const getVerifiedUser = vi.fn(() => verification.promise);
+    const service = createConsentService(repository, { getVerifiedUser });
+    const pendingStatus = service.getStatus(baseUrl);
+    await vi.waitFor(() => expect(getVerifiedUser).toHaveBeenCalledOnce());
+
+    const disabled = { watchTracking: false, catalogCollection: false, musicLyrics: false };
+    await expect(service.save(baseUrl, disabled)).resolves.toMatchObject({
+      needsReview: false, watchTrackingAllowed: false, catalogCollectionAllowed: false, musicLyricsAllowed: false,
+    });
+    await expect(repository.read()).resolves.toMatchObject({ ...disabled, userEmail: '' });
+    expect(getVerifiedUser).toHaveBeenCalledOnce();
+
+    verification.resolve({ email: 'user@example.test' });
+    await expect(pendingStatus).resolves.toMatchObject({ watchTrackingAllowed: false, musicLyricsAllowed: false });
+  });
+
   it('binds enabled choices to the authenticated identity and API origin', async () => {
     const { service } = consentService({ email: 'User@Example.test' });
     await service.save('https://api.example.test/', { watchTracking: true, catalogCollection: false, musicLyrics: false });
@@ -88,7 +111,7 @@ describe('consentService', () => {
       .rejects.toThrow('Sign in to Cantaro');
   });
 
-  it('can disable one purpose locally without waiting for account verification', async () => {
+  it('can disable one purpose locally when account verification returns no user', async () => {
     const record: StoredConsent = {
       version: CURRENT_CONSENT_VERSION,
       baseUrl: 'https://api.example.test', userEmail: 'user@example.test',
@@ -226,5 +249,19 @@ describe('consentService', () => {
     releaseClear?.();
     await revoking;
     await expect(status).resolves.toMatchObject({ watchTrackingAllowed: false, needsReview: true });
+  });
+});
+
+it('returns authenticated saved choices when it can reuse an existing consent identity', async () => {
+  const baseUrl = 'https://api.example.test';
+  const email = 'user@example.test';
+  const { service } = consentService({ email }, {
+    version: CURRENT_CONSENT_VERSION, baseUrl, userEmail: email,
+    consentedAt: new Date().toISOString(), watchTracking: true, catalogCollection: true, musicLyrics: false,
+  });
+  await expect(service.save(baseUrl, {
+    watchTracking: true, catalogCollection: false, musicLyrics: false,
+  })).resolves.toMatchObject({
+    authenticated: true, needsReview: false, watchTrackingAllowed: true, catalogCollectionAllowed: false,
   });
 });

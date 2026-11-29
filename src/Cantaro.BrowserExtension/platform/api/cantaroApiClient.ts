@@ -41,7 +41,7 @@ interface WatchApiResponse {
 }
 
 export interface CantaroApiClient {
-  request<T>(path: string, init?: RequestInit): Promise<T>;
+  request<T>(path: string, init?: RequestInit, expectedBaseUrl?: string): Promise<T>;
   submitCatalog(observation: SeriesCatalogObservation): Promise<CatalogSubmissionResult>;
   submitWatch(observation: WatchProgressObservation): Promise<WatchSubmissionResult>;
   resolveWatch(request: ResolveWatchObservationRequest): Promise<void>;
@@ -51,7 +51,7 @@ export interface AccessTokenProvider {
   getAccessToken(baseUrl: string, forceRefresh?: boolean): Promise<string | null>;
 }
 
-export type ApiRequestGuard = (path: string, baseUrl: string, init: RequestInit) => Promise<void>;
+export type ApiRequestGuard = (path: string, baseUrl: string, init: RequestInit) => Promise<RequestInit | void>;
 
 async function responsePayload(response: Response): Promise<unknown> {
   if (response.status === 204) return null;
@@ -135,36 +135,34 @@ export function createCantaroApiClient(
   authService: AccessTokenProvider,
   requestGuard?: ApiRequestGuard,
 ): CantaroApiClient {
-  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async function request<T>(path: string, init: RequestInit = {}, expectedBaseUrl?: string): Promise<T> {
     const settings = await settingsRepository.read();
+    if (expectedBaseUrl !== undefined && settings.baseUrl !== expectedBaseUrl) {
+      throw new ApiError('Cantaro server changed. Try again.', 409, true);
+    }
     let token = await authService.getAccessToken(settings.baseUrl);
     if (!token) throw new ApiError('Sign in to Cantaro first.', 401, false);
 
-    const send = (accessToken: string) => fetch(`${settings.baseUrl}${path}`, {
-      ...init,
-      headers: {
-        Accept: 'application/json',
-        ...init.headers,
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
-    let response: Response;
-    await requestGuard?.(path, settings.baseUrl, init);
-    try {
-      response = await send(token);
-    } catch {
-      throw new ApiError('Cantaro API could not be reached.', null, true);
-    }
+    const send = async (accessToken: string) => {
+      const allowedInit = await requestGuard?.(path, settings.baseUrl, init) ?? init;
+      try {
+        return await fetch(`${settings.baseUrl}${path}`, {
+          ...allowedInit,
+          headers: {
+            Accept: 'application/json',
+            ...allowedInit.headers,
+            Authorization: `Bearer ${accessToken}`,
+          },
+        });
+      } catch {
+        throw new ApiError('Cantaro API could not be reached.', null, true);
+      }
+    };
+
+    let response = await send(token);
     if (response.status === 401) {
       token = await authService.getAccessToken(settings.baseUrl, true);
-      if (token) {
-        await requestGuard?.(path, settings.baseUrl, init);
-        try {
-          response = await send(token);
-        } catch {
-          throw new ApiError('Cantaro API could not be reached.', null, true);
-        }
-      }
+      if (token) response = await send(token);
     }
     const payload = await responsePayload(response);
     if (!response.ok) {

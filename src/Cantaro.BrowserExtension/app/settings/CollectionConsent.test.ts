@@ -50,7 +50,7 @@ describe('collection consent disclosure', () => {
     expect(container.textContent).toContain('Improve the shared episode catalog');
     expect(container.textContent).toContain('YouTube lyrics');
     expect(container.textContent).toContain('Find lyrics on LRCLIB for YouTube songs in your library');
-    expect(container.textContent).toContain('Library lyrics send titles and artists to LRCLIB even with YouTube lyrics off');
+    expect(container.textContent).toContain('Library lyrics are loaded through your Cantaro server');
     expect(container.textContent).toContain('Watch and catalog data go to');
     expect(container.textContent).toContain('Turning a feature off stops new collection');
     expect(container.textContent).toContain('https://cantaro.example');
@@ -66,7 +66,6 @@ describe('collection consent disclosure', () => {
     { watchTracking: false, catalogCollection: true, musicLyrics: false },
     { watchTracking: true, catalogCollection: true, musicLyrics: false },
     { watchTracking: false, catalogCollection: false, musicLyrics: false },
-    { watchTracking: false, catalogCollection: false, musicLyrics: true },
   ])('saves the selected choices only after successful sign-in: %j', async choices => {
     let finishSignIn: (success: boolean) => void = () => {};
     const props = await render({
@@ -80,6 +79,16 @@ describe('collection consent disclosure', () => {
     // Authentication can rerender the form before its sign-in promise resolves.
     await render({ ...props, authenticated: true });
     await act(async () => finishSignIn(true));
+    expect(props.onSave).toHaveBeenCalledExactlyOnceWith(choices);
+  });
+
+  it('waits for a fresh click after sign-in before saving YouTube lyrics consent', async () => {
+    const choices = { watchTracking: false, catalogCollection: false, musicLyrics: true };
+    const props = await render({ choices });
+    await clickButton('Sign in to enable collection');
+    expect(props.onSave).not.toHaveBeenCalled();
+    await render({ ...props, authenticated: true });
+    await clickButton('Allow selected collection');
     expect(props.onSave).toHaveBeenCalledExactlyOnceWith(choices);
   });
 

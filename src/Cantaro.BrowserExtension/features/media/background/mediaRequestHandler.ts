@@ -1,41 +1,20 @@
 import { ApiError } from '../../../platform/api/apiError';
-import { backgroundCantaroApiClient } from '../../../platform/api/backgroundCantaroApiClient';
+import { backgroundCantaroApiClient, MediaConsentError } from '../../../platform/api/backgroundCantaroApiClient';
 import type { CantaroApiClient } from '../../../platform/api/cantaroApiClient';
 import { createExtensionLogger, type ExtensionLogger } from '../../../platform/diagnostics/logger';
-import { browserConsentService, type ConsentStatus } from '../../../platform/consent/consentService';
-import { browserSettingsRepository, type SettingsRepository } from '../../../platform/settings/settingsRepository';
 import {
   messageFailure,
   messageSuccess,
   type MessageResult,
 } from '../../../platform/messaging/messageResult';
 import type { MediaBackgroundRequest, MediaBackgroundResponse } from '../contracts/mediaMessages';
+import { isEpisodeTrackingPaused } from '../settings/episodeTrackingPreference';
 
 type SubmissionRequest = Exclude<MediaBackgroundRequest, { type: 'media.watch.resolve' }>;
 type ResolutionRequest = Extract<MediaBackgroundRequest, { type: 'media.watch.resolve' }>;
 
 export interface MediaRequestHandler {
   handle(request: MediaBackgroundRequest, tabId?: number): Promise<MessageResult<MediaBackgroundResponse>>;
-}
-
-export interface MediaConsentGate {
-  getStatus(baseUrl: string): Promise<ConsentStatus>;
-}
-
-function removeCatalogEvidence(
-  request: Extract<MediaBackgroundRequest, { type: 'media.watch.submit' }>,
-): Extract<MediaBackgroundRequest, { type: 'media.watch.submit' }> {
-  return {
-    ...request,
-    payload: {
-      ...request.payload,
-      nextEpisodeProviderId: undefined,
-      nextEpisodeUrl: undefined,
-      nextEpisodeTitle: undefined,
-      nextEpisodeNumber: undefined,
-      nextEpisodeReleaseTrack: undefined,
-    },
-  };
 }
 
 function failureMessage(error: unknown): string {
@@ -49,7 +28,8 @@ function failureResult(
   const apiError = error instanceof ApiError ? error : null;
   const code = apiError?.status === 401
     ? 'not_authenticated'
-    : apiError ? 'api_rejected' : 'unexpected';
+    : error instanceof MediaConsentError ? 'consent_required'
+      : apiError ? 'api_rejected' : 'unexpected';
   return messageFailure(
     request.correlationId,
     code,
@@ -76,6 +56,7 @@ async function handleSubmission(
   request: SubmissionRequest,
   apiClient: CantaroApiClient,
   logger: ExtensionLogger,
+  isTrackingPaused: () => Promise<boolean>,
 ): Promise<MessageResult<MediaBackgroundResponse>> {
   try {
     if (request.type === 'media.catalog.submit') {
@@ -84,6 +65,9 @@ async function handleSubmission(
       return messageSuccess(result, request.correlationId);
     }
 
+    if (await isTrackingPaused()) {
+      return messageFailure(request.correlationId, 'paused', 'Episode tracking is temporarily paused.');
+    }
     const result = await apiClient.submitWatch(request.payload);
     logSubmission(logger, request, result);
     return messageSuccess(result, request.correlationId);
@@ -113,38 +97,14 @@ async function handleResolution(
 export function createMediaRequestHandler(
   apiClient: CantaroApiClient,
   logger: ExtensionLogger,
-  consentGate: MediaConsentGate = browserConsentService,
-  settingsRepository: SettingsRepository = browserSettingsRepository,
+  isTrackingPaused = isEpisodeTrackingPaused,
 ): MediaRequestHandler {
   return {
     async handle(request, tabId) {
       const requestLogger = logger.child({ tabId, correlationId: request.correlationId });
-      try {
-        const settings = await settingsRepository.read();
-        const consent = await consentGate.getStatus(settings.baseUrl);
-        const permitted = consent.authenticated && (request.type === 'media.catalog.submit'
-          ? consent.catalogCollectionAllowed
-          : consent.watchTrackingAllowed);
-        if (!permitted) {
-          return messageFailure(
-            request.correlationId,
-            consent.authenticated ? 'consent_required' : 'not_authenticated',
-            consent.authenticated
-              ? 'Enable the corresponding Cantaro collection option before submitting website observations.'
-              : 'Sign in and enable Cantaro collection before submitting website observations.',
-          );
-        }
-        const effectiveRequest = request.type === 'media.watch.submit'
-          && !consent.catalogCollectionAllowed
-          ? removeCatalogEvidence(request)
-          : request;
-        return effectiveRequest.type === 'media.watch.resolve'
-          ? handleResolution(effectiveRequest, apiClient, requestLogger)
-          : handleSubmission(effectiveRequest, apiClient, requestLogger);
-      } catch (error) {
-        requestLogger.error('Media consent check failed', error);
-        return failureResult(request, error);
-      }
+      return request.type === 'media.watch.resolve'
+        ? handleResolution(request, apiClient, requestLogger)
+        : handleSubmission(request, apiClient, requestLogger, isTrackingPaused);
     },
   };
 }

@@ -12,7 +12,10 @@ describe('content preferences bridge', () => {
         : { [key]: { disabledUntil: '2999-01-01T00:00:00Z' } }),
     } } });
     const result = await handleContentPreferencesRequest({ type: 'content.preferences', correlationId: 'preferences' });
-    expect(result).toEqual({ ok: true, correlationId: 'preferences', value: { verboseLogging: true, trackingPaused: true } });
+    expect(result).toEqual({
+      ok: true, correlationId: 'preferences',
+      value: { verboseLogging: true, trackingPaused: true, trackingPausedUntil: '2999-01-01T00:00:00Z' },
+    });
   });
 
   it('reads through runtime messaging with no content storage access', async () => {

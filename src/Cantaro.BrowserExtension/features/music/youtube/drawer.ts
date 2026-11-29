@@ -1,6 +1,6 @@
 import { suggestedSongTitle } from './searchHints';
 import { createLyricsSearchForm, type LyricsSearch } from './drawerSearch';
-import { displayLyricsText, type LyricsCandidate, type LyricsResult } from '../../../app/music/musicLyrics';
+import { displayLyricsText, type LyricsCandidate, type LyricsResult } from '@cantaro/client-shared/music';
 import type { YouTubeLyricsResponse } from './youtubeLyrics';
 
 type LyricsView =

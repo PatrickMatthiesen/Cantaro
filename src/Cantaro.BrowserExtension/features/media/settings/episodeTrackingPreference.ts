@@ -17,13 +17,15 @@ export async function readEpisodeTrackingPause(): Promise<EpisodeTrackingPause> 
   return parsePause(stored[EPISODE_TRACKING_PAUSE_KEY]);
 }
 
-export async function isEpisodeTrackingPaused(now = new Date()): Promise<boolean> {
+export async function readActiveEpisodeTrackingPause(now = Date.now()): Promise<EpisodeTrackingPause> {
   const pause = await readEpisodeTrackingPause();
-  if (!pause.disabledUntil) return false;
-  const disabledUntil = new Date(pause.disabledUntil);
-  if (!Number.isNaN(disabledUntil.getTime()) && disabledUntil > now) return true;
+  if (!pause.disabledUntil || Date.parse(pause.disabledUntil) > now) return pause;
   await clearEpisodeTrackingPause();
-  return false;
+  return {};
+}
+
+export async function isEpisodeTrackingPaused(): Promise<boolean> {
+  return Boolean((await readActiveEpisodeTrackingPause()).disabledUntil);
 }
 
 export async function setEpisodeTrackingPause(

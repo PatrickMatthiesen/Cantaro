@@ -1,6 +1,6 @@
 import { parseHTML } from 'linkedom';
 import { describe, expect, it, vi } from 'vitest';
-import type { LyricsCandidate } from '../../../app/music/musicLyrics';
+import type { LyricsCandidate } from '@cantaro/client-shared/music';
 import { mountYouTubeLyricsDrawer } from './drawer';
 import type { YouTubeLyricsResponse } from './youtubeLyrics';
 

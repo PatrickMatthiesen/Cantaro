@@ -54,15 +54,12 @@ export default defineConfig({
     permissions: [
       'storage',
       'identity',
+      'scripting',
     ],
     host_permissions: [
       ...(defaultApiHostPermission ? [defaultApiHostPermission] : []),
-      'https://www.crunchyroll.com/*',
-      'https://www.youtube.com/*',
-      'https://music.youtube.com/*',
-      'https://lrclib.net/*',
     ],
-    optional_host_permissions: ['https://*/*'],
+    optional_host_permissions: ['https://*/*', 'https://www.youtube.com/*', 'https://music.youtube.com/*'],
     ...(browser === 'firefox' ? {
       browser_specific_settings: {
         gecko: {

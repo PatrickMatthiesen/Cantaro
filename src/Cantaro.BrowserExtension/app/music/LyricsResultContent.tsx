@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { displayLyricsText, type LyricsResult } from './musicLyrics';
+import { displayLyricsText, type LyricsResult } from '@cantaro/client-shared/music';
 
 export function LyricsResultContent({ result }: { result: LyricsResult }) {
   return <LyricsVersions key={result.candidates?.map(candidate => candidate.providerRecordId).join(',') ?? result.providerRecordId ?? result.state} result={result} />;

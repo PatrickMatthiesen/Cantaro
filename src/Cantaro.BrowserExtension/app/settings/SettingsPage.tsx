@@ -21,7 +21,6 @@ export function SettingsPage({ controller, onClose, collectionConsent }: Setting
       <header className="flex items-start justify-between gap-4 border-b border-border-subtle pb-4">
         <div>
           <h1 id="settings-title" className="text-xl font-bold text-content">Extension settings</h1>
-          <p className="mt-1 text-sm text-content-muted">Connection, page features, and diagnostics.</p>
         </div>
         <button
           type="button"
@@ -45,24 +44,19 @@ export function SettingsPage({ controller, onClose, collectionConsent }: Setting
 function ConnectionSettings({ controller }: { controller: SettingsController }) {
   return (
     <section className="space-y-4 py-5" aria-labelledby="connection-settings-title">
-      <div>
-        <h2 id="connection-settings-title" className="text-sm font-bold text-content">Cantaro connection</h2>
-        <p className="mt-1 text-xs leading-5 text-content-muted">The extension uses its own secure session instead of your website cookie.</p>
-      </div>
+      <h2 id="connection-settings-title" className="text-sm font-bold text-content">Cantaro connection</h2>
 
       <SessionRow controller={controller} />
 
-      <div className="grid grid-cols-2 gap-3">
-        <UrlField
-          id="baseUrl"
-          label="Base URL"
-          detail={`Self-hosted instances must use HTTPS. Build default: ${DEFAULT_BASE_URL}`}
-          placeholder={DEFAULT_BASE_URL}
-          value={controller.draft.baseUrl}
-          disabled={controller.loading}
-          onChange={(value) => controller.updateDraft('baseUrl', value)}
-        />
-      </div>
+      <UrlField
+        id="baseUrl"
+        label="Base URL"
+        detail="Self-hosted instances must use HTTPS."
+        placeholder={DEFAULT_BASE_URL}
+        value={controller.draft.baseUrl}
+        disabled={controller.loading}
+        onChange={(value) => controller.updateDraft('baseUrl', value)}
+      />
     </section>
   );
 }
@@ -111,7 +105,6 @@ function DiagnosticsSettings({ controller }: { controller: SettingsController })
       <h2 id="diagnostics-title" className="text-sm font-bold text-content">Diagnostics</h2>
       <SettingToggle
         label="Verbose logging"
-        detail="Log collector scans, extracted URLs, duplicate suppression, and delivery results. Warnings and errors remain enabled."
         checked={controller.draft.verboseLogging}
         disabled={controller.loading}
         onChange={(checked) => controller.updateDraft('verboseLogging', checked)}
@@ -124,9 +117,6 @@ function SettingsActions({ controller, onClose }: { controller: SettingsControll
   return (
     <footer className="flex flex-wrap items-center justify-between gap-3 py-4">
       <div>
-        <p className="text-xs text-content-muted">
-          {controller.hasUnsavedChanges ? 'You have unsaved changes.' : 'Settings are up to date.'}
-        </p>
         <a
           href="https://github.com/PatrickMatthiesen/Cantaro/blob/main/PRIVACY.md"
           target="_blank"
@@ -170,19 +160,15 @@ function UrlField({ id, label, detail, value, placeholder, disabled, onChange }:
   );
 }
 
-function SettingToggle({ label, detail, checked, disabled, onChange }: {
+function SettingToggle({ label, checked, disabled, onChange }: {
   label: string;
-  detail: string;
   checked: boolean;
   disabled: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
     <label className="mt-3 flex cursor-pointer items-start justify-between gap-4 border-t border-border-subtle py-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus">
-      <span>
-        <span className="block text-sm font-semibold text-content">{label}</span>
-        <span className="mt-1 block max-w-xl text-xs leading-5 text-content-muted">{detail}</span>
-      </span>
+      <span className="text-sm font-semibold text-content">{label}</span>
       <span className="relative mt-0.5 inline-flex shrink-0 items-center">
         <input
           type="checkbox"

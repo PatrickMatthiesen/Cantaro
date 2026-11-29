@@ -1,29 +1,75 @@
 import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
+import { useEffect, useState, type ReactNode } from 'react';
+import { openCantaroPage } from '../shell/openCantaroPage';
+import { loadCanonicalSong } from './musicService';
 import { SongLyrics } from './SongLyrics';
 import { SongSection } from './SongSection';
+import type { UpdateLibrarySong } from './useMusicLibraryState';
 import {
   type PlaylistController,
   type PlaylistMembership,
   usePlaylistController,
 } from './usePlaylistController';
 
-export function SongDetail({ song, playlists, onBack }: {
+export function SongDetail({ song, playlists, librarySongs, onSelectSong, onUpdateSong, onBack }: {
   song: MusicLibrarySong;
   playlists: MusicLibraryResponse['playlists'];
+  librarySongs: MusicLibrarySong[];
+  onSelectSong: (song: MusicLibrarySong) => void;
+  onUpdateSong: UpdateLibrarySong;
   onBack: () => void;
 }) {
-  const controller = usePlaylistController(song, playlists);
+  useSongDetails(song, onUpdateSong);
+  const [openError, setOpenError] = useState(false);
+  const controller = usePlaylistController(song, playlists, onUpdateSong);
+  const openPage = (path: string) => {
+    setOpenError(false);
+    void openCantaroPage(path).catch(() => setOpenError(true));
+  };
 
   return (
     <article className="p-1">
       <button type="button" onClick={onBack} className="min-h-9 px-2 text-xs font-bold text-content-muted hover:bg-surface-hover hover:text-content">← Back to music</button>
       <SongSummary song={song} />
       <PlatformLinks song={song} />
-      <SongLyrics song={song} />
+      <SongLyrics songId={song.id} />
+      <RelatedRecordings song={song} onSelect={(id) => {
+        const related = librarySongs.find(candidate => candidate.id === id);
+        if (related) onSelectSong(related);
+        else openPage(songPath(id));
+      }} />
       <Identifiers song={song} />
-      <YouTubeVersion controller={controller} />
+      <MatchStatus song={song} onOpen={openPage} />
+      {openError ? <p role="alert" className="px-3 text-xs text-content-muted">Could not open Cantaro.</p> : null}
       <Playlists controller={controller} />
     </article>
+  );
+}
+
+function useSongDetails(librarySong: MusicLibrarySong, updateSong: UpdateLibrarySong) {
+  const [initialSong] = useState(librarySong);
+  useEffect(() => {
+    if (!initialSong.id.startsWith('track:')) return;
+    let active = true;
+    void loadCanonicalSong(initialSong.id.slice(6)).then(song => {
+      // A playlist edit may have updated the library while the details loaded.
+      if (active) updateSong(initialSong.id, current => current === initialSong ? song : current);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [initialSong, updateSong]);
+}
+
+function MatchStatus({ song, onOpen }: { song: MusicLibrarySong; onOpen: (path: string) => void }) {
+  const canonical = song.id.startsWith('track:');
+  return (
+    <SongSection title="Match status">
+      <p className="text-xs capitalize text-content-muted">
+        {canonical ? 'Canonical recording' : song.matchStatus?.replace(/[-_]/g, ' ') || 'Needs matching'}
+      </p>
+      <button type="button" className={songActionClass} onClick={() => onOpen(canonical ? songPath(song.id) : '/music/matching')}>
+        {canonical ? 'Open song in Cantaro' : 'Review match in Cantaro'}
+      </button>
+    </SongSection>
   );
 }
 
@@ -32,18 +78,48 @@ function SongSummary({ song }: { song: MusicLibrarySong }) {
     ? ` · ${Math.floor(song.durationSeconds / 60)}:${String(song.durationSeconds % 60).padStart(2, '0')}`
     : '';
   return (
-    <div className="relative isolate mt-1 overflow-hidden border-y border-border-subtle bg-surface-subtle px-3 py-4">
-      {song.thumbnailUrl ? <img src={song.thumbnailUrl} alt="" className="absolute inset-0 -z-20 size-full scale-110 object-cover opacity-15 blur-xl" /> : null}
-      <div className="absolute inset-0 -z-10 bg-linear-to-r from-canvas via-canvas/90 to-canvas/60" aria-hidden />
-      <div className="flex gap-3">
-        {song.thumbnailUrl ? <img src={song.thumbnailUrl} alt="" className="size-20 object-cover" /> : <div className="size-20 bg-surface" />}
-        <div className="min-w-0">
+    <SongHero artworkUrl={song.thumbnailUrl} credits={song.artistCredits}>
+      <div className="min-w-0">
         <h1 className="text-lg font-bold text-content">{song.title}</h1>
         <p className="text-sm text-content-muted">{song.artist || 'Unknown artist'}</p>
         <p className="mt-1 text-xs text-content-muted">{song.albums.join(', ') || 'No album'}{duration}</p>
-        </div>
+        {song.versionLabels?.length ? <p className="mt-1 text-xs text-content-muted">{song.versionLabels.join(' · ')}</p> : null}
       </div>
+    </SongHero>
+  );
+}
+
+function SongHero({ artworkUrl, credits, children }: {
+  artworkUrl?: string;
+  credits: MusicLibrarySong['artistCredits'];
+  children: ReactNode;
+}) {
+  const [failedArtwork, setFailedArtwork] = useState<string>();
+  const artwork = artworkUrl !== failedArtwork ? artworkUrl : undefined;
+  return (
+    <div className="relative isolate mt-1 overflow-hidden border-y border-border-subtle bg-surface-subtle px-3 py-4">
+      {artwork ? <img src={artwork} alt="" className="absolute inset-0 -z-20 size-full scale-110 object-cover opacity-15 blur-xl" /> : null}
+      <div className="absolute inset-0 -z-10 bg-linear-to-r from-canvas via-canvas/90 to-canvas/60" aria-hidden />
+      <div className="flex gap-3">
+        {artwork ? <img src={artwork} alt="" onError={() => setFailedArtwork(artwork)} className="size-20 shrink-0 object-cover" />
+          : <div aria-hidden className="size-20 shrink-0 bg-surface" />}
+        {children}
+      </div>
+      <ArtistCredits credits={credits} />
     </div>
+  );
+}
+
+function ArtistCredits({ credits }: { credits: MusicLibrarySong['artistCredits'] }) {
+  if (!credits.length) return null;
+  const ordered = [...credits].sort((left, right) => left.position - right.position);
+  return (
+    <dl className="mt-3 space-y-1 text-xs text-content-muted">
+      {ordered.map(credit => <div key={`${credit.position}-${credit.role}-${credit.name}`} className="flex gap-2">
+        <dt className="capitalize">{credit.role}</dt>
+        <dd>{credit.creditedName || credit.name}</dd>
+      </div>)}
+    </dl>
   );
 }
 
@@ -75,18 +151,26 @@ function Identifiers({ song }: { song: MusicLibrarySong }) {
   );
 }
 
-function YouTubeVersion({ controller }: { controller: PlaylistController }) {
-  if (controller.youtubeIds.length <= 1) return null;
+const songActionClass = 'min-h-9 text-left text-xs font-bold text-personal-accent-strong hover:underline focus-visible:outline-2 focus-visible:outline-focus';
+
+function songPath(id: string) {
+  return `/music/songs/${encodeURIComponent(id)}`;
+}
+
+function RelatedRecordings({ song, onSelect }: { song: MusicLibrarySong; onSelect: (id: string) => void }) {
+  if (!song.relatedRecordings?.length) return null;
   return (
-    <SongSection title="YouTube version">
-      <select
-        value={controller.selectedYouTubeId}
-        onChange={(event) => controller.setSelectedYouTubeId(event.target.value)}
-        className="min-h-10 w-full border border-border-strong bg-surface px-2 text-xs text-content"
-      >
-        <option value="">Choose a version to sync…</option>
-        {controller.youtubeIds.map((id) => <option key={id} value={id}>{id}</option>)}
-      </select>
+    <SongSection title="Related recordings">
+      <ul className="divide-y divide-border-subtle">
+        {song.relatedRecordings.map(recording => (
+          <li key={recording.id}>
+            <button type="button" className={songActionClass} onClick={() => onSelect(recording.id)}>{recording.title}</button>
+            <p className="pb-2 text-xs text-content-muted">
+              {[recording.artist, ...recording.versionLabels, ...recording.relationshipLabels].filter(Boolean).join(' · ')}
+            </p>
+          </li>
+        ))}
+      </ul>
     </SongSection>
   );
 }
@@ -103,19 +187,14 @@ function Playlists({ controller }: { controller: PlaylistController }) {
 }
 
 function PlaylistHeader({ controller }: { controller: PlaylistController }) {
-  const canAdd = Boolean(controller.trackId && controller.availablePlaylists.length);
+  if (!controller.trackId || controller.availablePlaylists.length === 0) return null;
   return (
-    <div className="mb-2 flex items-center justify-between gap-3">
-      <p className="text-xs text-content-muted">Tracked playlist memberships</p>
-      {canAdd ? (
-        <button
-          type="button"
-          onClick={() => controller.setShowPicker((value) => !value)}
-          className="flex size-8 items-center justify-center border border-border-strong bg-surface text-lg font-bold text-personal-accent-strong hover:bg-surface-hover"
-          aria-label="Add to another playlist"
-        >+</button>
-      ) : null}
-    </div>
+    <button
+      type="button"
+      onClick={() => controller.setShowPicker((value) => !value)}
+      className="mb-2 flex size-8 items-center justify-center border border-border-strong bg-surface text-lg font-bold text-personal-accent-strong hover:bg-surface-hover"
+      aria-label="Add to another playlist"
+    >+</button>
   );
 }
 

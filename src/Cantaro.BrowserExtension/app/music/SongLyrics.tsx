@@ -1,6 +1,5 @@
-import type { MusicLibrarySong } from '@cantaro/client-shared/music';
 import { useEffect, useRef, useState } from 'react';
-import type { LyricsResult } from './musicLyrics';
+import type { LyricsResult } from '@cantaro/client-shared/music';
 import { LyricsResultContent } from './LyricsResultContent';
 import { loadSongLyrics } from './musicService';
 import { SongSection } from './SongSection';
@@ -8,10 +7,9 @@ import { SongSection } from './SongSection';
 type LyricsView =
   | { kind: 'loading' }
   | { kind: 'ready'; result: LyricsResult }
-  | { kind: 'error'; message: string }
-  | { kind: 'unavailable'; message: string };
+  | { kind: 'error'; message: string };
 
-export function SongLyrics({ song }: { song: MusicLibrarySong }) {
+export function SongLyrics({ songId }: { songId: string }) {
   const [view, setView] = useState<LyricsView>({ kind: 'loading' });
   const requestId = useRef(0);
 
@@ -19,16 +17,16 @@ export function SongLyrics({ song }: { song: MusicLibrarySong }) {
     const currentRequest = ++requestId.current;
     const controller = new AbortController();
     setView({ kind: 'loading' });
-    void loadSongLyrics(song, controller.signal)
+    void loadSongLyrics(songId, controller.signal)
       .then((result) => {
-        if (requestId.current === currentRequest) setView({ kind: 'ready', result });
+        if (!controller.signal.aborted && requestId.current === currentRequest) setView({ kind: 'ready', result });
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || requestId.current !== currentRequest) return;
         setView({ kind: 'error', message: error instanceof Error ? error.message : 'The lyrics provider could not be reached.' });
       });
     return () => controller.abort();
-  }, [song]);
+  }, [songId]);
 
   return <SongSection title="Lyrics"><LyricsContent view={view} /></SongSection>;
 }

@@ -120,3 +120,56 @@ test('release tags are created once and never moved to a different commit', () =
   expect(conflicting.stdout).toContain('refusing to move');
   expect(remoteTag()).toBe(first);
 });
+
+describe('release manifest validation', () => {
+  const validation = workflow.jobs['build-extension'].steps.find(step => step.name === 'Validate generated extension packages')!;
+  const manifestCheck = validation.run!.match(/node <<'NODE'\n([\s\S]+?)\nNODE/)?.[1];
+  if (!manifestCheck) throw new Error('Could not find the workflow manifest validation');
+
+  const manifest = {
+    version: '9.8.7',
+    permissions: ['storage', 'identity', 'scripting'],
+    host_permissions: ['https://cantaro.test/*'],
+    optional_host_permissions: ['https://*/*', 'https://www.youtube.com/*', 'https://music.youtube.com/*'],
+    content_scripts: [{
+      js: ['content-scripts/crunchyroll.js'],
+      matches: ['https://www.crunchyroll.com/*'],
+    }],
+  };
+
+  function validate(overrides: Partial<typeof manifest> = {}) {
+    const directory = fixture();
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ version: manifest.version }));
+    writeFileSync(join(directory, 'chrome.json'), JSON.stringify(manifest));
+    writeFileSync(join(directory, 'firefox.json'), JSON.stringify({ ...manifest, ...overrides }));
+    return run(['node', '-e', manifestCheck!], directory, {
+      EXPECTED_BASE_URL: 'https://cantaro.test',
+      EXPECTED_VERSION: manifest.version,
+      CHROME_MANIFEST: 'chrome.json',
+      FIREFOX_MANIFEST: 'firefox.json',
+    });
+  }
+
+  test('accepts opt-in YouTube origins and static Crunchyroll injection', () => {
+    expect(validate().code).toBe(0);
+  });
+
+  test.each(['https://www.youtube.com/*', 'https://www.crunchyroll.com/*', 'https://lrclib.net/*'])(
+    'rejects install-time host access to %s', origin => {
+      const result = validate({ host_permissions: [...manifest.host_permissions, origin] });
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain('must grant only the production host');
+    },
+  );
+
+  test('rejects static YouTube injection', () => {
+    const result = validate({
+      content_scripts: [...manifest.content_scripts, {
+        js: ['content-scripts/youtube-lyrics.js'],
+        matches: ['https://www.youtube.com/*'],
+      }],
+    });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain('must register only the Crunchyroll script statically');
+  });
+});

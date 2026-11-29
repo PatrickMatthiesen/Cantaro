@@ -1,13 +1,15 @@
-import type { MusicLibrarySong } from '@cantaro/client-shared/music';
 import { useMemo, useState } from 'react';
 import { useMusicLibraryState } from './useMusicLibraryState';
 
-type MusicRoute = { kind: 'home' } | { kind: 'song'; song: MusicLibrarySong };
+type MusicRoute = { kind: 'home' } | { kind: 'song'; songId: string };
 
 export function useMusicPage() {
   const [route, setRoute] = useState<MusicRoute>({ kind: 'home' });
   const [query, setQuery] = useState('');
   const libraryState = useMusicLibraryState();
+  const selectedSong = route.kind === 'song'
+    ? libraryState.library?.songs.find(song => song.id === route.songId)
+    : undefined;
   const results = useMemo(() => {
     const term = query.trim().toLowerCase();
     if (!libraryState.library) return [];
@@ -17,7 +19,7 @@ export function useMusicPage() {
 
   return {
     ...libraryState,
-    route,
+    selectedSong,
     setRoute,
     query,
     setQuery,

@@ -2,9 +2,10 @@ import {
   MediaEntryDetailPage,
   MediaLibraryPage,
   mediaProviderPanelId,
+  mediaApi,
 } from '@cantaro/client-shared/media';
-import { startTransition, useState } from 'react';
-import type { ActiveTabContextState } from '../shell/extensionAppTypes';
+import { startTransition, useEffect, useState } from 'react';
+import { cantaroApiClient } from '../../platform/api/cantaroApiClient';
 import { openCantaroPage } from '../shell/openCantaroPage';
 import { EpisodeTrackingControls } from './EpisodeTrackingControls';
 import { MediaSetup } from './MediaSetup';
@@ -17,7 +18,7 @@ interface MediaPageProps {
   watchCollectionAllowed: boolean;
   isSigningIn: boolean;
   disabledWatchProviders: readonly string[];
-  activeTabContext: ActiveTabContextState;
+  preferredMediaReleaseTrack?: string;
   onSignIn: () => Promise<boolean>;
   onOpenSettings: () => void;
   onNotice: (message: string, tone: 'success' | 'error') => void;
@@ -27,6 +28,21 @@ const suppressEmbeddedHeading = () => undefined;
 
 export function MediaPage(props: MediaPageProps) {
   const [route, setRoute] = useState<MediaRoute>({ kind: 'library' });
+  const [pendingReview, setPendingReview] = useState(0);
+  const [aioStreamsInstanceUrl, setAioStreamsInstanceUrl] = useState<string>();
+  useEffect(() => {
+    if (!props.configured) return;
+    const controller = new AbortController();
+    void mediaApi.getObservationSummary().then(summary => {
+      if (!controller.signal.aborted) setPendingReview(summary.totalUnresolved);
+    }).catch(() => undefined);
+    void cantaroApiClient.request<{ playbackInstanceUrl?: string | null }>(
+      '/api/media/aiostreams-pairing', { signal: controller.signal },
+    ).then(pairing => {
+      if (!controller.signal.aborted) setAioStreamsInstanceUrl(pairing.playbackInstanceUrl ?? undefined);
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [props.configured]);
   const tracking = useEpisodeTracking((message) => props.onNotice(message, 'success'));
 
   if (!props.configured) {
@@ -50,6 +66,11 @@ export function MediaPage(props: MediaPageProps) {
         className="border-b border-border-subtle px-5 py-3 text-left text-sm text-content-muted hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus">
         Watch tracking is off. Manage website collection in settings.
       </button>}
+      {pendingReview > 0 ? <button type="button"
+        onClick={() => void openCantaroPage('/media/review').catch(() => props.onNotice('Could not open media review.', 'error'))}
+        className="border-b border-border-subtle px-5 py-3 text-left text-sm font-semibold hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus">
+        Review pending observations ({pendingReview})
+      </button> : null}
       <div className="min-h-0 flex-1 pb-3">
         {route.kind === 'library' ? (
           <MediaLibraryPage
@@ -68,6 +89,8 @@ export function MediaPage(props: MediaPageProps) {
             mediaTitleId={route.id}
             embedded
             disabledWatchProviders={props.disabledWatchProviders}
+            preferredMediaReleaseTrack={props.preferredMediaReleaseTrack}
+            aioStreamsInstanceUrl={aioStreamsInstanceUrl}
             onNavigateBack={() => startTransition(() => setRoute({ kind: 'library' }))}
             onNavigateTitle={(id) => startTransition(() => setRoute({ kind: 'title', id }))}
           />

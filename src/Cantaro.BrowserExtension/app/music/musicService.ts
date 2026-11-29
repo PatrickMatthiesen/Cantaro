@@ -1,17 +1,5 @@
-import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
+import type { LyricsResult, MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
 import { cantaroApiClient } from '../../platform/api/cantaroApiClient';
-import type { LyricsResult } from './musicLyrics';
-
-import { getLocalLyrics } from '../../features/music/musicLyricsProvider';
-
-export { openCantaroPage } from '../shell/openCantaroPage';
-
-function playlistMutationQuery(youtubeVideoId?: string, entryId?: string) {
-  const query = new URLSearchParams();
-  if (youtubeVideoId) query.set('youtubeVideoId', youtubeVideoId);
-  if (entryId) query.set('entryId', entryId);
-  return query.size > 0 ? `?${query.toString()}` : '';
-}
 
 export async function loadMusicLibrary(): Promise<MusicLibraryResponse> {
   return cantaroApiClient.request('/api/music/library');
@@ -21,18 +9,20 @@ export async function loadCanonicalSong(trackId: string): Promise<MusicLibrarySo
   return cantaroApiClient.request(`/api/music/library/songs/${encodeURIComponent(trackId)}`);
 }
 
-export async function addSongToPlaylist(trackId: string, playlistId: string, youtubeVideoId?: string) {
-  await cantaroApiClient.request(`/api/music/library/playlists/${encodeURIComponent(playlistId)}/songs/${encodeURIComponent(trackId)}${playlistMutationQuery(youtubeVideoId)}`, {
+export async function addSongToPlaylist(trackId: string, playlistId: string) {
+  await cantaroApiClient.request(`/api/music/library/playlists/${encodeURIComponent(playlistId)}/songs/${encodeURIComponent(trackId)}`, {
     method: 'POST',
   });
 }
 
-export async function removeSongFromPlaylist(trackId: string, playlistId: string, youtubeVideoId?: string, entryId?: string) {
-  await cantaroApiClient.request(`/api/music/library/playlists/${encodeURIComponent(playlistId)}/songs/${encodeURIComponent(trackId)}${playlistMutationQuery(youtubeVideoId, entryId)}`, {
+export async function removeSongFromPlaylist(trackId: string, playlistId: string, entryId?: string) {
+  const query = entryId ? `?entryId=${encodeURIComponent(entryId)}` : '';
+  await cantaroApiClient.request(`/api/music/library/playlists/${encodeURIComponent(playlistId)}/songs/${encodeURIComponent(trackId)}${query}`, {
     method: 'DELETE',
   });
 }
 
-export async function loadSongLyrics(song: MusicLibrarySong, signal?: AbortSignal): Promise<LyricsResult> {
-  return getLocalLyrics(song, signal);
+export async function loadSongLyrics(songId: string, signal?: AbortSignal): Promise<LyricsResult> {
+  const lookupId = songId.startsWith('track:') ? songId.slice(6) : songId;
+  return cantaroApiClient.request(`/api/music/tracks/${encodeURIComponent(lookupId)}/lyrics`, { signal });
 }

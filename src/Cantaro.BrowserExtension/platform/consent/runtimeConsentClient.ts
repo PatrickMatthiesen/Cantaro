@@ -1,3 +1,8 @@
+import {
+  hasYouTubeLyricsPermission,
+  removeYouTubeLyricsPermission,
+  requestYouTubeLyricsPermission,
+} from '../../features/music/youtube/youtubeLyricsPermission';
 import type {
   ConsentBackgroundRequest,
   ConsentBackgroundResponse,
@@ -6,6 +11,7 @@ import { isConsentChangedMessage, type ConsentChangedMessage } from '../messagin
 import { createCorrelationId, type MessageResult } from '../messaging/messageResult';
 import type { ConsentChoices } from './consentRepository';
 import type { ConsentStatus } from './consentService';
+import { recordPendingConsentSave } from './pendingConsentSave';
 
 interface ContentConsentStatus {
   authenticated: boolean;
@@ -48,10 +54,26 @@ export function getRuntimeConsentStatus(baseUrl?: string): Promise<ConsentStatus
   });
 }
 
-export function saveRuntimeConsent(baseUrl: string, choices: ConsentChoices): Promise<ConsentStatus> {
-  return sendConsentRequest({
-    type: 'consent.save', correlationId: createCorrelationId(), payload: { baseUrl, ...choices },
-  });
+export async function saveRuntimeConsent(baseUrl: string, choices: ConsentChoices): Promise<ConsentStatus> {
+  let newlyGranted = false;
+  if (choices.musicLyrics) {
+    // Start the permission check first, without awaiting it before the Firefox user gesture is used.
+    const alreadyGrantedPromise = hasYouTubeLyricsPermission();
+    const requestPromise = requestYouTubeLyricsPermission();
+    // Chrome closes the toolbar popup when showing the native permission dialog,
+    // so persist the pending choices in session storage for permissions.onAdded to finish.
+    void recordPendingConsentSave(baseUrl, choices);
+    const [alreadyGranted] = await Promise.all([alreadyGrantedPromise, requestPromise]);
+    newlyGranted = !alreadyGranted;
+  }
+  try {
+    return await sendConsentRequest({
+      type: 'consent.save', correlationId: createCorrelationId(), payload: { baseUrl, ...choices },
+    });
+  } catch (error) {
+    if (newlyGranted) await removeYouTubeLyricsPermission().catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function revokeRuntimeConsent(baseUrl: string): Promise<void> {
@@ -101,12 +123,4 @@ export function watchContentConsentStatus(
   listener: (status: ContentConsentStatus) => void,
 ): () => void {
   return subscribeRuntimeConsent(status => listener(toContentStatus(status)));
-}
-
-export function contentCollectionConsent(purpose: 'watch' | 'catalog') {
-  const isAllowed = (status: ContentConsentStatus) => status.authenticated && status[purpose];
-  return {
-    read: () => readContentConsentStatus().then(isAllowed),
-    watch: (listener: (allowed: boolean) => void) => watchContentConsentStatus(status => listener(isAllowed(status))),
-  };
 }

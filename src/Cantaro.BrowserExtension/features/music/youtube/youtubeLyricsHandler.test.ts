@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { MusicLibrarySong } from '@cantaro/client-shared/music';
 import { createYouTubeLyricsHandler } from './youtubeLyricsHandler';
 import type { YouTubeLyricsRequest } from './youtubeLyrics';
-import type { LyricsResult } from '../../../app/music/musicLyrics';
+import type { LyricsResult } from '@cantaro/client-shared/music';
 
 const request: YouTubeLyricsRequest = { type: 'music.youtube.lyrics', correlationId: 'test', payload: { videoId: 'qmSiJxEOVGs' } };
 const sender = { tab: { id: 1 }, frameId: 0, url: 'https://www.youtube.com/watch?v=qmSiJxEOVGs' } as Browser.runtime.MessageSender;
@@ -10,7 +10,7 @@ const song = { id: 'track:known-track', title: 'Known song', artist: 'Known arti
 
 function setup(songs = [song]) {
   const lyrics: LyricsResult = { state: 'available', matchStatus: 'fallback', plainLyrics: 'Synthetic words', provider: 'lrclib', attribution: 'LRCLIB' };
-  const api = { request: vi.fn().mockResolvedValueOnce({ songs }) };
+  const api = { request: vi.fn().mockResolvedValue({ songs }) };
   const consent = vi.fn(async () => 'https://cantaro.test');
   const fetchLyrics = vi.fn(async () => lyrics);
   const getTab = vi.fn(async (_id: number): Promise<{ url?: string }> => ({ url: sender.url }));
@@ -18,10 +18,41 @@ function setup(songs = [song]) {
 }
 
 describe('YouTube lyrics background boundary', () => {
+  it('shares one library download across navigations and invalidates it on session or origin changes', async () => {
+    const { api, handler, consent } = setup();
+    await Promise.all([handler(request, sender), handler(request, sender)]);
+    await handler(request, sender);
+    expect(api.request).toHaveBeenCalledOnce();
+
+    handler.clearLibraryCache();
+    await handler(request, sender);
+    expect(api.request).toHaveBeenCalledTimes(2);
+
+    consent.mockResolvedValue('https://other.test');
+    await handler(request, sender);
+    expect(api.request).toHaveBeenCalledTimes(3);
+  });
+
+  it('reuses the library index during playback and refreshes it after ten minutes', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      const { api, handler } = setup();
+      await handler(request, sender);
+      now.mockReturnValue(5 * 60_000);
+      await handler(request, sender);
+      expect(api.request).toHaveBeenCalledOnce();
+      now.mockReturnValue(10 * 60_000);
+      await handler(request, sender);
+      expect(api.request).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('returns only the exact identified song and its lyrics', async () => {
     const { api, handler, fetchLyrics, lyrics } = setup();
     expect(await handler(request, sender)).toEqual({ ok: true, correlationId: 'test', value: { song: { id: song.id, title: song.title, artist: song.artist }, lyrics } });
-    expect(api.request.mock.calls).toEqual([['/api/music/library']]);
+    expect(api.request).toHaveBeenCalledWith('/api/music/library', undefined, 'https://cantaro.test');
     expect(fetchLyrics).toHaveBeenCalledWith(song);
   });
 
