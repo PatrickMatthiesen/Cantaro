@@ -14,4 +14,14 @@ node_modules
 **/*.log
 codex-build
 aspire-output-codex-check
-src/Cantaro.AppHost/aspire-output
+/aspire-output
+/benchmarks
+/docs
+/scripts
+/tests
+/src/Cantaro.Api
+/src/Cantaro.AppHost
+/src/Cantaro.MigrationService
+/src/Cantaro.ServiceDefaults
+/src/Cantaro.BrowserExtension/*
+!/src/Cantaro.BrowserExtension/package.json
