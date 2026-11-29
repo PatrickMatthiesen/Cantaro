@@ -47,11 +47,13 @@ public class MediaLinkResult
 
 public class MediaLibraryLinkService(
     ApplicationDbContext dbContext,
-    ILogger<MediaLibraryLinkService> logger)
+    ILogger<MediaLibraryLinkService> logger,
+    MediaProviderLinkMutationTracker? linkMutationTracker = null)
 {
     private const string AniListProvider = "anilist";
     private readonly ApplicationDbContext _dbContext = dbContext;
     private readonly ILogger<MediaLibraryLinkService> _logger = logger;
+    private readonly MediaProviderLinkMutationTracker? _linkMutationTracker = linkMutationTracker;
 
     public async Task<MediaLinkResult> LinkProviderAsync(
         int userId,
@@ -62,6 +64,7 @@ public class MediaLibraryLinkService(
         CancellationToken cancellationToken)
     {
         var normalizedProvider = providerId.Trim().ToLowerInvariant();
+        var normalizedProviderMediaId = providerMediaId.Trim();
         var options = (DbContextOptions<ApplicationDbContext>)_dbContext.GetService<IDbContextOptions>();
         for (var attempt = 0; ; attempt++)
         {
@@ -69,7 +72,7 @@ public class MediaLibraryLinkService(
             try
             {
                 Task<MediaLinkResult> LinkAsync() => LinkProviderCoreAsync(db, userId, mediaTitleId,
-                    normalizedProvider, providerMediaId, confirmReplacement, cancellationToken);
+                    normalizedProvider, normalizedProviderMediaId, confirmReplacement, cancellationToken);
                 return await (normalizedProvider == AniListProvider
                     ? MediaProviderSeasonMappingService.WithWriteAsync(db, LinkAsync, cancellationToken)
                     : LinkAsync());
@@ -121,6 +124,7 @@ public class MediaLibraryLinkService(
             return MediaLinkResult.AlreadyLinked();
         }
 
+        string? removedAniListExternalId = null;
         var currentLink = await db.MediaProviderLinks
             .FirstOrDefaultAsync(
                 link => link.MediaTitleId == mediaTitleId && link.Provider == normalizedProvider,
@@ -142,6 +146,7 @@ public class MediaLibraryLinkService(
 
             if (normalizedProvider == AniListProvider)
             {
+                removedAniListExternalId = currentLink.ExternalId;
                 await InvalidateAniListRelationsAsync(db, currentLink, cancellationToken);
                 currentLink.ExternalUrl = null;
             }
@@ -169,6 +174,11 @@ public class MediaLibraryLinkService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        if (removedAniListExternalId is not null)
+        {
+            _linkMutationTracker?.RecordRemoval(normalizedProvider, removedAniListExternalId);
+        }
+
         _logger.LogInformation(
             "User {UserId} linked MediaTitle {TitleId} to {Provider}/{ExternalId}.",
             userId,
@@ -178,27 +188,30 @@ public class MediaLibraryLinkService(
         return MediaLinkResult.Success();
     }
 
-    public Task<MediaLinkResult> UnlinkProviderAsync(
+    public async Task<MediaLinkResult> UnlinkProviderAsync(
         int userId,
         Guid mediaTitleId,
         string providerId,
         CancellationToken cancellationToken)
     {
         var normalizedProvider = providerId.Trim().ToLowerInvariant();
+        var options = (DbContextOptions<ApplicationDbContext>)_dbContext.GetService<IDbContextOptions>();
+        await using var db = new ApplicationDbContext(options);
         Task<MediaLinkResult> UnlinkAsync() =>
-            UnlinkProviderCoreAsync(userId, mediaTitleId, normalizedProvider, cancellationToken);
-        return normalizedProvider == AniListProvider
-            ? MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, UnlinkAsync, cancellationToken)
-            : UnlinkAsync();
+            UnlinkProviderCoreAsync(db, userId, mediaTitleId, normalizedProvider, cancellationToken);
+        return await (normalizedProvider == AniListProvider
+            ? MediaProviderSeasonMappingService.WithWriteAsync(db, UnlinkAsync, cancellationToken)
+            : UnlinkAsync());
     }
 
     private async Task<MediaLinkResult> UnlinkProviderCoreAsync(
+        ApplicationDbContext db,
         int userId,
         Guid mediaTitleId,
         string normalizedProvider,
         CancellationToken cancellationToken)
     {
-        var canEdit = await _dbContext.MediaLibraryEntries
+        var canEdit = await db.MediaLibraryEntries
             .AsNoTracking()
             .AnyAsync(entry => entry.UserId == userId && entry.MediaTitleId == mediaTitleId, cancellationToken);
         if (!canEdit)
@@ -206,7 +219,7 @@ public class MediaLibraryLinkService(
             return MediaLinkResult.EntryNotFound();
         }
 
-        var link = await _dbContext.MediaProviderLinks
+        var link = await db.MediaProviderLinks
             .FirstOrDefaultAsync(
                 item => item.MediaTitleId == mediaTitleId && item.Provider == normalizedProvider,
                 cancellationToken);
@@ -215,7 +228,7 @@ public class MediaLibraryLinkService(
             return MediaLinkResult.ProviderLinkNotFound();
         }
 
-        var isBound = await _dbContext.MediaLibraryProviderBindings
+        var isBound = await db.MediaLibraryProviderBindings
             .AsNoTracking()
             .AnyAsync(binding => binding.MediaProviderLinkId == link.Id, cancellationToken);
         if (isBound)
@@ -225,11 +238,16 @@ public class MediaLibraryLinkService(
 
         if (normalizedProvider == AniListProvider)
         {
-            await InvalidateAniListRelationsAsync(_dbContext, link, cancellationToken);
+            await InvalidateAniListRelationsAsync(db, link, cancellationToken);
         }
 
-        _dbContext.MediaProviderLinks.Remove(link);
-        await _dbContext.SaveChangesAsync(cancellationToken);
+        db.MediaProviderLinks.Remove(link);
+        await db.SaveChangesAsync(cancellationToken);
+        if (normalizedProvider == AniListProvider)
+        {
+            _linkMutationTracker?.RecordRemoval(normalizedProvider, link.ExternalId);
+        }
+
         _logger.LogInformation(
             "User {UserId} unlinked MediaTitle {TitleId} from provider {Provider}.",
             userId,

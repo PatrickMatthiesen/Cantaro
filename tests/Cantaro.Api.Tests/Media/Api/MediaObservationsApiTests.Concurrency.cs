@@ -787,6 +787,102 @@ public partial class MediaObservationsApiTests
             Assert.True(checkedRetention);
         });
 
+    [PostgresFact]
+    public async Task Submit_RetriesKnownTitleSynonymRefreshOnConcurrentTitleUpdate()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var baseOptions = (DbContextOptions<ApplicationDbContext>)schema.Db.GetService<IDbContextOptions>();
+        var title = CreateReviewTitle("Frieren");
+        title.Synonyms = ["Initial Alias"];
+        schema.Db.AddRange(
+            TestUserFactory.Create(MediaObservationFixture.TestUserId, MediaObservationFixture.TestEmail),
+            title,
+            new MediaProviderLink
+            {
+                Id = Guid.NewGuid(),
+                MediaTitleId = title.Id,
+                Provider = MediaObservationSiteIdentifiers.AniList,
+                ExternalId = "154587",
+                LinkSource = MediaMappingSources.Imported
+            });
+        await schema.Db.SaveChangesAsync();
+
+        var titleSaveAttempts = 0;
+        var interceptor = new TitleSynonymRaceInterceptor(async ct =>
+        {
+            if (Interlocked.Increment(ref titleSaveAttempts) != 1) return;
+            await using var contender = new ApplicationDbContext(baseOptions);
+            var existing = await contender.MediaTitles.SingleAsync(item => item.Id == title.Id, ct);
+            existing.Synonyms = ["Concurrent Alias"];
+            await contender.SaveChangesAsync(ct);
+        });
+        var submitOptions = new DbContextOptionsBuilder<ApplicationDbContext>(baseOptions)
+            .AddInterceptors(interceptor)
+            .Options;
+        await using var submitDb = new ApplicationDbContext(submitOptions);
+        var registry = new MediaProviderRegistry([new SynonymSearchAniListProvider("154587", "Sousou no Frieren")]);
+        var controller = MediaObservationFixture.CreateController(submitDb, registry);
+
+        var result = await controller.Submit(new SubmitMediaObservationRequest
+        {
+            SiteIdentifier = "crunchyroll",
+            SiteMediaId = "SYNRACE1",
+            ObservedUrl = "https://www.crunchyroll.com/watch/SYNRACE1",
+            ObservedTitle = "Sousou no Frieren",
+            EpisodeNumber = 1
+        }, default);
+
+        Assert.Equal(2, titleSaveAttempts);
+        var response = Assert.IsType<SubmitMediaObservationResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal(MediaObservationStatuses.Matched, response.MatchStatus);
+        var updated = await schema.Db.MediaTitles.AsNoTracking().SingleAsync(item => item.Id == title.Id);
+        Assert.Equal(["Sousou no Frieren"], updated.Synonyms);
+    }
+
+    private sealed class TitleSynonymRaceInterceptor(Func<CancellationToken, Task> onTitleSave) : SaveChangesInterceptor
+    {
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context?.ChangeTracker.Entries<MediaTitle>().Any(entry => entry.State == EntityState.Modified) == true)
+            {
+                await onTitleSave(cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class SynonymSearchAniListProvider(string providerMediaId, string synonym) : IMediaProvider
+    {
+        public string ProviderId => MediaObservationSiteIdentifiers.AniList;
+        public Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId, CancellationToken cancellationToken) =>
+            Task.FromResult<ConnectedServiceAccount?>(new ConnectedServiceAccount
+            {
+                Id = 1, UserId = userId, Service = ProviderId, ExternalAccountId = "viewer"
+            });
+        public Task<IReadOnlyList<MediaProviderSearchResult>> SearchAsync(
+            int userId, MediaCatalogSearchRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<MediaProviderSearchResult>>([new MediaProviderSearchResult
+            {
+                ProviderId = ProviderId,
+                ProviderMediaId = providerMediaId,
+                Title = "Frieren",
+                Synonyms = [synonym],
+                MediaKind = MediaKinds.Anime,
+                PrimaryProgressDimension = MediaProgressDimensions.Episode,
+                ReleaseStatusDimension = MediaProgressDimensions.Episode
+            }]);
+        public string GetAuthorizationUrl(string redirectUri, string state, string codeChallenge) => throw new NotSupportedException();
+        public Task<ConnectedServiceAccount> ExchangeCodeAndSaveAsync(int userId, string authorizationCode, string redirectUri, string codeVerifier, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task DisconnectAsync(int userId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MediaProviderLibraryImportResult> ImportLibraryAsync(int userId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MediaProviderTitleDetails?> GetTitleDetailsAsync(int userId, string id, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MediaProviderMutationResult> UpdateProgressAsync(int userId, MediaProgressUpdateRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MediaProviderMutationResult> UpdateStatusAsync(int userId, MediaStatusUpdateRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MediaProviderMutationResult> UpdateScoreAsync(int userId, MediaScoreUpdateRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<MediaReleaseMetadata?> GetReleaseMetadataAsync(int userId, string id, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
     private static MediaTitle CreateReviewTitle(string name) => new()
     {
         Id = Guid.NewGuid(), CanonicalTitle = name, MediaKind = MediaKinds.Anime,

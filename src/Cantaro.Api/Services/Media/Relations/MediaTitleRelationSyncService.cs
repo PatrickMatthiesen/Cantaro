@@ -1,15 +1,18 @@
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace Cantaro.Api.Services;
 
 public sealed class MediaTitleRelationSyncService(
     ApplicationDbContext dbContext,
-    ILogger<MediaTitleRelationSyncService> logger)
+    ILogger<MediaTitleRelationSyncService> logger,
+    MediaProviderLinkMutationTracker? linkMutationTracker = null)
 {
     private readonly ApplicationDbContext _dbContext = dbContext;
     private readonly ILogger<MediaTitleRelationSyncService> _logger = logger;
+    private readonly MediaProviderLinkMutationTracker? _linkMutationTracker = linkMutationTracker;
 
     internal sealed record RefreshRoot(Guid LinkId, Guid MediaTitleId, Guid? SnapshotId, DateTimeOffset? LastVerifiedAt);
 
@@ -17,7 +20,14 @@ public sealed class MediaTitleRelationSyncService(
         string providerId,
         string providerMediaId,
         CancellationToken cancellationToken) =>
-        _dbContext.MediaProviderLinks
+        FindRootAsync(_dbContext, providerId, providerMediaId, cancellationToken);
+
+    private static Task<RefreshRoot?> FindRootAsync(
+        ApplicationDbContext db,
+        string providerId,
+        string providerMediaId,
+        CancellationToken cancellationToken) =>
+        db.MediaProviderLinks
             .AsNoTracking()
             .Where(link => link.Provider == providerId && link.ExternalId == providerMediaId)
             .Select(link => new RefreshRoot(
@@ -41,6 +51,7 @@ public sealed class MediaTitleRelationSyncService(
         RefreshRoot? expectedRoot,
         CancellationToken cancellationToken)
     {
+        var mutationVersion = _linkMutationTracker?.CurrentVersion ?? 0;
         var fetchStartedAt = MediaObservationLifecycleService.NormalizeObservedAt(null, DateTimeOffset.UtcNow);
         var snapshot = await provider.GetRelationGraphAsync(
             userId,
@@ -52,17 +63,26 @@ public sealed class MediaTitleRelationSyncService(
                 $"Relation graph provider '{provider.ProviderId}' returned a '{snapshot.ProviderId}' snapshot.");
         }
 
-        return await MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, async () =>
+        return await ExecuteWriteWithRetryAsync(async db =>
         {
-            var currentRoot = await FindRootAsync(provider.ProviderId, providerMediaId, cancellationToken);
+            var currentRoot = await FindRootAsync(db, provider.ProviderId, providerMediaId, cancellationToken);
             if (currentRoot != expectedRoot)
             {
                 return new MediaTitleRelationSyncResult();
             }
 
             // Persistence also updates metadata for nodes seen only as relation targets.
-            var nodeIds = snapshot.Nodes.Select(node => node.ProviderMediaId).Distinct().ToArray();
-            var verificationTimes = await _dbContext.MediaProviderLinks
+            var nodeIds = snapshot.Nodes
+                .Where(node => !string.IsNullOrWhiteSpace(node.ProviderMediaId))
+                .Select(node => node.ProviderMediaId)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (_linkMutationTracker?.HasRemovalSince(snapshot.ProviderId, nodeIds, mutationVersion) == true)
+            {
+                return new MediaTitleRelationSyncResult();
+            }
+
+            var verificationTimes = await db.MediaProviderLinks
                 .Where(link => link.Provider == snapshot.ProviderId && nodeIds.Contains(link.ExternalId))
                 .Select(link => new { link.LastVerifiedAt, link.RelationsLastVerifiedAt }).ToListAsync(cancellationToken);
             if (verificationTimes.Any(link => link.LastVerifiedAt >= fetchStartedAt
@@ -71,17 +91,54 @@ public sealed class MediaTitleRelationSyncService(
                 return new MediaTitleRelationSyncResult();
             }
 
-            return await PersistSnapshotAsync(snapshot, cancellationToken);
+            return await PersistSnapshotAsync(db, snapshot, cancellationToken);
         }, cancellationToken);
     }
 
     internal Task<MediaTitleRelationSyncResult> PersistAsync(
         MediaProviderRelationGraphSnapshot snapshot,
         CancellationToken cancellationToken) =>
-        MediaProviderSeasonMappingService.WithWriteAsync(_dbContext,
-            () => PersistSnapshotAsync(snapshot, cancellationToken), cancellationToken);
+        ExecuteWriteWithRetryAsync(
+            db => PersistSnapshotAsync(db, snapshot, cancellationToken), cancellationToken);
+
+    private async Task<MediaTitleRelationSyncResult> ExecuteWriteWithRetryAsync(
+        Func<ApplicationDbContext, Task<MediaTitleRelationSyncResult>> write,
+        CancellationToken cancellationToken)
+    {
+        if (_dbContext.Database.CurrentTransaction is not null)
+        {
+            return await write(_dbContext);
+        }
+
+        var options = (DbContextOptions<ApplicationDbContext>)_dbContext.GetService<IDbContextOptions>();
+        for (var attempt = 0; ; attempt++)
+        {
+            await using var db = new ApplicationDbContext(options);
+            try
+            {
+                return await MediaProviderSeasonMappingService.WithWriteAsync(
+                    db, () => write(db), cancellationToken);
+            }
+            catch (DbUpdateException exception) when (attempt < 2
+                && MediaCatalogCanonicalizationService.IsIdentityRace(exception))
+            {
+                _logger.LogDebug(
+                    exception,
+                    "Retrying relation graph persistence after a catalog identity race, attempt {Attempt}.",
+                    attempt + 1);
+            }
+            catch (DbUpdateConcurrencyException exception) when (attempt < 2)
+            {
+                _logger.LogDebug(
+                    exception,
+                    "Retrying relation graph persistence after a concurrent media title update, attempt {Attempt}.",
+                    attempt + 1);
+            }
+        }
+    }
 
     private async Task<MediaTitleRelationSyncResult> PersistSnapshotAsync(
+        ApplicationDbContext db,
         MediaProviderRelationGraphSnapshot snapshot,
         CancellationToken cancellationToken)
     {
@@ -92,7 +149,7 @@ public sealed class MediaTitleRelationSyncService(
             .GroupBy(node => node.ProviderMediaId, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
         var providerMediaIds = nodesByProviderId.Keys.ToList();
-        var existingLinks = await _dbContext.MediaProviderLinks
+        var existingLinks = await db.MediaProviderLinks
             .Include(link => link.MediaTitle)
             .Where(link => link.Provider == snapshot.ProviderId
                 && providerMediaIds.Contains(link.ExternalId))
@@ -118,8 +175,8 @@ public sealed class MediaTitleRelationSyncService(
                     UpdatedAt = now,
                     MediaTitle = title
                 };
-                _dbContext.MediaTitles.Add(title);
-                _dbContext.MediaProviderLinks.Add(link);
+                db.MediaTitles.Add(title);
+                db.MediaProviderLinks.Add(link);
                 existingLinks[externalId] = link;
                 createdTitles++;
             }
@@ -151,7 +208,7 @@ public sealed class MediaTitleRelationSyncService(
             }
         }
 
-        var existingRelations = await _dbContext.MediaTitleRelations
+        var existingRelations = await db.MediaTitleRelations
             .Where(relation => relation.SourceProvider == snapshot.ProviderId
                 && sourceTitleIds.Contains(relation.MediaTitleId))
             .ToListAsync(cancellationToken);
@@ -183,7 +240,7 @@ public sealed class MediaTitleRelationSyncService(
                 continue;
             }
 
-            _dbContext.MediaTitleRelations.Add(new MediaTitleRelation
+            db.MediaTitleRelations.Add(new MediaTitleRelation
             {
                 Id = Guid.NewGuid(),
                 MediaTitleId = sourceTitle.Id,
@@ -203,10 +260,10 @@ public sealed class MediaTitleRelationSyncService(
         var staleRelations = existingRelations
             .Where(relation => !desiredKeys.Contains(RelationKey(relation)))
             .ToList();
-        _dbContext.MediaTitleRelations.RemoveRange(staleRelations);
+        db.MediaTitleRelations.RemoveRange(staleRelations);
         var removedRelations = staleRelations.Count;
 
-        await _dbContext.SaveChangesAsync(cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
 
         _logger.LogInformation(
             "Synchronized {Provider} relation graph rooted at {ProviderMediaId}: {NodeCount} nodes, {EdgeCount} edges, complete={IsComplete}.",
