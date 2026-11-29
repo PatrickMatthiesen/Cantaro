@@ -41,7 +41,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("stop", true)]
     public async Task DeliversResumeAndPlayedStateAndDeduplicatesConcurrentRetries(string completion, bool? played)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         using var previewRequest = new HttpRequestMessage(HttpMethod.Get, fixture.Authorize($"{Route}/manifest.json"));
         previewRequest.Headers.Add("Origin", "https://aiostreams.example.test");
@@ -132,7 +132,7 @@ public sealed class AioStreamsWatchStateTests
     public async Task SignedInUsersManageTheirOwnTrackerCredentials()
     {
         const string pairingPath = "/api/media/aiostreams-pairing";
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         schema.Db.Users.Add(new User { Id = 2, UserName = "other-tracker-owner" });
         await schema.Db.SaveChangesAsync();
@@ -203,7 +203,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RefusesAPlaybackWriteWhenThePairingIsRevokedBeforeTheTransaction()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         var revocation = new RevokeBeforePairingLock(async ct =>
             await schema.Db.Set<AioStreamsPairing>().ExecuteDeleteAsync(ct));
         await using var fixture = await Fixture.StartAsync(schema.Db, interceptor: revocation);
@@ -215,7 +215,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task TracksImdbMoviesAndTvEpisodesThroughVerifiedLibraryLinks()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var movie = new MediaTitle
         {
@@ -281,7 +281,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData(true)]
     public async Task QueuesProviderUpdatesOnlyWhenTrackerChangesCanonicalState(bool movie)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var entry = await schema.Db.MediaLibraryEntries.Include(candidate => candidate.MediaTitle).SingleAsync();
         var remoteUpdate = DateTimeOffset.FromUnixTimeSeconds(At - 1);
@@ -345,7 +345,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData(1)]
     public async Task RetriesTrackerWriteAndProviderQueueTogether(long firstInsertAttempt)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var entry = await schema.Db.MediaLibraryEntries.SingleAsync();
         var account = new ConnectedServiceAccount { UserId = 1, Service = "simkl", ExternalAccountId = "connected" };
@@ -404,7 +404,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("imdb-unverified")]
     public async Task PullHidesStaleImdbTvRoutesAndRetainsCanonicalReceipts(string change)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var entry = await AddImdbTvEntryAsync(schema.Db);
         var played = ImdbTvEvent("tv-played", "played", At);
@@ -473,7 +473,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task FreshImdbTvPushWaitsForCatalogRefreshAndRejectsReboundCoordinates()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         var lockAttempt = new ImdbTvLinkLockAttempt();
         await using var fixture = await Fixture.StartAsync(schema.Db, interceptor: lockAttempt);
         var entry = await AddImdbTvEntryAsync(schema.Db);
@@ -510,7 +510,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("ambiguous-provider-coordinates")]
     public async Task CatalogAndImdbTrackerRejectUnusableSimklCoordinates(string reason)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var series = new MediaTitle
         {
@@ -575,7 +575,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task TracksVerifiedImdbMovieRouteForAnimeMovieFormat()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var title = await schema.Db.MediaTitles.SingleAsync();
         title.Format = MediaFormats.Tv;
@@ -612,7 +612,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("reclassified")]
     public async Task PullHidesStaleMovieRoutesAndRetainsCanonicalReceipts(string change)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var title = await schema.Db.MediaTitles.SingleAsync();
         title.Format = MediaFormats.Movie;
@@ -669,7 +669,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsUnboundIdentityUnknownIdsAndRevokedCredential()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var stop = Event("stop", "stop", At, position: 2_500);
 
@@ -697,7 +697,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsConflictingKitsuCoordinatesAndPreservesVerifiedImdbOffsets()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 2, imdbFromEpisode: 10);
         var path = EpisodeRoute(1, 2);
         var pause = Event("second", "pause", At, position: 2_500) with { VideoId = "kitsu:1:2", Episode = 2 };
@@ -741,7 +741,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData("series")]
     public async Task TracksAnImdbVideoOfAnAnimeEpisodeThroughTheVerifiedOffset(string type)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 2, imdbFromEpisode: 10, nonImdbEpisodes: []);
         var pause = Event("imdb-anime", "pause", At, position: 2_500)
             with { VideoId = $"{MetaId}:2:11", Season = 2, Episode = 11 };
@@ -792,7 +792,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData(false, true)]
     public async Task PullRevalidatesAnimeRoutesAfterTheIdentityCacheExpires(bool unavailable, bool empty)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         var api = new AnimeApiFixture("TV", MetaId, 2, 10, []);
         var clock = new TestTimeProvider();
         await using var fixture = await Fixture.StartAsync(schema.Db, animeApi: api, timeProvider: clock);
@@ -862,7 +862,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData(true)]
     public async Task TracksAnimeEpisodeWithAnEffectiveProviderMappingAndRejectsAnOrphanMapping(bool imdb)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 2, imdbFromEpisode: 10,
             nonImdbEpisodes: imdb ? [] : null);
         var title = await schema.Db.MediaTitles.SingleAsync();
@@ -911,7 +911,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsOffsetMappingAcrossAKnownGapInImdbNumbering()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 2, imdbFromEpisode: 10, nonImdbEpisodes: [2]);
         AddLink(schema.Db, await schema.Db.MediaTitles.SingleAsync(), "imdb", MetaId);
         await schema.Db.SaveChangesAsync();
@@ -926,7 +926,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsDirectImdbAnimeOffsetWithoutGapEvidence()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 2, imdbFromEpisode: 10);
         AddLink(schema.Db, await schema.Db.MediaTitles.SingleAsync(), "imdb", MetaId);
         await schema.Db.SaveChangesAsync();
@@ -944,7 +944,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task MixedImdbParentUsesItsVerifiedSeasonWhenNumberingOverlaps()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 1, imdbFromEpisode: 2);
         var pause = Event("overlap", "pause", At, position: 2_500) with { VideoId = "kitsu:1:2", Episode = 2 };
         var path = EpisodeRoute(1, 2);
@@ -957,7 +957,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsMixedImdbParentVerifiedOnAnotherTitleButAcceptsNativeKitsu()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var otherTitle = new MediaTitle
         {
@@ -981,7 +981,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task CompletionSupersedesAnExistingPauseAtTheSameSecond()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var pause = Event("before-completion", "pause", At, position: 1_250);
         await fixture.ExpectPushAsync(pause, HttpStatusCode.NoContent);
@@ -1003,7 +1003,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData(true)]
     public async Task TrackerCompletionWinsTheSameSecondRegardlessOfDeliveryOrder(bool differentAlias)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 1, imdbFromEpisode: 1, nonImdbEpisodes: []);
         AddLink(schema.Db, await schema.Db.MediaTitles.SingleAsync(), "imdb", MetaId);
         await schema.Db.SaveChangesAsync();
@@ -1026,7 +1026,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task PullKeepsLibraryCompletionAcrossRouteAliasesAndScoreEdits()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbSeason: 1, imdbFromEpisode: 1, nonImdbEpisodes: []);
         AddLink(schema.Db, await schema.Db.MediaTitles.SingleAsync(), "imdb", MetaId);
         await schema.Db.SaveChangesAsync();
@@ -1061,7 +1061,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task PullKeepsEarlierEpisodeRewatchWhenLibraryProgressAdvances()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         await fixture.ExpectPushAsync(Event("episode-one-pause", "pause", At - 1, position: 1_000),
             HttpStatusCode.NoContent);
@@ -1093,7 +1093,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task ResolvesFromKitsuEpisodeAndOnlyAdvancesConsecutiveCompletions()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var second = Event("second", "played", At) with { VideoId = "kitsu:1:2", Episode = 2, Season = null };
         await fixture.ExpectPushAsync(second, HttpStatusCode.NoContent, EpisodeRoute(1, 2, "series"));
@@ -1111,7 +1111,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task ManualMovieResetClearsWatchedAndIgnoresDelayedPlayed()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var title = await schema.Db.MediaTitles.SingleAsync();
         title.Format = MediaFormats.Movie;
@@ -1142,7 +1142,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task ManualProgressResetStartsANewWatchThroughAndRetainsReceipts()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         const string secondVideo = "kitsu:1:2";
         var secondPath = EpisodeRoute(1, 2);
@@ -1191,7 +1191,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task ProviderProgressDecreaseKeepsExistingWatchThrough()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var first = Event("first", "played", At - 2);
         var second = Event("second", "played", At - 1) with { VideoId = "kitsu:1:2", Episode = 2 };
@@ -1213,7 +1213,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task PlayedWaitingForAProgressResetUsesTheCommittedBoundary()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         var lockAttempt = new ProgressLockAttempt();
         await using var fixture = await Fixture.StartAsync(schema.Db, interceptor: lockAttempt);
         await schema.Db.MediaLibraryEntries.ExecuteUpdateAsync(setters => setters
@@ -1247,7 +1247,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsConflictingProviderLinksEvenWhenAnExactEpisodeExists()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var title = await schema.Db.MediaTitles.SingleAsync();
         AddLink(schema.Db, title, "anilist", "999");
@@ -1261,7 +1261,7 @@ public sealed class AioStreamsWatchStateTests
     [InlineData(false)]
     public async Task RejectsStandaloneSpecialsEvenWhenGroupedUnderSeasonOne(bool markedSpecialByAio)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, markedSpecialByAio ? "SPECIAL" : "TV");
         if (!markedSpecialByAio)
         {
@@ -1275,7 +1275,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsConflictingRoutingWhenConcurrentDeliveriesUseTheSameEventId()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, interceptor: new ReceiptReadBarrier());
         var stop = Event("same-id", "stop", At, position: 2_500);
         var statuses = await Task.WhenAll(fixture.PushAsync(stop), fixture.PushAsync(stop with { MetaId = "kitsu:1" }));
@@ -1287,7 +1287,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsConflictingImdbIdentitiesFromTheAnimeApi()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db, imdbHint: "tt9999999");
         await fixture.ExpectPushAsync(Event("ambiguous", "played", At), HttpStatusCode.NotFound);
         Assert.Empty(await schema.Db.AioStreamsWatchEvents.ToListAsync());
@@ -1296,7 +1296,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task BackfillsRoutingWhenAnExistingReceiptIsRetried()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         schema.Db.AioStreamsWatchEvents.Add(new AioStreamsWatchEvent
         {
@@ -1322,7 +1322,7 @@ public sealed class AioStreamsWatchStateTests
     public async Task PullSuppressesTheFirstDelayedPauseAfterExternalCompletionAndKeepsARewatch(
         bool movie, int secondsAfterCompletion)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var pause = Event("delayed-first-pause", "pause", At + secondsAfterCompletion, position: 2_000);
         var path = PushRoute;
@@ -1373,7 +1373,7 @@ public sealed class AioStreamsWatchStateTests
     public async Task CompletionWhileDisconnectedSuppressesOldPausesAfterPairingAgain(bool pauseAlreadyReceived)
     {
         const string pairingPath = "/api/media/aiostreams-pairing";
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var pause = Event("before-disconnect", "pause", At, position: 1_250);
         if (pauseAlreadyReceived)
@@ -1412,7 +1412,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task CompletionSuppressesASameSecondPauseCommittedWhileTheCompletionIsInFlight()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         await schema.Db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
@@ -1435,7 +1435,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task RejectsLegacyReplayWhenAnotherEpisodeClaimsTheEventIdDuringAdoption()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         var racingWrite = new BeforeLegacyUpdate(async cancellationToken =>
         {
             schema.Db.AioStreamsWatchEvents.Add(new AioStreamsWatchEvent
@@ -1495,7 +1495,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task ServesStatusCatalogsWithPlayableIdsAndPagination()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
 
         using var manifestResponse = await fixture.Client.GetAsync(fixture.Authorize($"{Route}/manifest.json"));
@@ -1578,7 +1578,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task FinalEpisodePushCompletesSeriesWithoutRevertingCompletedOrChangingNonFinalStatus()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
 
         var entry = await schema.Db.MediaLibraryEntries.Include(e => e.MediaTitle).SingleAsync();
@@ -1635,7 +1635,7 @@ public sealed class AioStreamsWatchStateTests
     public async Task SyncLibraryWatchStateSettingControlsPullOfCantaroWatchingAndCompletedState()
     {
         const string pairingPath = "/api/media/aiostreams-pairing";
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
 
         // Set up anime (Watching, 1/2), completed movie, and watching TV series (1/2) — with NO AIOStreams watch events.
@@ -1706,7 +1706,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task PullOmitsLibraryAnimeWithConflictingProviderLinks()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var entry = await schema.Db.MediaLibraryEntries.Include(entry => entry.MediaTitle).SingleAsync();
         entry.Status = MediaLibraryStatuses.Current;
@@ -1730,7 +1730,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task AnimeCatalogRequiresVerifiedImdbLinkWhenKitsuIsUnavailable()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         var animeApi = new AnimeApiFixture("TV", MetaId, null, null, null) { KitsuId = null };
         await using var fixture = await Fixture.StartAsync(schema.Db, animeApi: animeApi);
         var path = fixture.Authorize($"{Route}/catalog/anime/cantaro-watching.json");
@@ -1751,7 +1751,7 @@ public sealed class AioStreamsWatchStateTests
     public async Task PullUsesKnownTvTotalWithoutTreatingMappedRoutesAsTheTotal(
         int? episodeCount, int expectedWatched, int expectedTotal)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var entry = await AddImdbTvEntryAsync(schema.Db);
         entry.ProgressEpisodes = 12;
@@ -1768,7 +1768,7 @@ public sealed class AioStreamsWatchStateTests
     [PostgresFact]
     public async Task PullBoundsUnknownAnimeProgressByCanonicalEpisodes()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await CreateTriggeredSchemaAsync();
         await using var fixture = await Fixture.StartAsync(schema.Db);
         var entry = await schema.Db.MediaLibraryEntries.Include(entry => entry.MediaTitle).SingleAsync();
         entry.Status = MediaLibraryStatuses.Current;
@@ -1837,6 +1837,22 @@ public sealed class AioStreamsWatchStateTests
 
     private static string NewToken() => WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
 
+    private static async Task<PostgresTestSchema> CreateTriggeredSchemaAsync()
+    {
+        var schema = await PostgresTestSchema.CreateAsync(reusable: false);
+        try
+        {
+            await schema.Db.Database.ExecuteSqlRawAsync(AddAioStreamsExternalCompletion.InstallTriggerSql);
+            await schema.Db.Database.ExecuteSqlRawAsync(AddAioStreamsProgressReset.InstallTriggerSql);
+            return schema;
+        }
+        catch
+        {
+            await schema.DisposeAsync();
+            throw;
+        }
+    }
+
     private sealed class Fixture(WebApplication app, HttpClient client, string token) : IAsyncDisposable
     {
         public HttpClient Client => client;
@@ -1847,8 +1863,6 @@ public sealed class AioStreamsWatchStateTests
             int? imdbFromEpisode = null, int[]? nonImdbEpisodes = null,
             AnimeApiFixture? animeApi = null, TimeProvider? timeProvider = null)
         {
-            await db.Database.ExecuteSqlRawAsync(AddAioStreamsExternalCompletion.InstallTriggerSql);
-            await db.Database.ExecuteSqlRawAsync(AddAioStreamsProgressReset.InstallTriggerSql);
             var title = new MediaTitle
             {
                 Id = Guid.NewGuid(), CanonicalTitle = "Owned demo", MediaKind = MediaKinds.Anime,

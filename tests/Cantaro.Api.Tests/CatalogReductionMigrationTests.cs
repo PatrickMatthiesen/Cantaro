@@ -16,11 +16,10 @@ public sealed class CatalogReductionMigrationTests
     [PostgresFact]
     public async Task EmptyUpgradeAddsNullableRestrictedAnchorWithoutLegacyBackfill()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync(); var db = schema.Db;
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false, reusable: false);
+        var db = schema.Db;
         var name = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()).SearchPath!;
         Assert.Matches("^cantaro_sync_test_[a-f0-9]+$", name);
-        await db.Database.ExecuteSqlRawAsync($"DROP SCHEMA \"{name}\" CASCADE");
-        await db.Database.ExecuteSqlRawAsync($"CREATE SCHEMA \"{name}\"");
         await CatalogReductionMigrator.ApplyAsync(db);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         db.Users.Add(TestUserFactory.Create(42, "anchor-migration@example.test"));
@@ -43,12 +42,10 @@ public sealed class CatalogReductionMigrationTests
     [PostgresFact]
     public async Task CurrentSchemaUpgradePreservesMembershipChoicesReceiptsAndPrivateInput()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false, reusable: false);
         var db = schema.Db;
         var schemaName = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()).SearchPath!;
         Assert.Matches("^cantaro_sync_test_[a-f0-9]+$", schemaName);
-        await db.Database.ExecuteSqlRawAsync($"DROP SCHEMA \"{schemaName}\" CASCADE");
-        await db.Database.ExecuteSqlRawAsync($"CREATE SCHEMA \"{schemaName}\"");
         await db.GetService<IMigrator>().MigrateAsync(CatalogReductionMigrator.PreviousMigration);
 
         var trackId = Guid.NewGuid(); var catalogId = Guid.NewGuid();

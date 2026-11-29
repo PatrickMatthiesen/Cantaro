@@ -50,12 +50,10 @@ public sealed class ProviderCatalogOwnershipTests
     [InlineData(true)]
     public async Task MigrationRetainsReferencesDiscardsSnapshotsAndRefusesUnsafeDowngrade(bool populated)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false, reusable: false);
         var db = schema.Db;
         var schemaName = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()).SearchPath!;
         Assert.Matches("^cantaro_sync_test_[a-f0-9]+$", schemaName);
-        await db.Database.ExecuteSqlRawAsync($"DROP SCHEMA \"{schemaName}\" CASCADE");
-        await db.Database.ExecuteSqlRawAsync($"CREATE SCHEMA \"{schemaName}\"");
 
         var migrator = db.GetService<IMigrator>();
         var previous = db.Database.GetMigrations().Last(migration =>
