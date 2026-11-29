@@ -25,23 +25,49 @@ public sealed class AioStreamsWatchStateController(
     TimeProvider clock) : ControllerBase
 {
     private static readonly string[] Types = ["anime", "series", "movie"];
+    private const int CatalogPageSize = 100;
+
+    private static readonly (string Id, string Status, string Name)[] StatusCatalogs =
+    [
+        ("cantaro-watching", MediaLibraryStatuses.Current, "Cantaro Watching"),
+        ("cantaro-planning", MediaLibraryStatuses.Planned, "Cantaro Planning"),
+        ("cantaro-paused", MediaLibraryStatuses.Paused, "Cantaro Paused"),
+        ("cantaro-completed", MediaLibraryStatuses.Completed, "Cantaro Completed"),
+        ("cantaro-dropped", MediaLibraryStatuses.Dropped, "Cantaro Dropped"),
+        ("cantaro-rewatching", MediaLibraryStatuses.Repeating, "Cantaro Rewatching"),
+    ];
 
     [HttpGet("manifest.json")]
     [EnableCors(AioStreamsWatchState.ManifestCorsPolicy)]
     public async Task<IActionResult> Manifest(CancellationToken cancellationToken)
     {
         if (Request.Query.ContainsKey("viewer")) return NotFound();
-        if (await ResolveUserAsync(cancellationToken) is not { } userId) return Unauthorized();
+        if (await ResolvePairingAsync(cancellationToken) is null) return Unauthorized();
+
+        var catalogs = (from type in Types
+                        from catalog in StatusCatalogs
+                        select new
+                        {
+                            type,
+                            id = catalog.Id,
+                            name = catalog.Name,
+                            extra = new[] { new { name = "skip" } }
+                        }).ToArray();
 
         return Ok(new
         {
             id = "com.cantaro.tracker",
             version = "1.0.0",
             name = "Cantaro",
-            description = "Sync resume positions and watched history with your Cantaro account.",
+            description = "Sync resume positions, watched history, and library catalogs with your Cantaro account.",
             logo = $"{Request.Scheme}://{Request.Host}{Request.PathBase}/icon-192.png",
             types = Types,
-            resources = new[] { new { name = "watch_state", types = Types, idPrefixes = new[] { "kitsu:", "tt" } } },
+            resources = new object[]
+            {
+                new { name = "watch_state", types = Types, idPrefixes = new[] { "kitsu:", "tt" } },
+                "catalog"
+            },
+            catalogs,
             watchState = new
             {
                 version = 2,
@@ -49,6 +75,104 @@ public sealed class AioStreamsWatchStateController(
                 pull = new { items = true, watched = true, ttlSeconds = 30 }
             }
         });
+    }
+
+    [HttpGet("catalog/{type}/{id}.json")]
+    [HttpGet("catalog/{type}/{id}/{extra}.json")]
+    [EnableCors(AioStreamsWatchState.ManifestCorsPolicy)]
+    public async Task<IActionResult> Catalog(string type, string id, string? extra, CancellationToken cancellationToken)
+    {
+        if (Request.Query.ContainsKey("viewer")) return NotFound();
+        if (await ResolvePairingAsync(cancellationToken) is not { } pairing) return Unauthorized();
+        if (!Types.Contains(type, StringComparer.Ordinal)) return NotFound();
+
+        var catalog = Array.Find(StatusCatalogs, item => item.Id == id);
+        if (catalog.Id is null) return NotFound();
+
+        var skip = ParseSkip(extra);
+        var entries = await QueryCatalogEntries(pairing.UserId, catalog.Status, type)
+            .OrderByDescending(entry => entry.UpdatedAt)
+            .ThenBy(entry => entry.Id)
+            .Select(entry => new
+            {
+                entry.MediaTitleId,
+                entry.MediaTitle!.CanonicalTitle,
+                entry.MediaTitle.PosterUrl,
+                entry.MediaTitle.BackgroundUrl,
+                entry.MediaTitle.Synopsis,
+                entry.MediaTitle.StartYear,
+                Links = entry.MediaTitle.ProviderLinks
+                    .Where(link => link.LastVerifiedAt != null)
+                    .Select(link => new { link.Provider, link.ExternalId })
+                    .ToList()
+            })
+            .ToListAsync(cancellationToken);
+
+        var metas = new List<CatalogMeta>();
+        var skipped = 0;
+        var animeCache = new Dictionary<AnimeProviderLink, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>();
+        foreach (var entry in entries)
+        {
+            if (metas.Count >= CatalogPageSize) break;
+
+            var imdbId = entry.Links.FirstOrDefault(link => link.Provider == "imdb" && IsImdbId(link.ExternalId))?.ExternalId;
+            string? metaId = null;
+            int? kitsuId = null;
+
+            if (type == "anime")
+            {
+                var animeLink = entry.Links
+                    .Where(link => link.Provider is "simkl" or "anilist" or "myanimelist")
+                    .OrderBy(link => link.Provider != "simkl").ThenBy(link => link.Provider)
+                    .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
+                    .FirstOrDefault();
+
+                if (animeLink is not null)
+                {
+                    if (!animeCache.TryGetValue(animeLink, out var identity))
+                    {
+                        (identity, _) = await anime.LookupLinkedAnimeAsync(animeLink.Provider, animeLink.ExternalId, cancellationToken);
+                        animeCache.Add(animeLink, identity);
+                    }
+
+                    if (identity?.Mappings?.KitsuId is > 0)
+                    {
+                        kitsuId = identity.Mappings.KitsuId.Value;
+                        metaId = KitsuParent(kitsuId.Value);
+                    }
+                    else if (imdbId is null && identity?.Imdb?.Id is { } resolvedImdb && IsImdbId(resolvedImdb))
+                    {
+                        imdbId = resolvedImdb;
+                    }
+                }
+
+                metaId ??= imdbId;
+            }
+            else
+            {
+                metaId = imdbId;
+            }
+
+            if (metaId is null) continue;
+            if (skipped < skip)
+            {
+                skipped++;
+                continue;
+            }
+
+            var ids = BuildMetaIds(imdbId, kitsuId, entry.Links.Select(link => (link.Provider, link.ExternalId)));
+            metas.Add(new CatalogMeta(
+                metaId,
+                type,
+                entry.CanonicalTitle,
+                entry.PosterUrl,
+                entry.BackgroundUrl,
+                entry.Synopsis,
+                entry.StartYear?.ToString(CultureInfo.InvariantCulture),
+                ids.Count > 0 ? ids : null));
+        }
+
+        return Ok(new { metas });
     }
 
     [HttpPost("watch_state/push/{type}/{videoId}.json")]
@@ -167,16 +291,27 @@ public sealed class AioStreamsWatchStateController(
                 accepted = await ReceiptMatchesAsync(userId, type, payload, cancellationToken)
                     ?? await AdoptLegacyReceiptAsync(db.Database.CurrentTransaction!, bound, userId, type, payload, cancellationToken);
 
-            var progressChanged = inserted > 0 && played
-                && (movie ? await CompleteMovieAsync(bound.EntryId, payload.At, cancellationToken)
-                    : await AdvanceProgressAsync(bound.EntryId, payload.At, cancellationToken));
+            var progressChanged = false;
+            var completedSeries = false;
+            if (inserted > 0 && played)
+            {
+                if (movie)
+                {
+                    progressChanged = await CompleteMovieAsync(bound.EntryId, payload.At, cancellationToken);
+                }
+                else
+                {
+                    (progressChanged, completedSeries) = await AdvanceProgressAsync(bound.EntryId, payload.At, cancellationToken);
+                }
+            }
             if (progressChanged)
-                await EnqueueProviderUpdatesAsync(userId, bound.EntryId, movie, cancellationToken);
+                await EnqueueProviderUpdatesAsync(userId, bound.EntryId, movie, completedSeries, cancellationToken);
             return (accepted, progressChanged, true);
         }
     }
 
-    private async Task EnqueueProviderUpdatesAsync(int userId, Guid entryId, bool movie, CancellationToken cancellationToken)
+    private async Task EnqueueProviderUpdatesAsync(int userId, Guid entryId, bool movie, bool completedSeries,
+        CancellationToken cancellationToken)
     {
         var bindings = await db.MediaLibraryProviderBindings.AsNoTracking()
             .Include(binding => binding.MediaProviderLink)
@@ -188,26 +323,39 @@ public sealed class AioStreamsWatchStateController(
         // The progress write uses ExecuteUpdate, so read the value from the transaction.
         var progress = movie ? null : await db.MediaLibraryEntries.Where(entry => entry.Id == entryId)
             .Select(entry => entry.ProgressEpisodes).SingleAsync(cancellationToken);
-        var operations = new List<MediaProviderOperation>(bindings.Count);
+        var operations = new List<MediaProviderOperation>(bindings.Count * (completedSeries ? 2 : 1));
         try
         {
             foreach (var binding in bindings)
             {
                 var providerMediaId = binding.MediaProviderLink!.ExternalId;
-                var operation = movie
-                    ? await operationProcessor.EnqueueStatusUpdateAsync(userId, binding, new MediaStatusUpdateRequest
+                if (movie)
+                {
+                    operations.Add(await operationProcessor.EnqueueStatusUpdateAsync(userId, binding, new MediaStatusUpdateRequest
                     {
                         ProviderMediaId = providerMediaId,
                         Status = MediaLibraryStatuses.Completed,
                         LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
-                    }, cancellationToken, deferSave: true)
-                    : await operationProcessor.EnqueueProgressUpdateAsync(userId, binding, new MediaProgressUpdateRequest
+                    }, cancellationToken, deferSave: true));
+                }
+                else
+                {
+                    operations.Add(await operationProcessor.EnqueueProgressUpdateAsync(userId, binding, new MediaProgressUpdateRequest
                     {
                         ProviderMediaId = providerMediaId,
                         ProgressEpisodes = progress,
                         LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
-                    }, cancellationToken, deferSave: true);
-                operations.Add(operation);
+                    }, cancellationToken, deferSave: true));
+                    if (completedSeries)
+                    {
+                        operations.Add(await operationProcessor.EnqueueStatusUpdateAsync(userId, binding, new MediaStatusUpdateRequest
+                        {
+                            ProviderMediaId = providerMediaId,
+                            Status = MediaLibraryStatuses.Completed,
+                            LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
+                        }, cancellationToken, deferSave: true));
+                    }
+                }
             }
 
             await db.SaveChangesAsync(cancellationToken);
@@ -224,7 +372,8 @@ public sealed class AioStreamsWatchStateController(
     public async Task<IActionResult> Pull([FromQuery] string? since, CancellationToken cancellationToken)
     {
         if (Request.Query.ContainsKey("viewer")) return NotFound();
-        if (await ResolveUserAsync(cancellationToken) is not { } userId) return Unauthorized();
+        if (await ResolvePairingAsync(cancellationToken) is not { } pairing) return Unauthorized();
+        var userId = pairing.UserId;
         var rows = await (from watch in db.AioStreamsWatchEvents.AsNoTracking()
                           join entry in db.MediaLibraryEntries on watch.MediaLibraryEntryId equals entry.Id
                           join episode in db.MediaEpisodes on watch.MediaEpisodeId equals (Guid?)episode.Id into episodeRows
@@ -300,10 +449,11 @@ public sealed class AioStreamsWatchStateController(
 
         var media = rows.ToLookup(row => (row.MediaLibraryEntryId, row.MediaEpisodeId));
         // A stale route can still have completed its canonical episode.
-        var watched = media.Where(item => item.Any(row => row.LibraryPlayed || row.LastPlayedAt != null))
-            .SelectMany(item => item.Where(row => currentRoutes.Contains((row.MediaLibraryEntryId, row.MediaEpisodeId, row.Route)))
-                .Select(row => row.Route.VideoId))
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var watchedSet = new HashSet<string>(
+            media.Where(item => item.Any(row => row.LibraryPlayed || row.LastPlayedAt != null))
+                .SelectMany(item => item.Where(row => currentRoutes.Contains((row.MediaLibraryEntryId, row.MediaEpisodeId, row.Route)))
+                    .Select(row => row.Route.VideoId)),
+            StringComparer.Ordinal);
         var items = media.Select(item => new
             {
                 LastPlayedAt = item.Max(row => row.LastPlayedAt),
@@ -318,12 +468,159 @@ public sealed class AioStreamsWatchStateController(
             .Select(e => new ResumeItem(e.Type!, e.MetaId!, e.VideoId!, e.Season, e.Episode,
                 e.At, e.PositionMs!.Value, e.DurationMs)).ToArray();
 
-        var version = AioStreamsWatchState.HashToken(string.Join('\n', watched));
-        return since == version
-            ? Ok(new { version, items })
-            : Ok(new { version, items, watched = new {
-                movies = watched.Where(id => !id.Contains(':')).ToArray(),
-                episodes = watched.Where(id => id.Contains(':')).ToArray() } });
+        SortedDictionary<string, WatchCount>? counts = null;
+        List<NextUpItem>? nextUp = null;
+        if (pairing.SyncLibraryWatchState)
+        {
+            counts = new SortedDictionary<string, WatchCount>(StringComparer.Ordinal);
+            nextUp = [];
+            var libraryEntries = await db.MediaLibraryEntries.AsNoTracking()
+                .Where(entry => entry.UserId == userId
+                    && (entry.Status == MediaLibraryStatuses.Current || entry.Status == MediaLibraryStatuses.Completed))
+                .Select(entry => new
+                {
+                    entry.Id,
+                    entry.MediaTitleId,
+                    entry.Status,
+                    entry.ProgressEpisodes,
+                    entry.LastLocalEditAt,
+                    entry.UpdatedAt,
+                    entry.MediaTitle!.MediaKind,
+                    entry.MediaTitle.Format,
+                    entry.MediaTitle.EpisodeCount,
+                    Links = entry.MediaTitle.ProviderLinks
+                        .Where(link => link.LastVerifiedAt != null)
+                        .Select(link => new { link.Provider, link.ExternalId })
+                        .ToList()
+                })
+                .ToListAsync(cancellationToken);
+
+            var syncTvTitleIds = libraryEntries
+                .Where(entry => entry.MediaKind == MediaKinds.Series
+                    && entry.Links.Any(link => link.Provider == "imdb" && IsImdbId(link.ExternalId)))
+                .Select(entry => entry.MediaTitleId)
+                .Distinct()
+                .ToArray();
+            var syncTvRoutesByTitle = syncTvTitleIds.Length == 0
+                ? new Dictionary<Guid, List<ImdbTvRoute>>()
+                : (await QueryVerifiedImdbTvRoutes(syncTvTitleIds).ToListAsync(cancellationToken))
+                    .GroupBy(route => route.MediaTitleId)
+                    .ToDictionary(group => group.Key, group => group.OrderBy(route => route.EpisodeNumber).ToList());
+
+            foreach (var entry in libraryEntries)
+            {
+                var imdbId = entry.Links.FirstOrDefault(link => link.Provider == "imdb" && IsImdbId(link.ExternalId))?.ExternalId;
+                var isMovie = entry.MediaKind == MediaKinds.Movie
+                    || (entry.MediaKind == MediaKinds.Anime && entry.Format == MediaFormats.Movie);
+                var at = (entry.LastLocalEditAt ?? entry.UpdatedAt).ToUnixTimeSeconds();
+
+                if (isMovie)
+                {
+                    if (entry.Status == MediaLibraryStatuses.Completed && imdbId is not null)
+                        watchedSet.Add(imdbId);
+                    continue;
+                }
+
+                if (entry.MediaKind == MediaKinds.Series && imdbId is not null)
+                {
+                    if (!syncTvRoutesByTitle.TryGetValue(entry.MediaTitleId, out var routes) || routes.Count == 0)
+                        continue;
+
+                    var progress = entry.ProgressEpisodes ?? 0;
+                    var watchedRoutes = entry.Status == MediaLibraryStatuses.Completed
+                        ? routes
+                        : routes.Where(route => route.EpisodeNumber <= progress).ToList();
+                    foreach (var route in watchedRoutes)
+                        watchedSet.Add(FormattableString.Invariant($"{route.ImdbId}:{route.Season}:{route.Episode}"));
+
+                    var total = entry.EpisodeCount ?? routes.Count;
+                    var watchedCount = entry.Status == MediaLibraryStatuses.Completed
+                        ? Math.Max(watchedRoutes.Count, total)
+                        : Math.Max(watchedRoutes.Count, progress);
+                    if (watchedCount > 0 || total > 0)
+                        counts[imdbId] = new WatchCount(watchedCount, total);
+
+                    if (entry.Status == MediaLibraryStatuses.Current)
+                    {
+                        var nextRoute = routes.FirstOrDefault(route => route.EpisodeNumber == progress + 1);
+                        if (nextRoute is not null)
+                        {
+                            nextUp.Add(new NextUpItem(
+                                "series",
+                                nextRoute.ImdbId,
+                                FormattableString.Invariant($"{nextRoute.ImdbId}:{nextRoute.Season}:{nextRoute.Episode}"),
+                                nextRoute.Season,
+                                nextRoute.Episode,
+                                at));
+                        }
+                    }
+                    continue;
+                }
+
+                if (entry.MediaKind == MediaKinds.Anime && entry.Format != MediaFormats.Special)
+                {
+                    var animeLink = entry.Links
+                        .Where(link => link.Provider is "simkl" or "anilist" or "myanimelist")
+                        .OrderBy(link => link.Provider != "simkl").ThenBy(link => link.Provider)
+                        .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
+                        .FirstOrDefault();
+                    if (animeLink is null) continue;
+
+                    if (!linkedIdentities.TryGetValue(animeLink, out var identity))
+                    {
+                        (identity, identityUnavailable) = await anime.LookupLinkedAnimeAsync(animeLink.Provider, animeLink.ExternalId,
+                            cancellationToken, requireDeterminate: true);
+                        linkedIdentities.Add(animeLink, identity);
+                    }
+                    if (identityUnavailable) return StatusCode(StatusCodes.Status503ServiceUnavailable);
+                    if (identity?.Mappings?.KitsuId is not > 0) continue;
+
+                    var kitsuId = identity.Mappings.KitsuId.Value;
+                    var kitsuMeta = KitsuParent(kitsuId);
+                    var progress = entry.ProgressEpisodes ?? 0;
+                    var watchedCount = entry.Status == MediaLibraryStatuses.Completed
+                        ? Math.Max(progress, entry.EpisodeCount ?? 0)
+                        : progress;
+                    if (entry.EpisodeCount is > 0 && watchedCount > entry.EpisodeCount.Value)
+                        watchedCount = entry.EpisodeCount.Value;
+
+                    for (var episodeNumber = 1; episodeNumber <= watchedCount; episodeNumber++)
+                        watchedSet.Add(FormattableString.Invariant($"kitsu:{kitsuId}:{episodeNumber}"));
+
+                    var total = entry.EpisodeCount ?? 0;
+                    if (watchedCount > 0 || total > 0)
+                        counts[kitsuMeta] = new WatchCount(watchedCount, total);
+
+                    if (entry.Status == MediaLibraryStatuses.Current
+                        && (entry.EpisodeCount is null || watchedCount < entry.EpisodeCount.Value))
+                    {
+                        var nextEpisode = watchedCount + 1;
+                        nextUp.Add(new NextUpItem(
+                            "anime",
+                            kitsuMeta,
+                            FormattableString.Invariant($"kitsu:{kitsuId}:{nextEpisode}"),
+                            1,
+                            nextEpisode,
+                            at));
+                    }
+                }
+            }
+
+            nextUp = [.. nextUp.OrderByDescending(item => item.At).ThenBy(item => item.VideoId, StringComparer.Ordinal)];
+        }
+
+        var watched = watchedSet.Order(StringComparer.Ordinal).ToArray();
+        var versionSeed = BuildWatchStateVersionSeed(watched, counts, nextUp);
+        var version = AioStreamsWatchState.HashToken(versionSeed);
+        if (since == version)
+            return Ok(new { version, items });
+
+        var watchedPayload = new WatchedPayload(
+            watched.Where(id => !id.Contains(':')).ToArray(),
+            watched.Where(id => id.Contains(':')).ToArray(),
+            counts is { Count: > 0 } ? counts : null,
+            nextUp is { Count: > 0 } ? nextUp.ToArray() : null);
+        return Ok(new { version, items, watched = watchedPayload });
 
         async Task<bool> IsCurrentRouteAsync(Guid entryId, Guid titleId, int? episodeNumber, WatchRoute route)
         {
@@ -375,6 +672,133 @@ public sealed class AioStreamsWatchStateController(
         var hash = ReadTokenHash();
         return hash is null ? Task.FromResult<int?>(null) : db.Set<AioStreamsPairing>().Where(p => p.TokenHash == hash)
             .Select(p => (int?)p.UserId).SingleOrDefaultAsync(cancellationToken);
+    }
+
+    private Task<PairingInfo?> ResolvePairingAsync(CancellationToken cancellationToken)
+    {
+        var hash = ReadTokenHash();
+        return hash is null
+            ? Task.FromResult<PairingInfo?>(null)
+            : db.Set<AioStreamsPairing>().Where(p => p.TokenHash == hash)
+                .Select(p => new PairingInfo(p.UserId, p.SyncLibraryWatchState))
+                .SingleOrDefaultAsync(cancellationToken);
+    }
+
+    private IQueryable<MediaLibraryEntry> QueryCatalogEntries(int userId, string status, string type)
+    {
+        var query = db.MediaLibraryEntries.AsNoTracking()
+            .Where(entry => entry.UserId == userId && entry.Status == status);
+        return type switch
+        {
+            "movie" => query.Where(entry => entry.MediaTitle!.MediaKind == MediaKinds.Movie
+                || (entry.MediaTitle.MediaKind == MediaKinds.Anime && entry.MediaTitle.Format == MediaFormats.Movie)),
+            "series" => query.Where(entry => entry.MediaTitle!.MediaKind == MediaKinds.Series),
+            "anime" => query.Where(entry => entry.MediaTitle!.MediaKind == MediaKinds.Anime
+                && entry.MediaTitle.Format != MediaFormats.Movie && entry.MediaTitle.Format != MediaFormats.Special),
+            _ => query.Where(_ => false)
+        };
+    }
+
+    private static int ParseSkip(string? extra)
+    {
+        if (string.IsNullOrEmpty(extra)) return 0;
+        foreach (var part in extra.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part.StartsWith("skip=", StringComparison.Ordinal)
+                && int.TryParse(part["skip=".Length..], NumberStyles.None, CultureInfo.InvariantCulture, out var skip))
+            {
+                return skip;
+            }
+        }
+
+        return 0;
+    }
+
+    private static bool IsImdbId(string? id)
+        => id is { Length: > 2 and <= 32 }
+           && id.StartsWith("tt", StringComparison.Ordinal)
+           && id[2..].All(char.IsAsciiDigit);
+
+    private static Dictionary<string, string> BuildMetaIds(
+        string? imdbId,
+        int? kitsuId,
+        IEnumerable<(string Provider, string ExternalId)> links)
+    {
+        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (imdbId is not null) ids["imdb"] = imdbId;
+        if (kitsuId is > 0) ids["kitsu"] = kitsuId.Value.ToString(CultureInfo.InvariantCulture);
+
+        foreach (var (provider, externalId) in links)
+        {
+            switch (provider)
+            {
+                case "anilist" when !ids.ContainsKey("anilist") && externalId.Length > 0 && externalId.All(char.IsAsciiDigit):
+                    ids["anilist"] = externalId;
+                    break;
+                case "myanimelist" when !ids.ContainsKey("mal") && TryStripPrefix(externalId, "anime:", out var malId):
+                    ids["mal"] = malId;
+                    break;
+                case "simkl" when !ids.ContainsKey("simkl") && TryStripAnyPrefix(externalId, ["anime:", "tv:", "movie:"], out var simklId):
+                    ids["simkl"] = simklId;
+                    break;
+            }
+        }
+
+        return ids;
+    }
+
+    private static bool TryStripPrefix(string value, string prefix, out string digits)
+    {
+        if (value.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            var rest = value[prefix.Length..];
+            if (rest.Length > 0 && rest.All(char.IsAsciiDigit))
+            {
+                digits = rest;
+                return true;
+            }
+        }
+
+        digits = "";
+        return false;
+    }
+
+    private static bool TryStripAnyPrefix(string value, string[] prefixes, out string digits)
+    {
+        foreach (var prefix in prefixes)
+        {
+            if (TryStripPrefix(value, prefix, out digits)) return true;
+        }
+
+        digits = "";
+        return false;
+    }
+
+    private static string BuildWatchStateVersionSeed(
+        string[] watched,
+        SortedDictionary<string, WatchCount>? counts,
+        List<NextUpItem>? nextUp)
+    {
+        if (counts is not { Count: > 0 } && nextUp is not { Count: > 0 })
+            return string.Join('\n', watched);
+
+        var lines = new List<string>(watched.Length + (counts?.Count ?? 0) + (nextUp?.Count ?? 0) + 2);
+        lines.AddRange(watched);
+        if (counts is { Count: > 0 })
+        {
+            lines.Add("--counts--");
+            foreach (var (key, count) in counts)
+                lines.Add(FormattableString.Invariant($"{key}={count.Watched}/{count.Total}"));
+        }
+
+        if (nextUp is { Count: > 0 })
+        {
+            lines.Add("--nextUp--");
+            foreach (var item in nextUp)
+                lines.Add(FormattableString.Invariant($"{item.Type}|{item.MetaId}|{item.VideoId}|{item.Season}|{item.Episode}|{item.At}"));
+        }
+
+        return string.Join('\n', lines);
     }
 
     private string? ReadTokenHash()
@@ -501,12 +925,17 @@ public sealed class AioStreamsWatchStateController(
 
     private IQueryable<ImdbTvRoute> QueryVerifiedImdbTvRoutes(Guid[] titleIds) =>
         from coordinates in MediaEpisodeIdentityService.QueryVerifiedSimklEpisodeCoordinates(db, titleIds)
+        join episode in db.MediaEpisodes on coordinates.MediaEpisodeId equals episode.Id
         join link in db.MediaProviderLinks on coordinates.MediaTitleId equals link.MediaTitleId
         where link.Provider == "imdb" && link.LastVerifiedAt != null && link.MediaTitle!.MediaKind == MediaKinds.Series
         select new ImdbTvRoute
         {
-            MediaEpisodeId = coordinates.MediaEpisodeId, ImdbId = link.ExternalId,
-            Season = coordinates.SeasonNumber, Episode = coordinates.SeasonEpisodeNumber
+            MediaTitleId = coordinates.MediaTitleId,
+            MediaEpisodeId = coordinates.MediaEpisodeId,
+            EpisodeNumber = episode.EpisodeNumber,
+            ImdbId = link.ExternalId,
+            Season = coordinates.SeasonNumber,
+            Episode = coordinates.SeasonEpisodeNumber
         };
 
     private Task<AnimeProviderLink?> FindAnimeLinkAsync(Guid titleId, CancellationToken cancellationToken) =>
@@ -602,13 +1031,20 @@ public sealed class AioStreamsWatchStateController(
             .SingleOrDefaultAsync(cancellationToken);
     }
 
-    private async Task<bool> AdvanceProgressAsync(Guid entryId, long playedAt, CancellationToken cancellationToken)
+    private async Task<(bool Changed, bool Completed)> AdvanceProgressAsync(Guid entryId, long playedAt,
+        CancellationToken cancellationToken)
     {
         var state = await db.MediaLibraryEntries.Where(entry => entry.Id == entryId)
-            .Select(entry => new { Progress = entry.ProgressEpisodes ?? 0, entry.AioStreamsProgressResetAt })
+            .Select(entry => new
+            {
+                Progress = entry.ProgressEpisodes ?? 0,
+                entry.AioStreamsProgressResetAt,
+                entry.Status,
+                entry.MediaTitle!.EpisodeCount
+            })
             .SingleAsync(cancellationToken);
         // The wire timestamp has second precision. A manual reset takes precedence in its own second.
-        if (playedAt <= state.AioStreamsProgressResetAt) return false;
+        if (playedAt <= state.AioStreamsProgressResetAt) return (false, false);
 
         var resetAt = state.AioStreamsProgressResetAt;
         var completed = await (from watch in db.AioStreamsWatchEvents
@@ -623,15 +1059,27 @@ public sealed class AioStreamsWatchStateController(
             next = number;
         }
 
-        if (next == state.Progress) return false;
+        if (next == state.Progress) return (false, false);
+        var reachedFinalEpisode = state.EpisodeCount is > 0 && next >= state.EpisodeCount.Value
+            && state.Status != MediaLibraryStatuses.Completed;
         var now = clock.GetUtcNow();
-        return await db.MediaLibraryEntries.Where(entry => entry.Id == entryId)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(entry => entry.ProgressEpisodes, next)
-                .SetProperty(entry => entry.LastLocalEditAt, now)
-                .SetProperty(entry => entry.UpdatedAt, now)
-                .SetProperty(entry => entry.LastMutationSource, MediaMutationSources.AioStreamsWatchState),
-                cancellationToken) > 0;
+        var updated = reachedFinalEpisode
+            ? await db.MediaLibraryEntries.Where(entry => entry.Id == entryId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(entry => entry.ProgressEpisodes, next)
+                    .SetProperty(entry => entry.Status, MediaLibraryStatuses.Completed)
+                    .SetProperty(entry => entry.LastLocalEditAt, now)
+                    .SetProperty(entry => entry.UpdatedAt, now)
+                    .SetProperty(entry => entry.LastMutationSource, MediaMutationSources.AioStreamsWatchState),
+                    cancellationToken) > 0
+            : await db.MediaLibraryEntries.Where(entry => entry.Id == entryId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(entry => entry.ProgressEpisodes, next)
+                    .SetProperty(entry => entry.LastLocalEditAt, now)
+                    .SetProperty(entry => entry.UpdatedAt, now)
+                    .SetProperty(entry => entry.LastMutationSource, MediaMutationSources.AioStreamsWatchState),
+                    cancellationToken) > 0;
+        return (updated, updated && reachedFinalEpisode);
     }
 
     private static bool TryParseKitsuEpisode(string videoId, out int entry, out int episode)
@@ -663,9 +1111,39 @@ public sealed class AioStreamsWatchStateController(
     private sealed record BoundEpisode(Guid EntryId, Guid? Id, AnimeEpisodeRoute? MissingAnimeEpisode = null,
         Guid? ImdbTvTitleId = null);
 
+    private sealed record PairingInfo(int UserId, bool SyncLibraryWatchState);
+
+    private sealed record CatalogMeta(
+        string Id,
+        string Type,
+        string Name,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Poster,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Background,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Description,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReleaseInfo,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, string>? Ids);
+
+    private sealed record WatchCount(int Watched, int Total);
+
+    private sealed record NextUpItem(
+        string Type,
+        string MetaId,
+        string VideoId,
+        int Season,
+        int Episode,
+        long At);
+
+    private sealed record WatchedPayload(
+        string[] Movies,
+        string[] Episodes,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SortedDictionary<string, WatchCount>? Counts,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NextUpItem[]? NextUp);
+
     private sealed class ImdbTvRoute
     {
+        public Guid MediaTitleId { get; init; }
         public Guid MediaEpisodeId { get; init; }
+        public int EpisodeNumber { get; init; }
         public required string ImdbId { get; init; }
         public int Season { get; init; }
         public int Episode { get; init; }

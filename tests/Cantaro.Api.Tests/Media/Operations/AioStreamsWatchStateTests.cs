@@ -1492,6 +1492,201 @@ public sealed class AioStreamsWatchStateTests
         return entry;
     }
 
+    [PostgresFact]
+    public async Task ServesStatusCatalogsWithPlayableIdsAndPagination()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var fixture = await Fixture.StartAsync(schema.Db);
+
+        using var manifestResponse = await fixture.Client.GetAsync(fixture.Authorize($"{Route}/manifest.json"));
+        manifestResponse.EnsureSuccessStatusCode();
+        var manifest = await manifestResponse.Content.ReadFromJsonAsync<JsonElement>();
+        var catalogs = manifest.GetProperty("catalogs").EnumerateArray().ToArray();
+        Assert.Equal(18, catalogs.Length);
+        Assert.Contains(catalogs, c => c.GetProperty("type").GetString() == "anime"
+            && c.GetProperty("id").GetString() == "cantaro-watching");
+        Assert.Contains(catalogs, c => c.GetProperty("type").GetString() == "movie"
+            && c.GetProperty("id").GetString() == "cantaro-completed");
+        Assert.Contains(catalogs, c => c.GetProperty("type").GetString() == "series"
+            && c.GetProperty("id").GetString() == "cantaro-dropped");
+
+        var plannedMovie = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Planned Movie", MediaKind = MediaKinds.Movie,
+            PosterUrl = "https://img.test/planned.jpg", StartYear = 2024,
+            PrimaryProgressDimension = MediaProgressDimensions.CompletionOnly,
+            ReleaseStatusDimension = MediaProgressDimensions.CompletionOnly
+        };
+        var unlinkedMovie = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Unlinked Movie", MediaKind = MediaKinds.Movie,
+            PrimaryProgressDimension = MediaProgressDimensions.CompletionOnly,
+            ReleaseStatusDimension = MediaProgressDimensions.CompletionOnly
+        };
+        var manga = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Some Manga", MediaKind = MediaKinds.Manga,
+            PrimaryProgressDimension = MediaProgressDimensions.Chapter,
+            ReleaseStatusDimension = MediaProgressDimensions.Chapter
+        };
+        var droppedSeries = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Dropped Show", MediaKind = MediaKinds.Series,
+            PrimaryProgressDimension = MediaProgressDimensions.Episode,
+            ReleaseStatusDimension = MediaProgressDimensions.Episode
+        };
+        AddLink(schema.Db, plannedMovie, "imdb", "tt2000001");
+        AddLink(schema.Db, droppedSeries, "imdb", "tt2000002");
+        schema.Db.AddRange(
+            new MediaLibraryEntry { Id = Guid.NewGuid(), UserId = 1, MediaTitle = plannedMovie, Status = MediaLibraryStatuses.Planned },
+            new MediaLibraryEntry { Id = Guid.NewGuid(), UserId = 1, MediaTitle = unlinkedMovie, Status = MediaLibraryStatuses.Planned },
+            new MediaLibraryEntry { Id = Guid.NewGuid(), UserId = 1, MediaTitle = manga, Status = MediaLibraryStatuses.Current },
+            new MediaLibraryEntry { Id = Guid.NewGuid(), UserId = 1, MediaTitle = droppedSeries, Status = MediaLibraryStatuses.Dropped });
+        await schema.Db.SaveChangesAsync();
+
+        var watchingAnime = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/anime/cantaro-watching.json"));
+        var animeMeta = Assert.Single(watchingAnime.GetProperty("metas").EnumerateArray());
+        Assert.Equal("kitsu:1", animeMeta.GetProperty("id").GetString());
+        Assert.Equal("anime", animeMeta.GetProperty("type").GetString());
+        Assert.Equal("Owned demo", animeMeta.GetProperty("name").GetString());
+        Assert.Equal("1", animeMeta.GetProperty("ids").GetProperty("kitsu").GetString());
+        Assert.Equal("37089", animeMeta.GetProperty("ids").GetProperty("simkl").GetString());
+
+        var plannedMovies = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/movie/cantaro-planning.json"));
+        var movieMeta = Assert.Single(plannedMovies.GetProperty("metas").EnumerateArray());
+        Assert.Equal("tt2000001", movieMeta.GetProperty("id").GetString());
+        Assert.Equal("Planned Movie", movieMeta.GetProperty("name").GetString());
+        Assert.Equal("https://img.test/planned.jpg", movieMeta.GetProperty("poster").GetString());
+        Assert.Equal("2024", movieMeta.GetProperty("releaseInfo").GetString());
+
+        var skippedMovies = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/movie/cantaro-planning/skip=1.json"));
+        Assert.Empty(skippedMovies.GetProperty("metas").EnumerateArray());
+
+        var droppedShows = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            fixture.Authorize($"{Route}/catalog/series/cantaro-dropped.json"));
+        Assert.Equal("tt2000002", Assert.Single(droppedShows.GetProperty("metas").EnumerateArray())
+            .GetProperty("id").GetString());
+
+        using var unknownCatalog = await fixture.Client.GetAsync(
+            fixture.Authorize($"{Route}/catalog/movie/cantaro-unknown.json"));
+        Assert.Equal(HttpStatusCode.NotFound, unknownCatalog.StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task FinalEpisodePushCompletesSeriesWithoutRevertingCompletedOrChangingNonFinalStatus()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var fixture = await Fixture.StartAsync(schema.Db);
+
+        var entry = await schema.Db.MediaLibraryEntries.Include(e => e.MediaTitle).SingleAsync();
+        entry.MediaTitle!.EpisodeCount = 2;
+        entry.Status = MediaLibraryStatuses.Planned;
+        var account = new ConnectedServiceAccount { UserId = 1, Service = "simkl", ExternalAccountId = "simkl-user-1" };
+        schema.Db.Add(account);
+        AddProviderBinding(schema.Db, entry, account.ExternalAccountId, account);
+        await schema.Db.SaveChangesAsync();
+
+        // Watching episode 1 advances progress, but must NOT change Planned -> Watching.
+        await fixture.ExpectPushAsync(Event("ep1", "played", At), HttpStatusCode.NoContent);
+        await schema.Db.Entry(entry).ReloadAsync();
+        Assert.Equal(1, entry.ProgressEpisodes);
+        Assert.Equal(MediaLibraryStatuses.Planned, entry.Status);
+        var opsAfterEp1 = await schema.Db.MediaProviderOperations.ToListAsync();
+        Assert.Single(opsAfterEp1);
+        Assert.Equal(MediaProviderOperationTypes.UpdateProgress, opsAfterEp1[0].OperationType);
+
+        // Watching final episode 2 advances progress to 2 and sets status -> Completed + enqueues status update.
+        await fixture.ExpectPushAsync(
+            new("ep2", "played", "episode", At + 10, MetaId, "kitsu:1:2", 1, 2, null, 9_000, null),
+            HttpStatusCode.NoContent,
+            $"{Route}/watch_state/push/anime/kitsu%3A1%3A2.json");
+        await schema.Db.Entry(entry).ReloadAsync();
+        Assert.Equal(2, entry.ProgressEpisodes);
+        Assert.Equal(MediaLibraryStatuses.Completed, entry.Status);
+        var opsAfterEp2 = await schema.Db.MediaProviderOperations.OrderBy(op => op.CreatedAt).ToListAsync();
+        Assert.Contains(opsAfterEp2, op => op.OperationType == MediaProviderOperationTypes.UpdateStatus);
+
+        // Rewatching episode 1 of an already-Completed show keeps status Completed.
+        await fixture.ExpectPushAsync(Event("rewatch-ep1", "played", At + 20), HttpStatusCode.NoContent);
+        await schema.Db.Entry(entry).ReloadAsync();
+        Assert.Equal(MediaLibraryStatuses.Completed, entry.Status);
+    }
+
+    [PostgresFact]
+    public async Task SyncLibraryWatchStateSettingControlsPullOfCantaroWatchingAndCompletedState()
+    {
+        const string pairingPath = "/api/media/aiostreams-pairing";
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var fixture = await Fixture.StartAsync(schema.Db);
+
+        // Set up anime (Watching, 1/2), completed movie, and watching TV series (1/2) — with NO AIOStreams watch events.
+        var animeEntry = await schema.Db.MediaLibraryEntries.Include(e => e.MediaTitle).SingleAsync();
+        animeEntry.MediaTitle!.EpisodeCount = 2;
+        animeEntry.Status = MediaLibraryStatuses.Current;
+        animeEntry.ProgressEpisodes = 1;
+
+        var movie = new MediaTitle
+        {
+            Id = Guid.NewGuid(), CanonicalTitle = "Completed Movie", MediaKind = MediaKinds.Movie,
+            PrimaryProgressDimension = MediaProgressDimensions.CompletionOnly,
+            ReleaseStatusDimension = MediaProgressDimensions.CompletionOnly
+        };
+        AddLink(schema.Db, movie, "imdb", "tt3000001");
+        schema.Db.Add(new MediaLibraryEntry
+        {
+            Id = Guid.NewGuid(), UserId = 1, MediaTitle = movie, Status = MediaLibraryStatuses.Completed
+        });
+        await AddImdbTvEntryAsync(schema.Db);
+        await schema.Db.SaveChangesAsync();
+
+        // Setting defaults to false: pull does not include Cantaro-only library state.
+        var offPull = await fixture.PullAsync();
+        Assert.Empty(offPull.GetProperty("watched").GetProperty("movies").EnumerateArray());
+        Assert.Empty(offPull.GetProperty("watched").GetProperty("episodes").EnumerateArray());
+        Assert.False(offPull.GetProperty("watched").TryGetProperty("nextUp", out _));
+
+        // Enable SyncLibraryWatchState via pairing API.
+        using var enableRequest = new HttpRequestMessage(HttpMethod.Put, $"{pairingPath}/watch-state");
+        enableRequest.Headers.Add("X-Fixture-User", "1");
+        enableRequest.Content = JsonContent.Create(new { syncLibraryWatchState = true });
+        using var enableResponse = await fixture.Client.SendAsync(enableRequest);
+        Assert.Equal(HttpStatusCode.OK, enableResponse.StatusCode);
+
+        using var statusRequest = new HttpRequestMessage(HttpMethod.Get, pairingPath);
+        statusRequest.Headers.Add("X-Fixture-User", "1");
+        using var statusResponse = await fixture.Client.SendAsync(statusRequest);
+        Assert.True((await statusResponse.Content.ReadFromJsonAsync<JsonElement>())
+            .GetProperty("syncLibraryWatchState").GetBoolean());
+
+        var onPull = await fixture.PullAsync();
+        var watched = onPull.GetProperty("watched");
+        Assert.Equal(["tt3000001"], watched.GetProperty("movies").Deserialize<string[]>()!);
+        var episodes = watched.GetProperty("episodes").Deserialize<string[]>()!;
+        Assert.Contains("kitsu:1:1", episodes);
+        Assert.Contains($"{TvMetaId}:1:1", episodes);
+
+        var counts = watched.GetProperty("counts");
+        Assert.Equal(1, counts.GetProperty("kitsu:1").GetProperty("watched").GetInt32());
+        Assert.Equal(2, counts.GetProperty("kitsu:1").GetProperty("total").GetInt32());
+        Assert.Equal(1, counts.GetProperty(TvMetaId).GetProperty("watched").GetInt32());
+
+        var nextUp = watched.GetProperty("nextUp").EnumerateArray().ToArray();
+        Assert.Contains(nextUp, item => item.GetProperty("type").GetString() == "anime"
+            && item.GetProperty("metaId").GetString() == "kitsu:1"
+            && item.GetProperty("videoId").GetString() == "kitsu:1:2");
+        Assert.Contains(nextUp, item => item.GetProperty("type").GetString() == "series"
+            && item.GetProperty("metaId").GetString() == TvMetaId
+            && item.GetProperty("videoId").GetString() == $"{TvMetaId}:2:1");
+
+        // Version gate holds when nothing changed.
+        var version = onPull.GetProperty("version").GetString();
+        var gated = await fixture.PullAsync(version);
+        Assert.False(gated.TryGetProperty("watched", out _));
+    }
+
     private static async Task RefreshImdbTvCatalogAsync(ApplicationDbContext db, Guid titleId, bool replaceCoordinates = false)
     {
         var mappings = new MediaProviderSeasonMappingService(db, NullLogger<MediaProviderSeasonMappingService>.Instance);

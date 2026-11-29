@@ -26,6 +26,7 @@ export function AioStreamsPairingPanel() {
   const [manifestUrl, setManifestUrl] = useState('');
   const [instanceUrl, setInstanceUrl] = useState('');
   const [savedInstanceUrl, setSavedInstanceUrl] = useState('');
+  const [syncLibraryWatchState, setSyncLibraryWatchState] = useState(false);
   const [showManage, setShowManage] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copiedAt, setCopiedAt] = useState<number | null>(null);
@@ -40,6 +41,7 @@ export function AioStreamsPairingPanel() {
         setPaired(status.paired);
         setInstanceUrl(status.playbackInstanceUrl ?? '');
         setSavedInstanceUrl(status.playbackInstanceUrl ?? '');
+        setSyncLibraryWatchState(status.syncLibraryWatchState ?? false);
       })
       .catch(() => {
         if (!controller.signal.aborted) setError('Could not load the AIOStreams connection.');
@@ -71,9 +73,29 @@ export function AioStreamsPairingPanel() {
       setManifestUrl('');
       setInstanceUrl('');
       setSavedInstanceUrl('');
+      setSyncLibraryWatchState(false);
       setShowManage(false);
     } catch {
       setError('Could not update the AIOStreams connection.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveWatchStateSync(enabled: boolean) {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`${aioStreamsPairingEndpoint}/watch-state`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ syncLibraryWatchState: enabled }),
+      });
+      if (!response.ok) throw new Error();
+      const settings = await response.json() as { syncLibraryWatchState: boolean };
+      setSyncLibraryWatchState(settings.syncLibraryWatchState);
+    } catch {
+      setError('Could not update the AIOStreams sync setting.');
     } finally {
       setBusy(false);
     }
@@ -142,9 +164,11 @@ export function AioStreamsPairingPanel() {
           busy={busy}
           instanceUrl={instanceUrl}
           savedInstanceUrl={savedInstanceUrl}
+          syncLibraryWatchState={syncLibraryWatchState}
           manifestUrl={manifestUrl}
           onInstanceUrlChange={setInstanceUrl}
           onSaveInstance={saveInstance}
+          onSyncLibraryWatchStateChange={saveWatchStateSync}
           onUpdatePairing={update}
           onCopyManifestUrl={copyManifestUrl}
         />
@@ -155,15 +179,17 @@ export function AioStreamsPairingPanel() {
 }
 
 function PairingManagement({
-  busy, instanceUrl, savedInstanceUrl, manifestUrl,
-  onInstanceUrlChange, onSaveInstance, onUpdatePairing, onCopyManifestUrl,
+  busy, instanceUrl, savedInstanceUrl, syncLibraryWatchState, manifestUrl,
+  onInstanceUrlChange, onSaveInstance, onSyncLibraryWatchStateChange, onUpdatePairing, onCopyManifestUrl,
 }: {
   busy: boolean;
   instanceUrl: string;
   savedInstanceUrl: string;
+  syncLibraryWatchState: boolean;
   manifestUrl: string;
   onInstanceUrlChange: (url: string) => void;
   onSaveInstance: () => Promise<void>;
+  onSyncLibraryWatchStateChange: (enabled: boolean) => Promise<void>;
   onUpdatePairing: (method: 'PUT' | 'DELETE') => Promise<void>;
   onCopyManifestUrl: () => Promise<void>;
 }) {
@@ -180,6 +206,18 @@ function PairingManagement({
         }} className={disconnectButton}>
           Disconnect
         </button>
+      </div>
+      <div className="pb-3">
+        <label className="inline-flex items-center gap-2 text-sm text-content">
+          <input
+            type="checkbox"
+            checked={syncLibraryWatchState}
+            disabled={busy}
+            onChange={event => void onSyncLibraryWatchStateChange(event.target.checked)}
+            className="size-4 accent-personal-accent"
+          />
+          Sync watching and completed state to AIOStreams
+        </label>
       </div>
       <form className="space-y-2 pb-3" onSubmit={event => {
         event.preventDefault();

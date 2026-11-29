@@ -59,6 +59,11 @@ namespace Cantaro.Api.Migrations
                         .HasMaxLength(2048)
                         .HasColumnType("character varying(2048)");
 
+                    b.Property<bool>("SyncLibraryWatchState")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
                     b.Property<string>("TokenHash")
                         .IsRequired()
                         .HasMaxLength(43)
