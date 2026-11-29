@@ -152,11 +152,12 @@ public class MediaObservationMatchingServiceTests
     }
 
     [Fact]
-    public async Task ProcessObservation_PrefersExactAliasOverReorderedWords()
+    public async Task ProcessObservation_PrefersExactAliasOverRelatedTitleWithReorderedWords()
     {
         await using var fixture = await ObservationTestFixture.CreateAsync();
-        var exact = fixture.SeedTitle("City Hunter", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
-        fixture.SeedTitle("Hunter City", MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var exact = fixture.SeedTitle("City Hunter", MediaKinds.Anime, format: MediaFormats.Tv);
+        var reordered = fixture.SeedTitle("Hunter City", MediaKinds.Anime, format: MediaFormats.Tv);
+        fixture.SeedSequel(exact, reordered);
         var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
             "City Hunter", """{"episodeNumber":1}""");
 
@@ -190,6 +191,77 @@ public class MediaObservationMatchingServiceTests
         var accepted = Assert.Single(persisted.Candidates, candidate => candidate.IsAccepted);
         Assert.Equal(fuzzy.Id, accepted.MediaTitleId);
         Assert.Equal(accepted.Id, persisted.AcceptedCandidateId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_UsesFuzzyMatchWhenOnlyGeneratedSeasonAliasIsEligible()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string seriesTitle = "The Silver Lantern Guides Travelers Home";
+        fixture.SeedTitle(seriesTitle, MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        fixture.SeedTitle($"{seriesTitle} 2", MediaKinds.Anime, episodeCount: 24, format: MediaFormats.Tv);
+        var fuzzy = fixture.SeedTitle("The Silver Lantern Guides Home Travelers", MediaKinds.Anime,
+            episodeCount: 24, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, "EPISODE13",
+            seriesTitle, """
+            {"seriesTitle":"The Silver Lantern Guides Travelers Home","seasonNumber":2,
+             "providerSeriesId":"SERIES1","providerSeasonId":"SEASON2","episodeNumber":13}
+            """);
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        Assert.Equal(MediaObservationStatuses.Matched, observation.MatchStatus);
+        Assert.Equal(fuzzy.Id, observation.MediaTitleId);
+    }
+
+    [Fact]
+    public async Task ProcessObservation_DoesNotResolveExactAliasTieUsingFuzzyPrivateLibraryTitle()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        var first = fixture.SeedTitle("City Hunter", MediaKinds.Anime, format: MediaFormats.Tv);
+        var second = fixture.SeedTitle("City Hunter", MediaKinds.Anime, format: MediaFormats.Tv);
+        var reordered = fixture.SeedTitle("Hunter City", MediaKinds.Anime, format: MediaFormats.Tv);
+        fixture.SeedLibraryEntry(reordered);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            "City Hunter", """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        Assert.Equal(MediaObservationStatuses.Ambiguous, observation.MatchStatus);
+        Assert.Null(observation.MediaTitleId);
+        Assert.Equal(new[] { first.Id, second.Id }.Order(),
+            observation.Candidates.Select(candidate => candidate.MediaTitleId).Order());
+    }
+
+    [Fact]
+    public async Task ProcessObservation_LeavesFuzzyTieAmbiguousWhenCandidateOmitsLeadingSearchWords()
+    {
+        await using var fixture = await ObservationTestFixture.CreateAsync();
+        const string observedTitle = "The Silver Lantern Guides Travelers Across Silent Mountains Beyond Hidden Rivers Under Winter Skies";
+        var titleWithoutLeadingWords = fixture.SeedTitle(
+            "The Guides Travelers Across Silent Mountains Beyond Hidden Rivers Under Winter Skies",
+            MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var titleWithoutTrailingWords = fixture.SeedTitle(
+            "The Silver Lantern Guides Travelers Across Silent Mountains Beyond Hidden Rivers Under",
+            MediaKinds.Anime, episodeCount: 12, format: MediaFormats.Tv);
+        var observation = fixture.SeedObservation(MediaObservationSiteIdentifiers.Crunchyroll, null,
+            observedTitle, """{"episodeNumber":1}""");
+
+        await fixture.Service.ProcessObservationAsync(observation.Id, CancellationToken.None);
+
+        var persisted = await fixture.DbContext.MediaObservations.AsNoTracking()
+            .Include(row => row.Candidates).SingleAsync(row => row.Id == observation.Id);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, persisted.MatchStatus);
+        Assert.Null(persisted.MediaTitleId);
+        Assert.Null(persisted.AcceptedCandidateId);
+        Assert.Equal(2, persisted.Candidates.Count);
+        Assert.Contains(persisted.Candidates, candidate => candidate.MediaTitleId == titleWithoutLeadingWords.Id);
+        Assert.Contains(persisted.Candidates, candidate => candidate.MediaTitleId == titleWithoutTrailingWords.Id);
+        Assert.All(persisted.Candidates, candidate =>
+        {
+            Assert.Equal(0.8571m, candidate.Score);
+            Assert.False(candidate.IsAccepted);
+        });
     }
 
     [Fact]

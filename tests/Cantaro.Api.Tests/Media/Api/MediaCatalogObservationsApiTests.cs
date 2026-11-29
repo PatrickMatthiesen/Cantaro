@@ -1764,6 +1764,80 @@ public class MediaCatalogObservationsApiTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Submit_IncomingMovieEdgeAllowsOnlyProvenLocalNumbering(bool localNumbering, bool movieBeforeOva)
+    {
+        await using var fixture = await CatalogFixture.CreateAsync();
+        var db = fixture.Db;
+        var request = CreateCumulativeSplitSeasonRequest();
+        var firstTv = fixture.AddTitle(request.SeriesTitle, 12, 2020, MediaFormats.Tv);
+        var movie = fixture.AddTitle($"{request.SeriesTitle} Movie", 1, 2021, MediaFormats.Movie);
+        var secondTv = fixture.AddTitle($"{request.SeriesTitle} Continuation", 24, 2022, MediaFormats.Tv);
+        var seasonTwo = fixture.AddTitle($"{request.SeriesTitle} Season 2", 12, 2023, MediaFormats.Tv);
+        var partTwo = fixture.AddTitle($"{request.SeriesTitle} Season 2 Part 2", 12, 2024, MediaFormats.Tv);
+        fixture.AddLibraryEntry(firstTv, "100");
+        fixture.AddLibraryEntry(movie, "101");
+        fixture.AddLibraryEntry(secondTv, "102");
+        fixture.AddLibraryEntry(seasonTwo, "103");
+        fixture.AddLibraryEntry(partTwo, "104");
+        var ova = movieBeforeOva ? fixture.AddTitle($"{request.SeriesTitle} OVA", 1, 2023, MediaFormats.Ova) : null;
+        if (ova is not null)
+        {
+            fixture.AddLibraryEntry(ova, "105");
+        }
+        await db.SaveChangesAsync();
+
+        var links = await db.MediaProviderLinks.AsNoTracking().ToDictionaryAsync(link => link.MediaTitleId);
+        db.MediaTitleRelations.AddRange(
+            CreateSplitSeasonSequel(firstTv, movie, links[firstTv.Id].RelationsLastVerifiedAt!.Value),
+            CreateSplitSeasonSequel(movie, ova ?? secondTv, links[movie.Id].RelationsLastVerifiedAt!.Value),
+            CreateSplitSeasonSequel(secondTv, seasonTwo, links[secondTv.Id].RelationsLastVerifiedAt!.Value),
+            CreateSplitSeasonSequel(seasonTwo, ova ?? partTwo, links[seasonTwo.Id].RelationsLastVerifiedAt!.Value));
+        if (ova is not null)
+        {
+            db.MediaTitleRelations.Add(
+                CreateSplitSeasonSequel(ova, partTwo, links[ova.Id].RelationsLastVerifiedAt!.Value));
+        }
+        await db.SaveChangesAsync();
+
+        if (localNumbering)
+        {
+            foreach (var episode in request.Episodes)
+            {
+                episode.EpisodeNumber -= 24;
+            }
+            var initial = GetResponse(await fixture.Controller.Submit(request, default));
+            Assert.Equal(MediaCatalogObservationStatuses.Accepted, initial.Status);
+            var ranges = db.MediaProviderSeasonMappings.AsNoTracking().OrderBy(row => row.ProviderEpisodeStart)
+                .Select(row => new { row.Id, row.MediaTitleId, row.ProviderEpisodeStart,
+                    row.ProviderEpisodeEnd, row.EpisodeOffset, row.LastObservedAt, row.LastVerifiedAt });
+            var saved = await ranges.ToListAsync();
+            Assert.Equal(2, saved.Count);
+
+            request.Episodes = request.Episodes.Where(episode => episode.EpisodeNumber is >= 11 and <= 14).ToList();
+            request.ObservedAt = request.ObservedAt!.Value.AddMinutes(1);
+            var replay = GetResponse(await fixture.Controller.Submit(request, default));
+            Assert.Equal(MediaCatalogObservationStatuses.Accepted, replay.Status);
+            Assert.Equal(MediaObservationStatuses.Matched, replay.MatchStatus);
+            Assert.Null(replay.ObservationId);
+            Assert.Equal(saved, await ranges.ToListAsync());
+            return;
+        }
+
+        var response = GetResponse(await fixture.Controller.Submit(request, default));
+
+        Assert.Equal(MediaCatalogObservationStatuses.PendingMatch, response.Status);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, response.MatchStatus);
+        Assert.Equal(24, response.RecordedEpisodeCount);
+        Assert.NotNull(response.ObservationId);
+        Assert.Null(response.MatchedMediaTitleId);
+        Assert.Empty(await db.MediaProviderSeasonMappings.ToListAsync());
+        Assert.Empty(await db.MediaProviderEpisodeMappings.ToListAsync());
+    }
+
+    [Theory]
     [InlineData(false, "Example Series")]
     [InlineData(true, "Example Series")]
     [InlineData(false, "JoJo's Show")]
