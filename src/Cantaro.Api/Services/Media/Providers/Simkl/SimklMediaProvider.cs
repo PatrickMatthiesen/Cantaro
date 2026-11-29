@@ -472,9 +472,10 @@ public sealed class SimklMediaProvider(
             if (checkVersion && id.Type != "movie")
             {
                 verifiedEpisodes = remoteItem?.WatchedEpisodes ?? [];
-                var currentEpisodeKeys = verifiedEpisodes.Select(SimklJson.EpisodeKey).ToHashSet();
-                var confirmedEpisodeKeys = request.ConfirmedSimklEpisodeKeys;
-                if (!expectMissing && (confirmedEpisodeKeys is null || !currentEpisodeKeys.SetEquals(confirmedEpisodeKeys)))
+                var confirmedHistory = request.ConfirmedSimklWatchHistory;
+                if (remoteItem?.HasIncompleteSimklWatchHistory == true
+                    || !expectMissing && (confirmedHistory is null
+                        || !verifiedEpisodes.Select(SimklJson.WatchHistoryKey).ToHashSet().SetEquals(confirmedHistory)))
                 {
                     throw new PlatformApiException(
                         "platform_sync_conflict", "SIMKL episode history could not be verified against the sync preview. Create a new preview.", 409);
@@ -498,6 +499,7 @@ public sealed class SimklMediaProvider(
                 var current = await ReadLiveItemAsync(expected, id, cancellationToken);
                 var observedEpisodes = (current?.WatchedEpisodes ?? []).Select(SimklJson.EpisodeKey).ToHashSet();
                 if (current?.LastRemoteUpdateAt is not { } version
+                    || request.UpdateProgress && current.HasIncompleteSimklWatchHistory
                     || current.Score != remoteItem?.Score
                     || current.Status != (result.AppliedStatus ?? remoteItem?.Status)
                     || !observedEpisodes.SetEquals((expectedEpisodes ?? []).Select(SimklJson.EpisodeKey)))

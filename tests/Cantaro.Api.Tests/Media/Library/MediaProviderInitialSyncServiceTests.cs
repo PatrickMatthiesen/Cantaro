@@ -646,7 +646,7 @@ public sealed class MediaProviderInitialSyncServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ApplyAsync_PersistsConfirmedSimklEpisodeKeysInQueuePayload(bool hasWatchedEpisodes)
+    public async Task ApplyAsync_PersistsConfirmedSimklWatchHistoryInQueuePayload(bool hasWatchedEpisodes)
     {
         await using var fixture = await InitialSyncFixture.CreateAsync(targetProviderId: "simkl");
         var entry = await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: "anime:042");
@@ -658,7 +658,7 @@ public sealed class MediaProviderInitialSyncServiceTests
         {
             remote.WatchedEpisodes =
             [
-                new() { SeasonNumber = 1, EpisodeNumber = 3 },
+                new() { SeasonNumber = 1, EpisodeNumber = 3, WatchedAt = remoteVersion },
                 new() { SeasonNumber = 1, EpisodeNumber = 2 },
                 new() { EpisodeNumber = 1 }
             ];
@@ -675,8 +675,8 @@ public sealed class MediaProviderInitialSyncServiceTests
         Assert.True(request.UpdateProgress);
         Assert.Equal(2, request.ProgressEpisodes);
         Assert.Equal(remoteVersion, request.LastKnownRemoteUpdateAt);
-        string[] expectedKeys = hasWatchedEpisodes ? ["1:1", "1:2", "1:3"] : [];
-        Assert.Equal(expectedKeys, request.ConfirmedSimklEpisodeKeys);
+        string[] expectedKeys = hasWatchedEpisodes ? ["1:1@", "1:2@", FormattableString.Invariant($"1:3@{remoteVersion.UtcTicks}")] : [];
+        Assert.Equal(expectedKeys, request.ConfirmedSimklWatchHistory);
     }
 
     [Theory]

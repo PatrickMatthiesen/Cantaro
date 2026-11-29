@@ -77,6 +77,7 @@ internal static class SimklJson
                 if (string.IsNullOrWhiteSpace(title)) continue;
                 var watched = type == "movie" ? null : ReadWatched(row, type);
                 var count = type == "movie" ? null : Int(row, "watched_episodes_count");
+                var incompleteHistory = count is { } reported && reported != (watched?.Count ?? 0);
                 var total = type == "movie" ? null : Int(row, "total_episodes_count");
                 var status = MapStatus(String(row, "status"));
                 var format = type switch
@@ -105,7 +106,9 @@ internal static class SimklJson
                     Score = Int(row, "user_rating") is { } rating ? rating * 10m : null,
                     ProgressEpisodes = type == "tv" ? 0 : type == "anime" ? ContiguousAnimePrefix(watched) : null,
                     WatchedEpisodes = watched,
-                    HasNonContiguousProgress = type == "tv" ? count is > 0 : HasGaps(watched, count, type),
+                    HasIncompleteSimklWatchHistory = incompleteHistory,
+                    HasNonContiguousProgress = incompleteHistory
+                        || (type == "tv" ? count is > 0 : HasGaps(watched)),
                     PrimaryProgressDimension = ProgressDimension(type),
                     ReleaseStatusDimension = ProgressDimension(type),
                     LastRemoteUpdateAt = new[] { Date(row, "last_watched_at"), Date(row, "added_to_watchlist_at"),
@@ -279,11 +282,9 @@ internal static class SimklJson
         };
     }
 
-    private static bool HasGaps(IReadOnlyList<MediaProviderWatchedEpisode>? watched, int? count, string type)
+    private static bool HasGaps(IReadOnlyList<MediaProviderWatchedEpisode>? watched)
     {
-        if (type == "movie") return false;
-        if (watched is null) return count is > 0;
-        if (count is { } total && watched.Count != total) return true;
+        if (watched is null) return false;
         var sorted = watched.OrderBy(x => x.SeasonNumber).ThenBy(x => x.EpisodeNumber).ToArray();
         if (sorted.Length == 0) return false;
         if (sorted[0].SeasonNumber != 1 || sorted[0].EpisodeNumber != 1) return true;
@@ -315,11 +316,14 @@ internal static class SimklJson
         var prefix = 0;
         while (prefix < catalog.Count && watched.Contains(EpisodeKey(catalog[prefix]))) prefix++;
         item.ProgressEpisodes = prefix;
-        item.HasNonContiguousProgress = item.WatchedEpisodes.Count != prefix;
+        item.HasNonContiguousProgress = item.HasIncompleteSimklWatchHistory || item.WatchedEpisodes.Count != prefix;
     }
 
     public static string EpisodeKey(MediaProviderWatchedEpisode episode)
-        => $"{episode.SeasonNumber ?? 1}:{episode.EpisodeNumber}";
+        => FormattableString.Invariant($"{episode.SeasonNumber ?? 1}:{episode.EpisodeNumber}");
+
+    public static string WatchHistoryKey(MediaProviderWatchedEpisode episode)
+        => FormattableString.Invariant($"{EpisodeKey(episode)}@{episode.WatchedAt?.UtcTicks}");
 
     public static object EpisodeEnvelope(SimklIdentity id, IReadOnlyCollection<MediaProviderWatchedEpisode> episodes)
     {

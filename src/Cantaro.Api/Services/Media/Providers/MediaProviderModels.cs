@@ -30,6 +30,8 @@ public class MediaProviderLibraryItem
 
     public bool HasNonContiguousProgress { get; set; }
 
+    internal bool HasIncompleteSimklWatchHistory { get; set; }
+
     public required string ProviderMediaId { get; set; }
 
     public string? ProviderLibraryEntryId { get; set; }
@@ -342,9 +344,9 @@ public class MediaLibraryStateSyncRequest : MediaProviderWriteRequest
 
     public DateTimeOffset? LastKnownRemoteUpdateAt { get; set; }
 
-    /// <summary>SIMKL watched episode keys confirmed by the preview. Null means no confirmation was recorded.</summary>
+    /// <summary>SIMKL episode coordinates and watch times confirmed by the preview. Null means no confirmation was recorded.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<string>? ConfirmedSimklEpisodeKeys { get; set; }
+    public IReadOnlyList<string>? ConfirmedSimklWatchHistory { get; set; }
 
     public bool ExpectMissingRemote { get; set; }
     public SimklWatchWriteCheckpoint? SimklWatchWrite { get; set; }

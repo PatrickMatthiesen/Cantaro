@@ -95,7 +95,7 @@ public sealed class SimklMediaProviderTests
             UpdateScore = false,
             WatchedEpisodes = [],
             LastKnownRemoteUpdateAt = imported.LastRemoteUpdateAt,
-            ConfirmedSimklEpisodeKeys = imported.WatchedEpisodes!.Select(SimklJson.EpisodeKey).ToArray()
+            ConfirmedSimklWatchHistory = imported.WatchedEpisodes!.Select(SimklJson.WatchHistoryKey).ToArray()
         };
 
         episode = 2;
@@ -111,7 +111,7 @@ public sealed class SimklMediaProviderTests
             fixture.Handler.Paths.Skip(callsBeforePreview));
         Assert.Equal(imported.LastRemoteUpdateAt, fresh.LastRemoteUpdateAt);
         Assert.Equal("1:2", SimklJson.EpisodeKey(Assert.Single(fresh.WatchedEpisodes!)));
-        request.ConfirmedSimklEpisodeKeys = fresh.WatchedEpisodes!.Select(SimklJson.EpisodeKey).ToArray();
+        request.ConfirmedSimklWatchHistory = fresh.WatchedEpisodes!.Select(SimklJson.WatchHistoryKey).ToArray();
         var callsBeforeWrite = fixture.Handler.Paths.Count;
         await fixture.Provider.SyncLibraryStateAsync(1, request, default);
         Assert.Equal(["/sync/all-items/anime", "/sync/history/remove"], fixture.Handler.Paths.Skip(callsBeforeWrite));
@@ -447,6 +447,8 @@ public sealed class SimklMediaProviderTests
     [Theory]
     [InlineData("anime:123", "episode-added")]
     [InlineData("anime:00123", "episode-added")]
+    [InlineData("anime:123", "count-mismatch")]
+    [InlineData("anime:123", "rewatched")]
     [InlineData("anime:123", "version-changed")]
     [InlineData("anime:123", "item-removed")]
     [InlineData("anime:123", "item-added")]
@@ -462,10 +464,15 @@ public sealed class SimklMediaProviderTests
             var version = repeatedRead && change == "version-changed" ? 2 : 1;
             var addedEpisode = repeatedRead && change == "episode-added"
                 ? """,{"number":4}""" : "";
+            var count = repeatedRead && (change is "episode-added" or "count-mismatch") ? 4 : 3;
+            var watchedDay = repeatedRead && change == "rewatched" ? 30 : 29;
             return Json($$$"""
                 {"anime":[{"status":"watching","updated_at":"2026-09-0{{{version}}}T00:00:00Z",
+                  "watched_episodes_count":{{{count}}},"user_rated_at":"2026-09-01T00:00:00Z",
+                  "last_watched_at":"2026-08-{{{watchedDay}}}T00:00:00Z",
                   "show":{"title":"Anime","ids":{"simkl":123}},
-                  "seasons":[{"number":1,"episodes":[{"number":1},{"number":2},{"number":3}{{{addedEpisode}}}]}]}]}
+                  "seasons":[{"number":1,"episodes":[{"number":1},{"number":2},
+                    {"number":3,"watched_at":"2026-08-{{{watchedDay}}}T00:00:00Z"}{{{addedEpisode}}}]}]}]}
                 """);
         }
 
@@ -488,7 +495,7 @@ public sealed class SimklMediaProviderTests
             Score = 80m,
             WatchedEpisodes = [new() { EpisodeNumber = 1 }, new() { EpisodeNumber = 2 }],
             LastKnownRemoteUpdateAt = previousItem?.LastRemoteUpdateAt,
-            ConfirmedSimklEpisodeKeys = previousItem?.WatchedEpisodes?.Select(SimklJson.EpisodeKey).ToArray(),
+            ConfirmedSimklWatchHistory = previousItem?.WatchedEpisodes?.Select(SimklJson.WatchHistoryKey).ToArray(),
             ExpectMissingRemote = previousItem is null,
             WriteAccount = MediaProviderWriteAccount.From(account)
         };
@@ -506,7 +513,7 @@ public sealed class SimklMediaProviderTests
     [InlineData("unchanged")]
     [InlineData("same-timestamp-edit")]
     [InlineData("legacy")]
-    public async Task VersionedProgressSyncRequiresConfirmedEpisodeKeysBeforeWriting(string scenario)
+    public async Task VersionedProgressSyncRequiresConfirmedWatchHistoryBeforeWriting(string scenario)
     {
         // The same-timestamp edit differs from the confirmed keys alone.
         var addedEpisode = scenario == "same-timestamp-edit" ? """,{"number":4}""" : "";
@@ -528,7 +535,7 @@ public sealed class SimklMediaProviderTests
              "lastKnownRemoteUpdateAt":"2026-09-01T00:00:00Z"}
             """, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         if (scenario != "legacy")
-            request.ConfirmedSimklEpisodeKeys = ["1:1", "1:2", "1:3"];
+            request.ConfirmedSimklWatchHistory = ["1:1@", "1:2@", "1:3@"];
 
         if (scenario == "unchanged")
         {
