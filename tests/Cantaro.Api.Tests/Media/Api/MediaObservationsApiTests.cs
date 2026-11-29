@@ -616,15 +616,19 @@ public partial class MediaObservationsApiTests
             Assert.Single(Assert.IsType<SubmitMediaObservationResponse>(Assert.IsType<OkObjectResult>(result.Result).Value).ProviderChoices);
     }
 
-    [Fact]
-    public async Task Submit_RefreshesKnownAniListSynonymsAndRetriesMatching()
+    [Theory]
+    [InlineData("anilist", "209974", true)]
+    [InlineData("simkl", "anime:1883416", false)]
+    [InlineData("simkl", "anime:01771537", false)]
+    public async Task Submit_RefreshesSynonymsAndRetriesMatchingForEligibleIdentities(
+        string providerId, string providerMediaId, bool shouldMatch)
     {
-        var provider = new SearchOnlyMediaProvider(searchResults:
+        var provider = new SearchOnlyMediaProvider(providerId: providerId, searchResults:
         [
             new MediaProviderSearchResult
             {
-                ProviderId = "anilist",
-                ProviderMediaId = "209974",
+                ProviderId = providerId,
+                ProviderMediaId = providerMediaId,
                 Title = "Honzuki no Gekokujou 4th Season",
                 Synonyms = ["Ascendance of a Bookworm Season 4"],
                 MediaKind = MediaKinds.Anime,
@@ -633,7 +637,8 @@ public partial class MediaObservationsApiTests
                 ReleaseStatusDimension = MediaProgressDimensions.Episode
             }
         ]);
-        await using var fixture = await MediaObservationFixture.CreateAsync(new SingleProviderRegistry(provider));
+        await using var fixture = await MediaObservationFixture.CreateAsync(
+            new SingleProviderRegistry(provider, MediaObservationSiteIdentifiers.AniList));
         var now = DateTimeOffset.UtcNow;
         var title = new MediaTitle
         {
@@ -653,8 +658,8 @@ public partial class MediaObservationsApiTests
             {
                 Id = Guid.NewGuid(),
                 MediaTitleId = title.Id,
-                Provider = "anilist",
-                ExternalId = "209974",
+                Provider = providerId,
+                ExternalId = providerMediaId,
                 LinkSource = MediaMappingSources.Imported,
                 CreatedAt = now,
                 UpdatedAt = now
@@ -672,10 +677,20 @@ public partial class MediaObservationsApiTests
 
         var ok = Assert.IsType<OkObjectResult>(result.Result);
         var response = Assert.IsType<SubmitMediaObservationResponse>(ok.Value);
-        Assert.False(response.RequiresResolution);
-        Assert.Equal(MediaObservationStatuses.Matched, response.MatchStatus);
-        Assert.Equal(title.Id.ToString(), response.MatchedMediaTitleId);
-        Assert.Equal(["Ascendance of a Bookworm Season 4"], (await fixture.Db.MediaTitles.SingleAsync()).Synonyms);
+        var synonyms = (await fixture.Db.MediaTitles.AsNoTracking().SingleAsync()).Synonyms;
+        Assert.Equal(!shouldMatch, response.RequiresResolution);
+        if (shouldMatch)
+        {
+            Assert.Equal(MediaObservationStatuses.Matched, response.MatchStatus);
+            Assert.Equal(title.Id.ToString(), response.MatchedMediaTitleId);
+            Assert.Equal(["Ascendance of a Bookworm Season 4"], synonyms);
+        }
+        else
+        {
+            Assert.Equal(MediaObservationStatuses.NoMatch, response.MatchStatus);
+            Assert.Null(response.MatchedMediaTitleId);
+            Assert.Empty(synonyms);
+        }
     }
 
     [Fact]
@@ -1191,6 +1206,105 @@ public partial class MediaObservationsApiTests
         Assert.Equal(expectedProgress, persisted.ResolvedProgress);
     }
 
+    [Theory]
+    [InlineData("anime:1883416")]
+    [InlineData("anime:01883416")]
+    public async Task Resolve_HeldSimklSelectionDoesNotCreateLibraryBindingOrOperation(string providerMediaId)
+    {
+        var provider = new SearchOnlyMediaProvider(providerId: MediaObservationSiteIdentifiers.Simkl);
+        await using var fixture = await MediaObservationFixture.CreateAsync(new SingleProviderRegistry(provider));
+        var now = DateTimeOffset.UtcNow;
+        var observation = new MediaObservation
+        {
+            Id = Guid.NewGuid(),
+            UserId = fixture.UserId,
+            SiteIdentifier = MediaObservationSiteIdentifiers.Crunchyroll,
+            ObservedUrl = "https://www.crunchyroll.com/watch/HELD-SIMKL/episode-2",
+            ObservedTitle = "Special 2",
+            ProgressHint = "2",
+            ObservedAt = now,
+            MatchStatus = MediaObservationStatuses.NoMatch,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        fixture.Db.Add(observation);
+        await fixture.Db.SaveChangesAsync();
+
+        var result = await fixture.Controller.Resolve(observation.Id, new ResolveMediaObservationRequest
+        {
+            ProviderId = MediaObservationSiteIdentifiers.Simkl,
+            ProviderMediaId = providerMediaId,
+            AddToLibraryConfirmed = true
+        }, default);
+
+        Assert.IsType<ConflictObjectResult>(result.Result);
+        Assert.Equal(MediaObservationStatuses.NoMatch, (await fixture.Db.MediaObservations.AsNoTracking().SingleAsync()).MatchStatus);
+        Assert.Empty(await fixture.Db.MediaProviderLinks.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaLibraryEntries.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resolve_SimklAliasUsesExistingLibraryEntryOnlyWhenUnambiguous(bool ambiguous)
+    {
+        var provider = new SearchOnlyMediaProvider(providerId: MediaObservationSiteIdentifiers.Simkl);
+        await using var fixture = await MediaObservationFixture.CreateAsync(new SingleProviderRegistry(provider));
+        var now = DateTimeOffset.UtcNow;
+        var title = CreateWistoriaTitle("SIMKL title", 2024, now);
+        var observation = new MediaObservation
+        {
+            Id = Guid.NewGuid(), UserId = fixture.UserId,
+            SiteIdentifier = MediaObservationSiteIdentifiers.Crunchyroll,
+            ObservedUrl = "https://www.crunchyroll.com/watch/SIMKL-ALIAS/episode-1",
+            ObservedTitle = "SIMKL title", MatchStatus = MediaObservationStatuses.NoMatch,
+            ObservedAt = now, CreatedAt = now, UpdatedAt = now
+        };
+        var entry = CreateWistoriaEntry(fixture.UserId, title, now);
+        fixture.Db.AddRange(observation, title, entry, new MediaLibraryProviderBinding
+        {
+            Id = Guid.NewGuid(),
+            MediaLibraryEntryId = entry.Id,
+            ProviderAccountId = "simkl-viewer",
+            MediaProviderLink = new MediaProviderLink
+            {
+                Id = Guid.NewGuid(), MediaTitleId = title.Id, Provider = "simkl",
+                ExternalId = "anime:00123", LinkSource = MediaMappingSources.Imported
+            }
+        });
+        if (ambiguous)
+        {
+            fixture.Db.Add(new MediaProviderLink
+            {
+                Id = Guid.NewGuid(), MediaTitle = CreateWistoriaTitle("Other SIMKL title", 2024, now),
+                Provider = "simkl", ExternalId = "anime:123", LinkSource = MediaMappingSources.Imported
+            });
+        }
+        await fixture.Db.SaveChangesAsync();
+
+        var result = await fixture.Controller.Resolve(observation.Id, new ResolveMediaObservationRequest
+        {
+            ProviderId = "simkl", ProviderMediaId = "anime:123"
+        }, default);
+
+        if (ambiguous)
+        {
+            Assert.IsType<ConflictObjectResult>(result.Result);
+            Assert.Equal(MediaObservationStatuses.NoMatch,
+                (await fixture.Db.MediaObservations.AsNoTracking().SingleAsync()).MatchStatus);
+        }
+        else
+        {
+            var response = Assert.IsType<MediaObservationDto>(Assert.IsType<OkObjectResult>(result.Result).Value);
+            Assert.Equal(entry.Id.ToString(), response.ResolvedLibraryEntryId);
+            Assert.Equal(title.Id.ToString(), response.MediaTitleId);
+        }
+        Assert.Single(await fixture.Db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+    }
+
     [Fact]
     public async Task Resolve_MalCrossReference_PreservesAniListCanonicalMetadata()
     {
@@ -1461,9 +1575,10 @@ public partial class MediaObservationsApiTests
         public IReadOnlyCollection<string> GetSupportedProviderIds() => [];
     }
 
-    private sealed class SingleProviderRegistry(IMediaProvider provider) : IMediaProviderRegistry
+    private sealed class SingleProviderRegistry(IMediaProvider provider, string? lookupId = null) : IMediaProviderRegistry
     {
-        public bool IsSupported(string providerId) => string.Equals(providerId, provider.ProviderId, StringComparison.OrdinalIgnoreCase);
+        public bool IsSupported(string providerId) =>
+            string.Equals(providerId, lookupId ?? provider.ProviderId, StringComparison.OrdinalIgnoreCase);
 
         public IMediaProvider GetRequired(string providerId) => IsSupported(providerId) ? provider : throw new NotSupportedException();
 

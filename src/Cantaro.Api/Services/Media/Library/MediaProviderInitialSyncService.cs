@@ -4,6 +4,7 @@ using System.Text.Json;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace Cantaro.Api.Services;
 
@@ -44,9 +45,9 @@ public sealed class MediaProviderInitialSyncService(
         using var syncLease = await _initialSyncGate.AcquireAsync(userId, cancellationToken);
         var normalizedProviderId = NormalizeProviderId(providerId);
         var targetProvider = _mediaProviderRegistry.GetRequired(normalizedProviderId);
-        var account = await RequireAccountAsync(targetProvider, userId, cancellationToken);
+        var account = MediaProviderWriteAccount.From(await RequireAccountAsync(targetProvider, userId, cancellationToken));
 
-        var operationState = await ReadOperationStateAsync(userId, cancellationToken);
+        var operationState = await ReadOperationStateAsync(_dbContext, userId, cancellationToken);
         if (operationState.Active > 0)
         {
             return StatusPreview(
@@ -57,8 +58,11 @@ public sealed class MediaProviderInitialSyncService(
         }
 
         var targetSnapshot = await targetProvider.ReadLibraryForSyncAsync(userId, cancellationToken);
-        var targetPlan = await BuildPlanAsync(userId, account, targetSnapshot, cancellationToken);
-        if (targetPlan.CantaroEntryCount == 0 && targetPlan.ProviderOnlyItems.Count > 0)
+        await using var db = _importService.CreateWriteContext();
+        var targetPlan = await BuildPlanAsync(db, userId, account.ExternalId, targetSnapshot, cancellationToken);
+        var sources = await ReadVerificationSourcesAsync(userId, account.ExternalId, targetPlan, cancellationToken);
+        VerifyImportedExports(userId, account.ExternalId, targetPlan, sources);
+        if (targetPlan.Entries.Count == 0 && targetPlan.ProviderOnlyItems.Count > 0)
         {
             return new MediaProviderInitialSyncPreviewDto
             {
@@ -69,7 +73,7 @@ public sealed class MediaProviderInitialSyncService(
                 GeneratedAt = DateTimeOffset.UtcNow
             };
         }
-        return MapPreview(targetPlan);
+        return MapPreview(targetPlan, CreateFingerprint(targetPlan, targetSnapshot, account));
     }
 
     public async Task<MediaProviderInitialSyncResultDto> ApplyAsync(
@@ -80,55 +84,119 @@ public sealed class MediaProviderInitialSyncService(
     {
         using var syncLease = await _initialSyncGate.AcquireAsync(userId, cancellationToken);
         var normalizedProviderId = NormalizeProviderId(providerId);
-        var operationState = await ReadOperationStateAsync(userId, cancellationToken);
-        if (operationState.Active > 0)
-        {
-            throw new MediaProviderInitialSyncNotReadyException(
-                "Cantaro is still finishing provider updates. Create a fresh preview before applying this sync.");
-        }
+        await RequireSettledAsync(_dbContext, userId, cancellationToken);
 
         var provider = _mediaProviderRegistry.GetRequired(normalizedProviderId);
-        var account = await RequireAccountAsync(provider, userId, cancellationToken);
+        var expectedAccount = MediaProviderWriteAccount.From(await RequireAccountAsync(provider, userId, cancellationToken));
         var snapshot = await provider.ReadLibraryForSyncAsync(userId, cancellationToken);
-        var plan = await BuildPlanAsync(userId, account, snapshot, cancellationToken);
-        if (!CryptographicOperations.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(plan.Fingerprint),
-                Encoding.UTF8.GetBytes(fingerprint)))
+        await using var db = _importService.CreateWriteContext();
+        var preliminaryPlan = await BuildPlanAsync(db, userId, expectedAccount.ExternalId, snapshot, cancellationToken);
+        var sources = await ReadVerificationSourcesAsync(userId, expectedAccount.ExternalId, preliminaryPlan, cancellationToken);
+        VerifyImportedExports(userId, expectedAccount.ExternalId, preliminaryPlan, sources);
+        RequireFingerprint(preliminaryPlan, snapshot, expectedAccount, fingerprint);
+
+        var entryIds = preliminaryPlan.Matches.Where(match => match.ImportsRemote || !match.KeepsRemote)
+            .Select(match => match.Entry.Id).Order().ToArray();
+        var accountIds = sources.Keys.Select(source => source.Id).Append(expectedAccount.Id).Distinct().Order().ToArray();
+        var batchId = Guid.NewGuid();
+        try
+        {
+            var (result, importedCount) = await MediaProviderSeasonMappingService.WithWriteAsync(db, ApplyPlanAsync, cancellationToken);
+            _importService.PublishImport(userId, importedCount);
+            return result;
+        }
+        catch (DbUpdateException exception) when (exception is DbUpdateConcurrencyException
+            || MediaCatalogCanonicalizationService.IsIdentityRace(exception))
+        {
+            throw new MediaProviderInitialSyncChangedException();
+        }
+        catch (Exception exception) when (exception.GetBaseException() is PostgresException
+            { SqlState: PostgresErrorCodes.LockNotAvailable })
         {
             throw new MediaProviderInitialSyncChangedException();
         }
 
-        var newerItems = plan.Matches
-            .Where(match => match.ImportsRemote)
-            .Select(match => match.RemoteItem!)
-            .ToList();
-        if (newerItems.Count > 0)
+        async Task<(MediaProviderInitialSyncResultDto Result, int ImportedCount)> ApplyPlanAsync()
         {
-            await _importService.ImportAsync(userId, account, new MediaProviderLibraryImportResult
+            db.ChangeTracker.Clear();
+            await LockApplyRowsAsync(db, entryIds, accountIds, cancellationToken);
+            await RequireSettledAsync(db, userId, cancellationToken);
+
+            var accounts = await db.ConnectedServiceAccounts
+                .Where(candidate => accountIds.Contains(candidate.Id) && candidate.UserId == userId
+                    && candidate.ConnectionState == "connected")
+                .ToDictionaryAsync(candidate => MediaProviderWriteAccount.From(candidate), cancellationToken);
+            if (!accounts.TryGetValue(expectedAccount, out var account))
             {
-                ProviderId = snapshot.ProviderId,
-                ImportedAt = snapshot.ImportedAt,
-                Items = newerItems
-            }, cancellationToken, fanOutChanges: false);
+                throw new MediaProviderInitialSyncChangedException();
+            }
+
+            var plan = await BuildPlanAsync(db, userId, account.ExternalAccountId, snapshot, cancellationToken);
+            var currentSources = sources.Where(source => accounts.ContainsKey(source.Key))
+                .ToDictionary(source => source.Key, source => source.Value);
+            VerifyImportedExports(userId, account.ExternalAccountId, plan, currentSources);
+            RequireFingerprint(plan, snapshot, expectedAccount, fingerprint);
+
+            var imports = plan.Matches.Where(match => match.ImportsRemote).ToList();
+            var importedCount = 0;
+            if (imports.Count > 0)
+            {
+                var imported = await _importService.ImportCoreAsync(db, userId, account, new MediaProviderLibraryImportResult
+                {
+                    ProviderId = snapshot.ProviderId,
+                    ImportedAt = snapshot.ImportedAt,
+                    Items = imports.Select(match => match.RemoteItem!).ToList()
+                }, cancellationToken, fanOutChanges: false,
+                    expectedTitleIds: imports.ToDictionary(
+                        match => MediaCatalogIdentity.Create(snapshot.ProviderId, match.RemoteItem!.ProviderMediaId),
+                        match => match.Entry.MediaTitleId));
+                importedCount = imported.ImportedCount;
+            }
+
+            var queuedOperations = await QueuePlanAsync(db, account, plan, batchId, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+
+            return (new MediaProviderInitialSyncResultDto
+            {
+                ProviderId = normalizedProviderId,
+                Status = queuedOperations > 0 ? "queued" : "completed",
+                Added = plan.AddCount,
+                Updated = plan.UpdateCount,
+                AlreadyAligned = plan.AlignedCount,
+                ProviderOnly = plan.ProviderOnlyItems.Count,
+                NeedsMatching = plan.UnresolvedEntries.Count,
+                QueuedOperations = queuedOperations,
+                BatchId = queuedOperations > 0 ? batchId : null,
+                GeneratedAt = DateTimeOffset.UtcNow
+            }, importedCount);
+        }
+    }
+
+    private static async Task LockApplyRowsAsync(
+        ApplicationDbContext db, Guid[] entryIds, int[] accountIds, CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsNpgsql())
+        {
+            return;
         }
 
-        var batchId = Guid.NewGuid();
-        var queuedOperations = await QueuePlanAsync(account, plan, batchId, cancellationToken);
-        await _dbContext.SaveChangesAsync(cancellationToken);
-
-        return new MediaProviderInitialSyncResultDto
+        // OAuth can hold an account or a binding first. Do not wait on those transactions
+        // while holding the manual mapping lock or rows they still need to update.
+        if (entryIds.Length > 0)
         {
-            ProviderId = normalizedProviderId,
-            Status = queuedOperations > 0 ? "queued" : "completed",
-            Added = plan.AddCount,
-            Updated = plan.UpdateCount,
-            AlreadyAligned = plan.AlignedCount,
-            ProviderOnly = plan.ProviderOnlyItems.Count,
-            NeedsMatching = plan.UnresolvedEntries.Count,
-            QueuedOperations = queuedOperations,
-            BatchId = queuedOperations > 0 ? batchId : null,
-            GeneratedAt = DateTimeOffset.UtcNow
-        };
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT "Id" FROM "MediaLibraryEntries"
+                WHERE "Id" = ANY({entryIds}) ORDER BY "Id" FOR NO KEY UPDATE NOWAIT
+                """, cancellationToken);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT "Id" FROM "MediaLibraryProviderBindings"
+                WHERE "MediaLibraryEntryId" = ANY({entryIds}) ORDER BY "Id" FOR UPDATE NOWAIT
+                """, cancellationToken);
+        }
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            SELECT "Id" FROM "ConnectedServiceAccounts"
+            WHERE "Id" = ANY({accountIds}) ORDER BY "Id" FOR SHARE NOWAIT
+            """, cancellationToken);
     }
 
     public async Task<MediaProviderInitialSyncProgressDto> GetProgressAsync(
@@ -164,13 +232,14 @@ public sealed class MediaProviderInitialSyncService(
     }
 
     private async Task<InitialSyncPlan> BuildPlanAsync(
+        ApplicationDbContext db,
         int userId,
-        ConnectedServiceAccount account,
+        string providerAccountId,
         MediaProviderLibraryImportResult snapshot,
         CancellationToken cancellationToken)
     {
         var providerId = NormalizeProviderId(snapshot.ProviderId);
-        var allEntries = await _dbContext.MediaLibraryEntries
+        var allEntries = await db.MediaLibraryEntries
             .Include(entry => entry.MediaTitle)
                 .ThenInclude(title => title!.ProviderLinks)
             .Include(entry => entry.ProviderBindings)
@@ -184,108 +253,199 @@ public sealed class MediaProviderInitialSyncService(
         var provider = _mediaProviderRegistry.GetRequired(providerId);
         var entries = allEntries.Where(entry => provider.SupportsMediaKind(entry.MediaTitle!.MediaKind)).ToList();
 
-        var entryByProviderIdentity = entries
-            .SelectMany(entry => entry.MediaTitle!.ProviderLinks.Select(link => new { entry, link }))
-            .GroupBy(value => ProviderIdentityKey(value.link.Provider, value.link.ExternalId), StringComparer.Ordinal)
-            .Where(group => group.Select(value => value.entry.Id).Distinct().Count() == 1)
-            .ToDictionary(group => group.Key, group => group.First().entry, StringComparer.Ordinal);
+        var entriesByTitleId = entries.ToDictionary(entry => entry.MediaTitleId);
+        var targetLinks = entries.SelectMany(entry => entry.MediaTitle!.ProviderLinks)
+            .Where(link => string.Equals(link.Provider, providerId, StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(link => link.MediaTitleId);
+        var heldTitleIds = targetLinks.Values
+            .Where(link => MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
+            .Select(link => link.MediaTitleId).ToHashSet();
+        var remoteItems = snapshot.Items
+            .Where(item => !MediaProviderIdentitySafety.IsSyncHeld(providerId, item.ProviderMediaId))
+            .DistinctBy(item => MediaCatalogIdentity.Create(providerId, item.ProviderMediaId))
+            .OrderBy(item => item.ProviderMediaId, StringComparer.Ordinal)
+            .ToList();
+        var referencesByItem = remoteItems.ToDictionary(item => item, item => item.CrossReferences
+            .Where(reference => !string.IsNullOrWhiteSpace(reference.ProviderId)
+                && !string.IsNullOrWhiteSpace(reference.ProviderMediaId)
+                && !MediaProviderIdentitySafety.IsSyncHeld(reference.ProviderId, reference.ProviderMediaId))
+            .Select(reference => MediaCatalogIdentity.Create(reference.ProviderId, reference.ProviderMediaId))
+            .Distinct()
+            .ToArray());
+        var identities = remoteItems.Select(item => MediaCatalogIdentity.Create(providerId, item.ProviderMediaId))
+            .Concat(referencesByItem.Values.SelectMany(references => references))
+            .Concat(targetLinks.Values.Select(link => MediaCatalogIdentity.Create(link.Provider, link.ExternalId)))
+            .ToHashSet();
+        var owners = await ReadIdentityOwnersAsync(db, identities, cancellationToken);
 
-        var matches = new List<InitialSyncMatch>();
         var providerOnlyItems = new List<MediaProviderLibraryItem>();
-        var matchedEntryIds = new HashSet<Guid>();
-        foreach (var item in snapshot.Items
-                     .GroupBy(item => item.ProviderMediaId, StringComparer.Ordinal)
-                     .Select(group => group.First())
-                     .OrderBy(item => item.ProviderMediaId, StringComparer.Ordinal))
+        var blockedTitleIds = targetLinks.Values
+            .Where(link => owners.GetValueOrDefault(MediaCatalogIdentity.Create(link.Provider, link.ExternalId))?.Length > 1)
+            .Select(link => link.MediaTitleId).ToHashSet();
+        var candidates = new List<(MediaLibraryEntry Entry, MediaProviderLibraryItem Item, bool Exact)>();
+        foreach (var item in remoteItems)
         {
-            var resolvedEntries = new List<MediaLibraryEntry>();
-            if (entryByProviderIdentity.TryGetValue(
-                    ProviderIdentityKey(providerId, item.ProviderMediaId),
-                    out var exactEntry))
-            {
-                resolvedEntries.Add(exactEntry);
-            }
-            else
-            {
-                resolvedEntries.AddRange(item.CrossReferences
-                    .Select(reference => ProviderIdentityKey(reference.ProviderId, reference.ProviderMediaId))
-                    .Where(entryByProviderIdentity.ContainsKey)
-                    .Select(key => entryByProviderIdentity[key])
-                    .DistinctBy(entry => entry.Id));
-            }
+            var identity = MediaCatalogIdentity.Create(providerId, item.ProviderMediaId);
+            var references = referencesByItem[item];
+            var referencedTitles = references.SelectMany(reference => owners.GetValueOrDefault(reference, []))
+                .Distinct().ToArray();
+            var exactOwners = owners.GetValueOrDefault(identity, []);
+            var exact = exactOwners.Length == 1;
+            Guid? candidateTitleId = exact ? exactOwners[0]
+                : referencedTitles.Length == 1 ? referencedTitles[0] : null;
 
-            if (resolvedEntries.Count != 1 || !matchedEntryIds.Add(resolvedEntries[0].Id))
+            if (exactOwners.Length > 1 || candidateTitleId is not { } titleId
+                || !entriesByTitleId.TryGetValue(titleId, out var entry)
+                || heldTitleIds.Contains(titleId)
+                || !string.Equals(entry.MediaTitle!.MediaKind, item.MediaKind, StringComparison.OrdinalIgnoreCase)
+                || (targetLinks.TryGetValue(titleId, out var targetLink)
+                    && MediaCatalogIdentity.Create(targetLink.Provider, targetLink.ExternalId) != identity)
+                || referencedTitles.Any(referencedTitle => referencedTitle != titleId)
+                || HasConflictingReferences(entry.MediaTitle!, identity, references))
             {
+                // Do not treat a rejected match as remote absence during export.
+                blockedTitleIds.UnionWith(referencedTitles);
+                blockedTitleIds.UnionWith(exactOwners);
                 providerOnlyItems.Add(item);
                 continue;
             }
 
-            matches.Add(CreateMatch(resolvedEntries[0], providerId, account.ExternalAccountId, item));
+            candidates.Add((entry, item, exact));
+        }
+
+        var matches = new List<InitialSyncMatch>();
+        var matchedTitleIds = new HashSet<Guid>();
+        foreach (var group in candidates.GroupBy(candidate => candidate.Entry.MediaTitleId))
+        {
+            var preferred = group.SingleOrDefault(candidate => candidate.Exact);
+            if (preferred.Item is null && !blockedTitleIds.Contains(group.Key) && group.Count() == 1)
+            {
+                preferred = group.Single();
+            }
+
+            if (preferred.Item is not null)
+            {
+                matchedTitleIds.Add(group.Key);
+                matches.Add(CreateMatch(preferred.Entry, providerId, providerAccountId, preferred.Item));
+            }
+            else
+            {
+                blockedTitleIds.Add(group.Key);
+            }
+
+            providerOnlyItems.AddRange(group.Where(candidate => candidate.Item != preferred.Item)
+                .Select(candidate => candidate.Item));
         }
 
         var unresolvedEntries = new List<MediaLibraryEntry>();
-        foreach (var entry in entries.Where(entry => !matchedEntryIds.Contains(entry.Id)))
+        foreach (var entry in entries.Where(entry =>
+                     !matchedTitleIds.Contains(entry.MediaTitleId) && !heldTitleIds.Contains(entry.MediaTitleId)))
         {
-            var targetLink = entry.MediaTitle!.ProviderLinks.FirstOrDefault(
-                link => string.Equals(link.Provider, providerId, StringComparison.OrdinalIgnoreCase));
-            if (targetLink is null)
+            if (blockedTitleIds.Contains(entry.MediaTitleId) || !targetLinks.ContainsKey(entry.MediaTitleId))
             {
                 unresolvedEntries.Add(entry);
                 continue;
             }
 
-            matches.Add(CreateMatch(entry, providerId, account.ExternalAccountId, remoteItem: null));
+            matches.Add(CreateMatch(entry, providerId, providerAccountId, remoteItem: null));
         }
 
-        await VerifyImportedExportsAsync(userId, account, providerId, matches, cancellationToken);
         return new InitialSyncPlan
         {
             ProviderId = providerId,
-            CantaroEntryCount = entries.Count,
+            Entries = entries,
             Matches = matches,
             ProviderOnlyItems = providerOnlyItems,
             UnresolvedEntries = unresolvedEntries,
-            Fingerprint = CreateFingerprint(entries, snapshot, account, matches)
+            IdentityOwners = owners
         };
     }
 
-    private async Task VerifyImportedExportsAsync(
-        int userId, ConnectedServiceAccount targetAccount, string targetProviderId,
-        IReadOnlyList<InitialSyncMatch> matches, CancellationToken cancellationToken)
+    private static async Task<Dictionary<MediaCatalogIdentity, Guid[]>> ReadIdentityOwnersAsync(
+        ApplicationDbContext db,
+        HashSet<MediaCatalogIdentity> identities,
+        CancellationToken cancellationToken)
     {
-        var sources = new Dictionary<int, IReadOnlyDictionary<string, MediaProviderLibraryItem>>();
-        foreach (var match in matches.Where(match =>
-                     match.KeepsRemote && !match.ImportsRemote
-                     && match.RemoteItem?.LastRemoteUpdateAt is not null
-                     && match.Entry.LastMutationSource == MediaMutationSources.ProviderImport))
+        if (identities.Count == 0) return [];
+
+        var providers = identities.Select(identity => identity.ProviderId).Distinct().ToArray();
+        var externalIds = identities.Select(identity => identity.ProviderMediaId).Distinct().ToArray();
+        var aliasIds = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(db, identities, cancellationToken);
+        var links = await db.MediaProviderLinks.AsNoTracking()
+            .Where(link => (providers.Contains(link.Provider) && externalIds.Contains(link.ExternalId))
+                || (link.Provider == "simkl" && aliasIds.Contains(link.ExternalId)))
+            .Select(link => new { link.Provider, link.ExternalId, link.MediaTitleId })
+            .ToListAsync(cancellationToken);
+        return links.Select(link => (Identity: MediaCatalogIdentity.Create(link.Provider, link.ExternalId), link.MediaTitleId))
+            .Where(link => identities.Contains(link.Identity))
+            .GroupBy(link => link.Identity)
+            .ToDictionary(group => group.Key, group => group.Select(link => link.MediaTitleId).Distinct().Order().ToArray());
+    }
+
+    private static bool HasConflictingReferences(
+        MediaTitle title, MediaCatalogIdentity identity, IReadOnlyList<MediaCatalogIdentity> references)
+    {
+        var identities = references.Append(identity).Concat(title.ProviderLinks
+            .Select(link => MediaCatalogIdentity.Create(link.Provider, link.ExternalId)));
+        return identities.Distinct().GroupBy(candidate => candidate.ProviderId).Any(group => group.Count() > 1);
+    }
+
+    private async Task<Dictionary<MediaProviderWriteAccount, IReadOnlyDictionary<string, MediaProviderLibraryItem>>>
+        ReadVerificationSourcesAsync(int userId, string targetAccountId, InitialSyncPlan plan, CancellationToken cancellationToken)
+    {
+        var sources = new Dictionary<MediaProviderWriteAccount, IReadOnlyDictionary<string, MediaProviderLibraryItem>>();
+        foreach (var match in plan.Matches)
         {
-            var targetVersion = match.RemoteItem!.LastRemoteUpdateAt!.Value;
-            if (match.Entry.ProviderBindings.Any(binding =>
-                binding.ProviderAccountId == targetAccount.ExternalAccountId
+            var source = SelectVerificationSource(match, targetAccountId, plan.ProviderId);
+            if (source is null)
+            {
+                continue;
+            }
+            var account = GetSourceAccount(userId, source);
+            if (!sources.ContainsKey(account))
+            {
+                sources.Add(account, await ReadSourceItemsAsync(account, cancellationToken));
+            }
+        }
+        return sources;
+    }
+
+    private static MediaLibraryProviderBinding? SelectVerificationSource(
+        InitialSyncMatch match, string targetAccountId, string targetProviderId)
+    {
+        if (!match.KeepsRemote || match.ImportsRemote || match.RemoteItem?.LastRemoteUpdateAt is not { } targetVersion
+            || match.Entry.LastMutationSource != MediaMutationSources.ProviderImport
+            || match.Entry.ProviderBindings.Any(binding => binding.ProviderAccountId == targetAccountId
                 && binding.MediaProviderLink?.Provider == targetProviderId
                 && binding.MediaProviderLink.ExternalId == match.Request.ProviderMediaId
                 && binding.LastRemoteUpdateAt > targetVersion))
+        {
+            return null;
+        }
+
+        return match.Entry.ProviderBindings
+            .Where(binding => binding.ConnectedServiceAccountId.HasValue
+                && binding.MediaProviderLink?.Provider is "anilist" or "myanimelist"
+                && binding.MediaProviderLink.MediaTitleId == match.Entry.MediaTitleId
+                && binding.MediaProviderLink.Provider != targetProviderId
+                && MediaLibraryStateSyncRequest.IsNewerVersion(binding.LastRemoteUpdateAt, targetVersion))
+            .OrderByDescending(binding => binding.LastRemoteUpdateAt)
+            .ThenBy(binding => binding.Id)
+            .FirstOrDefault();
+    }
+
+    private static MediaProviderWriteAccount GetSourceAccount(int userId, MediaLibraryProviderBinding source) =>
+        new(source.ConnectedServiceAccountId!.Value, userId, source.MediaProviderLink!.Provider, source.ProviderAccountId);
+
+    private static void VerifyImportedExports(int userId, string targetAccountId, InitialSyncPlan plan,
+        IReadOnlyDictionary<MediaProviderWriteAccount, IReadOnlyDictionary<string, MediaProviderLibraryItem>> sources)
+    {
+        foreach (var match in plan.Matches)
+        {
+            var source = SelectVerificationSource(match, targetAccountId, plan.ProviderId);
+            if (source is null || !sources.TryGetValue(GetSourceAccount(userId, source), out var items))
             {
                 continue;
-            }
-
-            var source = match.Entry.ProviderBindings
-                .Where(binding => binding.ConnectedServiceAccountId.HasValue
-                    && binding.MediaProviderLink?.Provider is "anilist" or "myanimelist"
-                    && binding.MediaProviderLink.Provider != targetProviderId
-                    && MediaLibraryStateSyncRequest.IsNewerVersion(binding.LastRemoteUpdateAt, targetVersion))
-                .OrderByDescending(binding => binding.LastRemoteUpdateAt)
-                .ThenBy(binding => binding.Id)
-                .FirstOrDefault();
-            if (source?.ConnectedServiceAccountId is not { } accountId)
-            {
-                continue;
-            }
-
-            if (!sources.TryGetValue(accountId, out var items))
-            {
-                items = await ReadSourceItemsAsync(userId, source, cancellationToken);
-                sources.Add(accountId, items);
             }
 
             // A binding can record a version that Cantaro never applied.
@@ -303,18 +463,23 @@ public sealed class MediaProviderInitialSyncService(
     }
 
     private async Task<IReadOnlyDictionary<string, MediaProviderLibraryItem>> ReadSourceItemsAsync(
-        int userId, MediaLibraryProviderBinding source, CancellationToken cancellationToken)
+        MediaProviderWriteAccount expected, CancellationToken cancellationToken)
     {
-        var provider = _mediaProviderRegistry.GetRequired(source.MediaProviderLink!.Provider);
-        var account = await provider.GetConnectedAccountAsync(userId, cancellationToken);
-        if (account is null || account.Id != source.ConnectedServiceAccountId || account.ExternalAccountId != source.ProviderAccountId)
+        var provider = _mediaProviderRegistry.GetRequired(expected.Provider);
+        var account = await provider.GetConnectedAccountAsync(expected.UserId, cancellationToken);
+        if (account is not { ConnectionState: "connected" } || MediaProviderWriteAccount.From(account) != expected)
         {
             return new Dictionary<string, MediaProviderLibraryItem>();
         }
 
         try
         {
-            var snapshot = await provider.ReadLibraryForSyncAsync(userId, cancellationToken);
+            var snapshot = await provider.ReadLibraryForSyncAsync(expected.UserId, cancellationToken);
+            // The provider read can outlive a reconnect, and the provider's context can track the old account.
+            if (!await expected.Match(_dbContext).AnyAsync(candidate => candidate.ConnectionState == "connected", cancellationToken))
+            {
+                return new Dictionary<string, MediaProviderLibraryItem>();
+            }
             return snapshot.Items.DistinctBy(item => item.ProviderMediaId).ToDictionary(item => item.ProviderMediaId, StringComparer.Ordinal);
         }
         catch (Exception exception) when (exception is PlatformApiException or AniListRequestException
@@ -324,13 +489,14 @@ public sealed class MediaProviderInitialSyncService(
         }
     }
 
-    private async Task<int> QueuePlanAsync(
+    private static async Task<int> QueuePlanAsync(
+        ApplicationDbContext db,
         ConnectedServiceAccount account,
         InitialSyncPlan plan,
         Guid? batchId,
         CancellationToken cancellationToken)
     {
-        var activeBindingIds = await _dbContext.MediaProviderOperations
+        var activeBindingIds = await db.MediaProviderOperations
             .Where(operation => ActiveOperationStatuses.Contains(operation.Status))
             .Select(operation => operation.MediaLibraryProviderBindingId)
             .ToHashSetAsync(cancellationToken);
@@ -344,9 +510,9 @@ public sealed class MediaProviderInitialSyncService(
                 continue;
             }
 
-            var link = EnsureProviderLink(match, plan.ProviderId, timestamp);
-            var binding = EnsureProviderBinding(match, link, account, timestamp);
-            ReplaceProviderListMemberships(binding, match.RemoteItem?.ProviderListNames ?? []);
+            var link = EnsureProviderLink(db, match, plan.ProviderId, timestamp);
+            var binding = EnsureProviderBinding(db, match, link, account, timestamp);
+            ReplaceProviderListMemberships(db, binding, match.RemoteItem?.ProviderListNames ?? []);
 
             if (!match.RequiresWrite)
             {
@@ -360,7 +526,7 @@ public sealed class MediaProviderInitialSyncService(
                 continue;
             }
 
-            _dbContext.MediaProviderOperations.Add(new MediaProviderOperation
+            db.MediaProviderOperations.Add(new MediaProviderOperation
             {
                 Id = Guid.NewGuid(),
                 MediaLibraryProviderBindingId = binding.Id,
@@ -381,7 +547,8 @@ public sealed class MediaProviderInitialSyncService(
         return queued;
     }
 
-    private MediaProviderLink EnsureProviderLink(
+    private static MediaProviderLink EnsureProviderLink(
+        ApplicationDbContext db,
         InitialSyncMatch match,
         string providerId,
         DateTimeOffset timestamp)
@@ -406,7 +573,7 @@ public sealed class MediaProviderInitialSyncService(
             Id = Guid.NewGuid(),
             MediaTitleId = match.Entry.MediaTitleId,
             Provider = providerId,
-            ExternalId = remoteItem.ProviderMediaId,
+            ExternalId = MediaCatalogIdentity.Create(providerId, remoteItem.ProviderMediaId).ProviderMediaId,
             ExternalUrl = remoteItem.ExternalUrl,
             Confidence = 1m,
             LinkSource = MediaMappingSources.Imported,
@@ -416,11 +583,12 @@ public sealed class MediaProviderInitialSyncService(
             MediaTitle = match.Entry.MediaTitle
         };
         match.Entry.MediaTitle.ProviderLinks.Add(link);
-        _dbContext.MediaProviderLinks.Add(link);
+        db.MediaProviderLinks.Add(link);
         return link;
     }
 
-    private MediaLibraryProviderBinding EnsureProviderBinding(
+    private static MediaLibraryProviderBinding EnsureProviderBinding(
+        ApplicationDbContext db,
         InitialSyncMatch match,
         MediaProviderLink link,
         ConnectedServiceAccount account,
@@ -447,7 +615,7 @@ public sealed class MediaProviderInitialSyncService(
                 ConnectedServiceAccount = account
             };
             match.Entry.ProviderBindings.Add(binding);
-            _dbContext.MediaLibraryProviderBindings.Add(binding);
+            db.MediaLibraryProviderBindings.Add(binding);
         }
         else
         {
@@ -466,7 +634,8 @@ public sealed class MediaProviderInitialSyncService(
         return binding;
     }
 
-    private void ReplaceProviderListMemberships(
+    private static void ReplaceProviderListMemberships(
+        ApplicationDbContext db,
         MediaLibraryProviderBinding binding,
         IReadOnlyList<string> providerListNames)
     {
@@ -478,7 +647,7 @@ public sealed class MediaProviderInitialSyncService(
         var removed = binding.ProviderListMemberships
             .Where(membership => !desired.Contains(membership.Name))
             .ToList();
-        _dbContext.MediaProviderListMemberships.RemoveRange(removed);
+        db.MediaProviderListMemberships.RemoveRange(removed);
 
         var existing = binding.ProviderListMemberships
             .Except(removed)
@@ -501,9 +670,9 @@ public sealed class MediaProviderInitialSyncService(
         MediaProviderLibraryItem? remoteItem)
     {
         var title = entry.MediaTitle!;
-        var providerMediaId = remoteItem?.ProviderMediaId
-            ?? title.ProviderLinks.First(link =>
-                string.Equals(link.Provider, providerId, StringComparison.OrdinalIgnoreCase)).ExternalId;
+        var providerMediaId = title.ProviderLinks.FirstOrDefault(link =>
+                string.Equals(link.Provider, providerId, StringComparison.OrdinalIgnoreCase))?.ExternalId
+            ?? MediaCatalogIdentity.Create(providerId, remoteItem!.ProviderMediaId).ProviderMediaId;
         int? progressEpisodes = title.PrimaryProgressDimension == MediaProgressDimensions.Episode
             ? entry.ProgressEpisodes ?? (remoteItem is null ? 0 : null)
             : null;
@@ -538,6 +707,11 @@ public sealed class MediaProviderInitialSyncService(
             ProgressChapters = progressChapters,
             ProgressVolumes = progressVolumes,
             LastKnownRemoteUpdateAt = remoteItem?.LastRemoteUpdateAt,
+            ConfirmedSimklWatchHistory = providerId == "simkl" && updateProgress && progressEpisodes.HasValue
+                && remoteItem is { LastRemoteUpdateAt: not null, MediaKind: not MediaKinds.Movie }
+                ? (remoteItem.WatchedEpisodes ?? []).Select(SimklJson.WatchHistoryKey)
+                    .Distinct().Order(StringComparer.Ordinal).ToArray()
+                : null,
             ExpectMissingRemote = remoteItem is null
         };
 
@@ -563,40 +737,55 @@ public sealed class MediaProviderInitialSyncService(
         };
     }
 
-    private static string CreateFingerprint(
-        IReadOnlyList<MediaLibraryEntry> entries,
-        MediaProviderLibraryImportResult snapshot,
-        ConnectedServiceAccount account,
-        IReadOnlyList<InitialSyncMatch> matches)
+    private static void RequireFingerprint(InitialSyncPlan plan, MediaProviderLibraryImportResult snapshot,
+        MediaProviderWriteAccount account, string fingerprint)
     {
-        var canonical = entries
+        if (!CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(CreateFingerprint(plan, snapshot, account)),
+                Encoding.UTF8.GetBytes(fingerprint)))
+        {
+            throw new MediaProviderInitialSyncChangedException();
+        }
+    }
+
+    private static string CreateFingerprint(InitialSyncPlan plan, MediaProviderLibraryImportResult snapshot,
+        MediaProviderWriteAccount account)
+    {
+        var canonical = plan.Entries
             .OrderBy(entry => entry.Id)
             .Select(entry => new
             {
                 entry.Id,
+                entry.MediaTitleId,
+                entry.MediaTitle!.MediaKind,
+                entry.MediaTitle.PrimaryProgressDimension,
                 entry.Status,
                 Score = NormalizeScore(entry.Score),
                 entry.ProgressEpisodes,
                 entry.ProgressChapters,
                 entry.ProgressVolumes,
                 entry.LastLocalEditAt,
+                entry.LastMutationSource,
                 Bindings = entry.ProviderBindings
                     .OrderBy(binding => binding.Id)
                     .Select(binding => new
                     {
-                        binding.MediaProviderLinkId, binding.ProviderAccountId, binding.LastRemoteUpdateAt,
+                        binding.Id, binding.MediaProviderLinkId, binding.ConnectedServiceAccountId,
+                        binding.ProviderAccountId, binding.LastRemoteUpdateAt,
                         WasSynced = binding.LastSyncedAt.HasValue, binding.LastRequestedStatus, binding.LastAppliedStatus
                     }),
                 ProviderLinks = entry.MediaTitle!.ProviderLinks
                     .OrderBy(link => link.Provider, StringComparer.Ordinal)
                     .ThenBy(link => link.ExternalId, StringComparer.Ordinal)
-                    .Select(link => new { Provider = NormalizeProviderId(link.Provider), link.ExternalId })
+                    .Select(link => new { link.Id, Provider = NormalizeProviderId(link.Provider), link.ExternalId })
             });
         var remote = snapshot.Items
+            .Where(item => !MediaProviderIdentitySafety.IsSyncHeld(snapshot.ProviderId, item.ProviderMediaId))
             .OrderBy(item => item.ProviderMediaId, StringComparer.Ordinal)
             .Select(item => new
             {
                 item.ProviderMediaId,
+                item.MediaKind,
                 item.Status,
                 Score = NormalizeScore(item.Score),
                 item.ProgressEpisodes,
@@ -618,22 +807,24 @@ public sealed class MediaProviderInitialSyncService(
         {
             ProviderId = NormalizeProviderId(snapshot.ProviderId),
             AccountId = account.Id,
-            account.ExternalAccountId,
+            account.ExternalId,
             Canonical = canonical,
             Remote = remote,
-            VerifiedExports = matches.Where(match => match.Request.VerifiedSourceBindingId.HasValue)
+            IdentityOwners = plan.IdentityOwners.OrderBy(owner => owner.Key.ProviderId, StringComparer.Ordinal)
+                .ThenBy(owner => owner.Key.ProviderMediaId, StringComparer.Ordinal),
+            VerifiedExports = plan.Matches.Where(match => match.Request.VerifiedSourceBindingId.HasValue)
                 .Select(match => new { match.Entry.Id, match.Request.VerifiedSourceBindingId, match.Request.VerifiedSourceVersion })
         });
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
     }
 
-    private static MediaProviderInitialSyncPreviewDto MapPreview(InitialSyncPlan plan)
+    private static MediaProviderInitialSyncPreviewDto MapPreview(InitialSyncPlan plan, string fingerprint)
     {
         return new MediaProviderInitialSyncPreviewDto
         {
             ProviderId = plan.ProviderId,
             Status = "ready",
-            Fingerprint = plan.Fingerprint,
+            Fingerprint = fingerprint,
             WillAdd = plan.AddCount,
             WillUpdate = plan.UpdateCount,
             AlreadyAligned = plan.AlignedCount,
@@ -665,11 +856,22 @@ public sealed class MediaProviderInitialSyncService(
         };
     }
 
-    private async Task<ProviderOperationState> ReadOperationStateAsync(
+    private static async Task RequireSettledAsync(ApplicationDbContext db, int userId, CancellationToken cancellationToken)
+    {
+        var operationState = await ReadOperationStateAsync(db, userId, cancellationToken);
+        if (operationState.Active > 0)
+        {
+            throw new MediaProviderInitialSyncNotReadyException(
+                "Cantaro is still finishing provider updates. Create a fresh preview before applying this sync.");
+        }
+    }
+
+    private static async Task<ProviderOperationState> ReadOperationStateAsync(
+        ApplicationDbContext db,
         int userId,
         CancellationToken cancellationToken)
     {
-        var states = await _dbContext.MediaProviderOperations
+        var states = await db.MediaProviderOperations
             .Where(operation => operation.MediaLibraryProviderBinding!.MediaLibraryEntry!.UserId == userId)
             .GroupBy(operation => operation.Status)
             .Select(group => new { Status = group.Key, Count = group.Count() })
@@ -686,9 +888,6 @@ public sealed class MediaProviderInitialSyncService(
         return await provider.GetConnectedAccountAsync(userId, cancellationToken)
             ?? throw new InvalidOperationException($"{provider.ProviderId} is not connected.");
     }
-
-    private static string ProviderIdentityKey(string providerId, string providerMediaId)
-        => $"{NormalizeProviderId(providerId)}\u001f{providerMediaId.Trim()}";
 
     private static string NormalizeProviderId(string providerId)
         => providerId.Trim().ToLowerInvariant();
@@ -718,11 +917,11 @@ public sealed class MediaProviderInitialSyncService(
     private sealed class InitialSyncPlan
     {
         public required string ProviderId { get; init; }
-        public required int CantaroEntryCount { get; init; }
+        public required IReadOnlyList<MediaLibraryEntry> Entries { get; init; }
         public required IReadOnlyList<InitialSyncMatch> Matches { get; init; }
         public required IReadOnlyList<MediaProviderLibraryItem> ProviderOnlyItems { get; init; }
         public required IReadOnlyList<MediaLibraryEntry> UnresolvedEntries { get; init; }
-        public required string Fingerprint { get; init; }
+        public required IReadOnlyDictionary<MediaCatalogIdentity, Guid[]> IdentityOwners { get; init; }
 
         public int AddCount => Matches.Count(match => match.RequiresWrite && match.RemoteItem is null);
         public int UpdateCount => Matches.Count(match => match.ImportsRemote || match.RemoteItem is not null && match.RequiresWrite);

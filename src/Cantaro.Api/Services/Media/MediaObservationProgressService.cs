@@ -198,7 +198,8 @@ public class MediaObservationProgressService(
                 completion ? null : volumes);
             localUpdatesCount++;
             foreach (var binding in entry.ProviderBindings.Where(binding =>
-                         binding.ConnectedServiceAccountId is not null && binding.MediaProviderLink is not null))
+                         binding.ConnectedServiceAccountId is not null && binding.MediaProviderLink is { } link
+                         && !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId)))
             {
                 if (completion)
                 {

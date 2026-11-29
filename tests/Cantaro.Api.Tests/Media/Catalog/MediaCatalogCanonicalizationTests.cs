@@ -83,6 +83,131 @@ public sealed class MediaCatalogCanonicalizationTests
         Assert.Equal("AbC-42", identity.ProviderMediaId);
     }
 
+    [Theory]
+    [InlineData(" anime:00042 ", "anime:42")]
+    [InlineData("tv:00042", "tv:42")]
+    [InlineData("movie:00042", "movie:42")]
+    [InlineData("anime:0", "anime:0")]
+    [InlineData("ANIME:00042", "ANIME:00042")]
+    public void Identity_NormalizesOnlyValidTypedSimklIds(string externalId, string expected)
+    {
+        Assert.Equal(expected, MediaCatalogIdentity.Create(" SIMKL ", externalId).ProviderMediaId);
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_WritesCanonicalSimklIdsAndReusesLegacyAliasWithoutRenamingIt()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var legacy = MakeTitle("Legacy title");
+        db.AddRange(legacy, MakeLink(legacy, "simkl", "anime:00042"));
+        await db.SaveChangesAsync();
+
+        var ids = await Canonicalizer(options).CanonicalizeAsync([
+            Candidate("simkl", "anime:42", "Legacy title"),
+            Candidate("anilist", "500", "New title", "simkl", "anime:00043"),
+            Candidate("simkl", "anime:043", "New title")
+        ], default);
+
+        Assert.Equal(legacy.Id, ids[Key("simkl", "42")]);
+        Assert.Equal(ids[Key("anilist", "500")], ids[Key("simkl", "43")]);
+        Assert.Equal(["anime:00042", "anime:43"], await db.MediaProviderLinks.AsNoTracking()
+            .Where(link => link.Provider == "simkl").OrderBy(link => link.ExternalId).Select(link => link.ExternalId).ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_OmitsAmbiguousSimklIdentityAndItsCrossReferences()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var canonical = MakeTitle("Canonical row");
+        var legacy = MakeTitle("Alias row");
+        db.AddRange(canonical, legacy, MakeLink(canonical, "simkl", "anime:42"), MakeLink(legacy, "simkl", "anime:00042"));
+        await db.SaveChangesAsync();
+
+        var ids = await Canonicalizer(options).CanonicalizeAsync([
+            Candidate("simkl", "42", "Ambiguous result", "anilist", "500"),
+            Candidate("anilist", "500", "Standalone AniList result", "simkl", "anime:0042")
+        ], default);
+
+        var resolved = Assert.Single(ids);
+        Assert.Equal(Key("anilist", "500"), resolved.Key);
+        Assert.NotEqual(canonical.Id, resolved.Value);
+        Assert.NotEqual(legacy.Id, resolved.Value);
+        Assert.Equal(3, await db.MediaTitles.CountAsync());
+        Assert.Equal(2, await db.MediaProviderLinks.CountAsync(link => link.Provider == "simkl"));
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_IsolatesHeldSimklIdentityInBothReferenceDirections()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var safe = Candidate("anilist", "501", "Special 1", "simkl", "1883416");
+        var held = Candidate("simkl", "1883416", "Both specials", "anilist", "501");
+        var canonicalizer = Canonicalizer(options);
+
+        var singleResult = await canonicalizer.CanonicalizeAsync([safe], default);
+        Assert.Equal("anilist", (await db.MediaProviderLinks.SingleAsync()).Provider);
+
+        var bothResults = await canonicalizer.CanonicalizeAsync([held, safe], default);
+        Assert.Equal(singleResult[Key("anilist", "501")], bothResults[Key("anilist", "501")]);
+        Assert.NotEqual(bothResults[Key("anilist", "501")], bothResults[Key("simkl", "1883416")]);
+        Assert.Equal(2, await db.MediaTitles.CountAsync());
+        Assert.Equal(2, await db.MediaProviderLinks.CountAsync());
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_LeavesTheProviderSlotOccupiedByALegacyHeldLink()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var original = MakeTitle("Special 1");
+        db.AddRange(original, MakeLink(original, "anilist", "501"), MakeLink(original, "simkl", "anime:1883416"));
+        await db.SaveChangesAsync();
+
+        var ids = await Canonicalizer(options).CanonicalizeAsync([
+            Candidate("simkl", "1883416", "Both specials", "anilist", "999"),
+            Candidate("anilist", "999", "Other special"),
+            Candidate("simkl", "42", "Other SIMKL record", "anilist", "501")
+        ], default);
+
+        Assert.Equal(original.Id, ids[Key("simkl", "1883416")]);
+        Assert.NotEqual(original.Id, ids[Key("anilist", "999")]);
+        Assert.NotEqual(original.Id, ids[Key("simkl", "42")]);
+        Assert.Equal(2, await db.MediaProviderLinks.CountAsync(link => link.MediaTitleId == original.Id));
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_PreservesBothVerifiedSlimePartLinks()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        const string simklTitle = "That Time I Got Reincarnated as a Slime";
+        var ids = await Canonicalizer(options).CanonicalizeAsync([
+            Candidate("simkl", "1060335", simklTitle, "anilist", "108511"),
+            Candidate("simkl", "1301569", simklTitle, "anilist", "116742"),
+            Candidate("anilist", "108511", "Season 2 Part 1", "myanimelist", "39551"),
+            Candidate("anilist", "116742", "Season 2 Part 2", "myanimelist", "41487"),
+            Candidate("myanimelist", "39551", "Season 2 Part 1"),
+            Candidate("myanimelist", "41487", "Season 2 Part 2")
+        ], default);
+
+        var first = ids[Key("simkl", "1060335")];
+        var second = ids[Key("simkl", "1301569")];
+        Assert.NotEqual(first, second);
+        Assert.Equal(first, ids[Key("anilist", "108511")]);
+        Assert.Equal(first, ids[Key("myanimelist", "39551")]);
+        Assert.Equal(second, ids[Key("anilist", "116742")]);
+        Assert.Equal(second, ids[Key("myanimelist", "41487")]);
+        Assert.Equal(6, await db.MediaProviderLinks.CountAsync());
+    }
+
     [Fact]
     public async Task CanonicalizeAsync_MergesTransitiveCrossReferencesIndependentOfCandidateOrder()
     {

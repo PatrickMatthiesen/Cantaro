@@ -63,6 +63,22 @@ public sealed class SimklJsonTests
     }
 
     [Fact]
+    public void CatalogPreservesEvidenceOfIncompleteHistoryEvenWhenListedEpisodesAreContiguous()
+    {
+        using var json = JsonDocument.Parse("""
+            {"shows":[{"status":"watching","watched_episodes_count":2,
+              "show":{"title":"Example","ids":{"simkl":123}},
+              "seasons":[{"number":1,"episodes":[{"number":1}]}]}]}
+            """);
+        var item = Assert.Single(SimklJson.MapLibraryItems(json.RootElement));
+        SimklJson.ApplyCatalog(item, [new() { SeasonNumber = 1, EpisodeNumber = 1 }]);
+
+        Assert.Equal(1, item.ProgressEpisodes);
+        Assert.True(item.HasIncompleteSimklWatchHistory);
+        Assert.True(item.HasNonContiguousProgress);
+    }
+
+    [Fact]
     public void CatalogSeparatesSpecialsWithoutInventingOverallNumbers()
     {
         using var catalog = JsonDocument.Parse("""

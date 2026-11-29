@@ -81,6 +81,8 @@ public class AniListMediaProvider(
         else
         {
             account.ExternalAccountId = viewer.Id.ToString(CultureInfo.InvariantCulture);
+            // Save the identity with the token even when it matches the tracked value.
+            _dbContext.Entry(account).Property(item => item.ExternalAccountId).IsModified = true;
             account.DisplayName = viewer.Name;
             account.EncryptedRefreshToken = _tokenEncryptionService.Encrypt(tokenResponse.AccessToken);
             account.Scopes = "media_list";
@@ -355,7 +357,7 @@ public class AniListMediaProvider(
 
     public async Task<MediaProviderMutationResult> UpdateProgressAsync(int userId, MediaProgressUpdateRequest request, CancellationToken cancellationToken)
     {
-        var account = await RequireConnectedAccountAsync(userId, cancellationToken);
+        var account = await RequireWriteAccountAsync(userId, request, cancellationToken);
         var accessToken = await ResolveAccessTokenAsync(account, cancellationToken);
         var mediaId = ParseProviderMediaId(request.ProviderMediaId);
         var mutation = BuildSaveMediaListEntryMutation(
@@ -377,7 +379,7 @@ public class AniListMediaProvider(
 
     public async Task<MediaProviderMutationResult> UpdateStatusAsync(int userId, MediaStatusUpdateRequest request, CancellationToken cancellationToken)
     {
-        var account = await RequireConnectedAccountAsync(userId, cancellationToken);
+        var account = await RequireWriteAccountAsync(userId, request, cancellationToken);
         var accessToken = await ResolveAccessTokenAsync(account, cancellationToken);
         var mediaId = ParseProviderMediaId(request.ProviderMediaId);
         var status = ToAniListStatus(request.Status);
@@ -400,7 +402,7 @@ public class AniListMediaProvider(
 
     public async Task<MediaProviderMutationResult> UpdateScoreAsync(int userId, MediaScoreUpdateRequest request, CancellationToken cancellationToken)
     {
-        var account = await RequireConnectedAccountAsync(userId, cancellationToken);
+        var account = await RequireWriteAccountAsync(userId, request, cancellationToken);
         var accessToken = await ResolveAccessTokenAsync(account, cancellationToken);
         var mediaId = ParseProviderMediaId(request.ProviderMediaId);
         var scoreRaw = request.Score is null
@@ -428,7 +430,7 @@ public class AniListMediaProvider(
         MediaLibraryStateSyncRequest request,
         CancellationToken cancellationToken)
     {
-        var account = await RequireConnectedAccountAsync(userId, cancellationToken);
+        var account = await RequireWriteAccountAsync(userId, request, cancellationToken);
         var accessToken = await ResolveAccessTokenAsync(account, cancellationToken);
         var mediaId = ParseProviderMediaId(request.ProviderMediaId);
         if (request.LastKnownRemoteUpdateAt.HasValue || request.ExpectMissingRemote)
@@ -501,6 +503,12 @@ public class AniListMediaProvider(
         return await GetConnectedAccountAsync(userId, cancellationToken)
             ?? throw new InvalidOperationException("AniList account not connected.");
     }
+
+    private Task<ConnectedServiceAccount> RequireWriteAccountAsync(
+        int userId, MediaProviderWriteRequest request, CancellationToken cancellationToken) =>
+        request.WriteAccount is { } account
+            ? account.ReadAsync(_dbContext, cancellationToken)
+            : RequireConnectedAccountAsync(userId, cancellationToken);
 
     private async Task<string> ResolveAccessTokenAsync(ConnectedServiceAccount account, CancellationToken cancellationToken)
     {

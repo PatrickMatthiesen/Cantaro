@@ -19,21 +19,64 @@ public class MediaLibraryImportService(
     private readonly MediaCatalogCanonicalizationService _catalogCanonicalizationService = catalogCanonicalizationService;
     private readonly ILogger<MediaLibraryImportService> _logger = logger;
 
-    public async Task<MediaLibraryImportPersistenceResult> ImportAsync(
+    public Task<MediaLibraryImportPersistenceResult> ImportAsync(
         int userId,
         ConnectedServiceAccount account,
         MediaProviderLibraryImportResult importResult,
         CancellationToken cancellationToken,
-        bool fanOutChanges = true)
+        bool fanOutChanges = true,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds = null) =>
+        ImportAsync(userId, MediaProviderWriteAccount.From(account), importResult,
+            cancellationToken, fanOutChanges, expectedTitleIds);
+
+    internal async Task<MediaLibraryImportPersistenceResult> ImportAsync(
+        int userId,
+        MediaProviderWriteAccount account,
+        MediaProviderLibraryImportResult importResult,
+        CancellationToken cancellationToken,
+        bool fanOutChanges = true,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds = null)
     {
+        // SIMKL and confirmed imports share the manual link edit lock from catalog
+        // resolution through commit so the resolved links cannot be replaced mid-import.
+        var isSimkl = importResult.ProviderId == MediaObservationSiteIdentifiers.Simkl;
+        var lockProviderLinks = expectedTitleIds is not null || isSimkl;
+
         // Import owns its atomic write. A fresh context on every attempt keeps
         // failed inserts out of the caller's tracker and preserves its pending work.
         for (var attempt = 0; ; attempt++)
         {
-            await using var db = new LibraryImportContext(_options);
+            await using var db = CreateWriteContext();
             try
             {
-                return await ImportCoreAsync(db, userId, account, importResult, cancellationToken, fanOutChanges);
+                var result = !lockProviderLinks
+                    ? await ImportCoreAsync(db, userId, account, importResult, cancellationToken, fanOutChanges, null)
+                    : await MediaProviderSeasonMappingService.WithWriteAsync(db, async () =>
+                    {
+                        // The execution strategy can retry the transaction on this context.
+                        db.ChangeTracker.Clear();
+                        if (isSimkl)
+                        {
+                            if (account.UserId != userId || account.Provider != importResult.ProviderId)
+                                throw MediaProviderWriteAccount.Changed();
+
+                            // OAuth locks this row before it detaches bindings. Keep the share
+                            // lock through commit so the fetched account stays current.
+                            if (db.Database.IsNpgsql())
+                            {
+                                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                                    SELECT "Id" FROM "ConnectedServiceAccounts" WHERE "Id" = {account.Id} FOR SHARE
+                                    """, cancellationToken);
+                            }
+
+                            await account.ReadAsync(db, cancellationToken);
+                        }
+
+                        return await ImportCoreAsync(db, userId, account, importResult, cancellationToken,
+                            fanOutChanges, expectedTitleIds);
+                    }, cancellationToken);
+                PublishImport(userId, result.ImportedCount);
+                return result;
             }
             catch (DbUpdateException exception) when (attempt < 2
                 && MediaCatalogCanonicalizationService.IsIdentityRace(exception))
@@ -47,6 +90,16 @@ public class MediaLibraryImportService(
         }
     }
 
+    internal ApplicationDbContext CreateWriteContext() => new LibraryImportContext(_options);
+
+    internal void PublishImport(int userId, int importedCount)
+    {
+        if (importedCount > 0)
+        {
+            _eventHub.Publish(userId);
+        }
+    }
+
     private sealed class LibraryImportContext(DbContextOptions<ApplicationDbContext> options) : ApplicationDbContext(options)
     {
         protected override void OnModelCreating(ModelBuilder builder)
@@ -57,20 +110,44 @@ public class MediaLibraryImportService(
         }
     }
 
-    private async Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
+    internal Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
         ApplicationDbContext db,
         int userId,
         ConnectedServiceAccount account,
         MediaProviderLibraryImportResult importResult,
         CancellationToken cancellationToken,
-        bool fanOutChanges)
-    {
-        var mediaIds = importResult.Items
-            .Select(item => item.ProviderMediaId)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
+        bool fanOutChanges,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds) =>
+        ImportCoreAsync(db, userId, MediaProviderWriteAccount.From(account), importResult,
+            cancellationToken, fanOutChanges, expectedTitleIds);
 
-        var candidates = importResult.Items.Select(item => new MediaCatalogCandidate(
+    private async Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
+        ApplicationDbContext db,
+        int userId,
+        MediaProviderWriteAccount account,
+        MediaProviderLibraryImportResult importResult,
+        CancellationToken cancellationToken,
+        bool fanOutChanges,
+        IReadOnlyDictionary<MediaCatalogIdentity, Guid>? expectedTitleIds)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var items = importResult.Items.Where(item =>
+            !MediaProviderIdentitySafety.IsSyncHeld(importResult.ProviderId, item.ProviderMediaId)).ToList();
+        if (items.Count == 0)
+        {
+            if (expectedTitleIds is { Count: > 0 })
+            {
+                throw new MediaProviderInitialSyncChangedException();
+            }
+
+            return new MediaLibraryImportPersistenceResult
+            {
+                ProviderId = importResult.ProviderId,
+                ImportedAt = importResult.ImportedAt
+            };
+        }
+
+        var candidates = items.Select(item => new MediaCatalogCandidate(
             new MediaProviderTitleDetails
             {
                 ProviderId = importResult.ProviderId,
@@ -101,19 +178,23 @@ public class MediaLibraryImportService(
         var catalogResolution = await _catalogCanonicalizationService.ResolveAsync(
             db, candidates, importResult.ImportedAt, cancellationToken);
         var resolvedLinks = catalogResolution.Links;
+        if (expectedTitleIds is not null && (resolvedLinks.Count != expectedTitleIds.Count
+            || expectedTitleIds.Any(expected => !resolvedLinks.TryGetValue(expected.Key, out var link)
+                || link.MediaTitleId != expected.Value)))
+        {
+            throw new MediaProviderInitialSyncChangedException();
+        }
 
+        var linkIds = resolvedLinks.Values.Select(link => link.Id).Distinct().ToArray();
         var existingBindings = await db.MediaLibraryProviderBindings
             .Include(binding => binding.MediaLibraryEntry)
             .Include(binding => binding.MediaProviderLink)
             .Include(binding => binding.ProviderListMemberships)
             .Where(binding => binding.MediaLibraryEntry!.UserId == userId
                 && binding.MediaProviderLink!.Provider == importResult.ProviderId
-                && binding.ProviderAccountId == account.ExternalAccountId
-                && mediaIds.Contains(binding.MediaProviderLink.ExternalId))
-            .ToDictionaryAsync(
-                binding => binding.MediaProviderLink!.ExternalId,
-                StringComparer.Ordinal,
-                cancellationToken);
+                && binding.ProviderAccountId == account.ExternalId
+                && linkIds.Contains(binding.MediaProviderLinkId))
+            .ToDictionaryAsync(binding => binding.MediaProviderLinkId, cancellationToken);
 
         var knownTitleIds = resolvedLinks.Values
             .Select(link => link.MediaTitleId)
@@ -129,11 +210,17 @@ public class MediaLibraryImportService(
         var createdEntries = 0;
         var updatedEntries = 0;
         var createdBindings = 0;
+        var importedCount = 0;
         var fanOutOperations = new List<MediaProviderOperation>();
 
-        foreach (var item in importResult.Items)
+        foreach (var item in items)
         {
-            var link = resolvedLinks[MediaCatalogIdentity.Create(importResult.ProviderId, item.ProviderMediaId)];
+            var identity = MediaCatalogIdentity.Create(importResult.ProviderId, item.ProviderMediaId);
+            if (!resolvedLinks.TryGetValue(identity, out var link))
+            {
+                continue;
+            }
+            importedCount++;
 
             entriesByTitleId.TryGetValue(link.MediaTitleId, out var entry);
             var entryWasCreated = entry is null;
@@ -146,7 +233,7 @@ public class MediaLibraryImportService(
             }
 
             var previousState = CaptureState(entry);
-            existingBindings.TryGetValue(item.ProviderMediaId, out var binding);
+            existingBindings.TryGetValue(link.Id, out var binding);
             var sourceBindingExisted = binding is not null;
             var shouldApplyRemoteState = ShouldApplyRemoteLibraryState(
                 entry, binding, item, importResult.ProviderId, out var recoveringSeenState) || entryWasCreated;
@@ -154,7 +241,7 @@ public class MediaLibraryImportService(
             {
                 binding = CreateProviderBinding(entry, link, account, item, importResult.ImportedAt);
                 db.MediaLibraryProviderBindings.Add(binding);
-                existingBindings[item.ProviderMediaId] = binding;
+                existingBindings[link.Id] = binding;
                 createdBindings++;
             }
             else
@@ -199,11 +286,10 @@ public class MediaLibraryImportService(
         db.MediaProviderOperations.AddRange(fanOutOperations);
 
         await db.SaveChangesAsync(cancellationToken);
-        _eventHub.Publish(userId);
 
         _logger.LogInformation(
             "Imported {Count} {Provider} media items for user {UserId}. Created titles: {CreatedTitles}, created entries: {CreatedEntries}, created bindings: {CreatedBindings}, updated entries: {UpdatedEntries}",
-            importResult.Items.Count,
+            importedCount,
             importResult.ProviderId,
             userId,
             createdTitles,
@@ -214,7 +300,7 @@ public class MediaLibraryImportService(
         return new MediaLibraryImportPersistenceResult
         {
             ProviderId = importResult.ProviderId,
-            ImportedCount = importResult.Items.Count,
+            ImportedCount = importedCount,
             CreatedTitles = createdTitles,
             CreatedEntries = createdEntries,
             UpdatedEntries = updatedEntries,
@@ -247,7 +333,7 @@ public class MediaLibraryImportService(
     private static MediaLibraryProviderBinding CreateProviderBinding(
         MediaLibraryEntry entry,
         MediaProviderLink link,
-        ConnectedServiceAccount account,
+        MediaProviderWriteAccount account,
         MediaProviderLibraryItem item,
         DateTimeOffset timestamp)
     {
@@ -257,7 +343,7 @@ public class MediaLibraryImportService(
             MediaLibraryEntryId = entry.Id,
             MediaProviderLinkId = link.Id,
             ConnectedServiceAccountId = account.Id,
-            ProviderAccountId = account.ExternalAccountId,
+            ProviderAccountId = account.ExternalId,
             ProviderLibraryEntryId = item.ProviderLibraryEntryId,
             LastSyncedAt = timestamp,
             LastRemoteUpdateAt = item.LastRemoteUpdateAt,
@@ -390,7 +476,8 @@ public class MediaLibraryImportService(
         foreach (var target in entry.ProviderBindings.Where(binding =>
                      binding.Id != sourceBinding.Id
                      && binding.ConnectedServiceAccountId.HasValue
-                     && binding.MediaProviderLink is not null))
+                     && binding.MediaProviderLink is { } link
+                     && !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId)))
         {
             if (!string.Equals(previousState.Status, entry.Status, StringComparison.Ordinal)
                 && entry.Status != MediaLibraryStatuses.Unknown)

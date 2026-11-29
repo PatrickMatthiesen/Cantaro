@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -86,10 +87,8 @@ public class MediaProviderOperationProcessorTests
         var originalOptions = new DbContextOptionsBuilder<ApplicationDbContext>(options);
         if (beforeDispatch)
         {
-            // Stop before the remote version query, after the original worker loaded its claim.
-            originalOptions.AddInterceptors(new BeforeReaderInterceptor(
-                sql => sql.Contains("FROM \"MediaLibraryProviderBindings\"", StringComparison.Ordinal)
-                    && sql[..sql.IndexOf("FROM", StringComparison.Ordinal)].Contains("LastRemoteUpdateAt", StringComparison.Ordinal),
+            // Pause the original worker after it claims the operation, before it can dispatch.
+            originalOptions.AddInterceptors(new BeforeReaderInterceptor(IsClaimedOperationLoad,
                 async token =>
                 {
                     originalEntered.SetResult();
@@ -259,10 +258,297 @@ public class MediaProviderOperationProcessorTests
         return db;
     }
 
+    [Theory]
+    [InlineData(MediaProviderOperationTypes.UpdateProgress, "anime:1883416", "anime:1883416")]
+    [InlineData(MediaProviderOperationTypes.AutoProgressUpdate, "anime:1771537", "anime:1771537")]
+    [InlineData(MediaProviderOperationTypes.UpdateStatus, "anime:01883416", "anime:01883416")]
+    [InlineData(MediaProviderOperationTypes.UpdateScore, "anime:1771537", "anime:1771537")]
+    [InlineData(MediaProviderOperationTypes.ImportFanOutProgress, "anime:1883416", "anime:1883416")]
+    [InlineData(MediaProviderOperationTypes.ImportFanOutStatus, "anime:1771537", "anime:1771537")]
+    [InlineData(MediaProviderOperationTypes.ImportFanOutScore, "anime:1883416", "anime:1883416")]
+    [InlineData(MediaProviderOperationTypes.SyncLibraryState, "anime:1771537", "anime:1771537")]
+    [InlineData(MediaProviderOperationTypes.UpdateScore, "anime:123", "anime:456")]
+    public async Task Dispatch_RejectsHeldTitlesAndPayloadIdMismatches(string operationType, string linkId, string payloadId)
+    {
+        await using var db = await OpenLeaseTestSqliteAsync();
+        var (entry, binding) = await SeedMediaEntryAsync(db, 420, "unsafe-title@example.test", linkId, "simkl");
+        var provider = new FakeMediaProvider("simkl");
+        var now = DateTimeOffset.UtcNow;
+        var operation = new MediaProviderOperation
+        {
+            Id = Guid.NewGuid(),
+            BatchId = Guid.NewGuid(),
+            MediaLibraryProviderBindingId = binding.Id,
+            OperationType = operationType,
+            PayloadJson = JsonSerializer.Serialize(new
+            {
+                providerMediaId = payloadId,
+                status = entry.Status,
+                score = entry.Score,
+                progressEpisodes = entry.ProgressEpisodes,
+                lastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
+            }),
+            Status = MediaProviderOperationStatuses.Pending,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        db.MediaProviderOperations.Add(operation);
+        await db.SaveChangesAsync();
+
+        var result = await CreateProcessor(db, provider).ProcessOperationAsync(operation.Id, default);
+
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Failed, result.Outcome);
+        Assert.Contains(linkId == payloadId ? "combines multiple titles" : "does not match", result.LastError);
+        Assert.Equal(0, provider.WriteCallCount);
+        Assert.Equal(MediaProviderOperationStatuses.Failed, (await db.MediaProviderOperations.SingleAsync()).Status);
+    }
+
+    [Theory]
+    [InlineData("anime:42", "anime:00042", true)]
+    [InlineData("anime:00042", "anime:42", true)]
+    [InlineData("anime:00042", "tv:42", false)]
+    public async Task Dispatch_ChecksOwnersOfCanonicalAndLegacySimklIds(string externalId, string otherExternalId, bool ambiguous)
+    {
+        await using var db = await OpenLeaseTestSqliteAsync();
+        await AssertSimklAliasDispatchAsync(db, externalId, otherExternalId, ambiguous);
+    }
+
+    [PostgresFact]
+    public async Task Dispatch_FindsLegacySimklAliasOnPostgres()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await AssertSimklAliasDispatchAsync(schema.Db, "anime:42", "anime:00042", ambiguous: true);
+    }
+
+    private static async Task AssertSimklAliasDispatchAsync(
+        ApplicationDbContext db, string externalId, string otherExternalId, bool ambiguous)
+    {
+        var (entry, binding) = await SeedMediaEntryAsync(db, 420, "title@example.test", externalId, "simkl");
+        await SeedMediaEntryAsync(db, 421, "other-title@example.test", otherExternalId, "simkl");
+        var provider = new FakeMediaProvider("simkl");
+        var processor = CreateProcessor(db, provider);
+        var operation = await processor.EnqueueStatusUpdateAsync(entry.UserId, binding,
+            new MediaStatusUpdateRequest { ProviderMediaId = externalId, Status = entry.Status }, default);
+
+        var result = await processor.ProcessOperationAsync(operation.Id, default);
+
+        Assert.Equal(ambiguous ? MediaProviderOperationExecutionOutcome.Failed : MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(ambiguous ? 0 : 1, provider.WriteCallCount);
+        if (ambiguous) Assert.Equal(MediaProviderIdentitySafety.IdentityConflictReason, result.LastError);
+    }
+
+    [Theory]
+    [InlineData("external-account")]
+    [InlineData("account-row")]
+    [InlineData("detached")]
+    [InlineData("title")]
+    public async Task Dispatch_RejectsChangedSqliteBindingIdentity(string change)
+    {
+        await using var db = await OpenLeaseTestSqliteAsync();
+        await AssertDispatchRejectsChangedBindingAsync(db, change);
+    }
+
+    [PostgresTheory]
+    [InlineData("external-account")]
+    [InlineData("account-row")]
+    [InlineData("detached")]
+    [InlineData("title")]
+    public async Task Dispatch_RejectsChangedPostgresBindingIdentity(string change)
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await AssertDispatchRejectsChangedBindingAsync(schema.Db, change);
+    }
+
+    private static async Task AssertDispatchRejectsChangedBindingAsync(ApplicationDbContext db, string change)
+    {
+        var (entry, binding) = await SeedMediaEntryAsync(db, 421, "binding-race@example.test");
+        var (otherEntry, otherBinding) = await SeedMediaEntryAsync(db, 422, "wrong-binding@example.test", "999");
+        if (change == "account-row")
+        {
+            await db.ConnectedServiceAccounts.Where(row => row.Id == otherBinding.ConnectedServiceAccountId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ExternalAccountId, binding.ProviderAccountId));
+        }
+        var provider = new FakeMediaProvider("anilist");
+        var operation = await CreateProcessor(db, provider).EnqueueStatusUpdateAsync(entry.UserId, binding,
+            new MediaStatusUpdateRequest { ProviderMediaId = "140960", Status = entry.Status }, default);
+        var interceptor = new BeforeReaderInterceptor(IsDispatchBindingLoad, async token =>
+        {
+            switch (change)
+            {
+                case "external-account":
+                    // Reauthentication can replace the credentials in the same account row.
+                    await db.ConnectedServiceAccounts.Where(row => row.Id == binding.ConnectedServiceAccountId)
+                        .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ExternalAccountId, "replacement-viewer"), token);
+                    break;
+                case "account-row":
+                    await db.MediaLibraryProviderBindings.Where(row => row.Id == binding.Id)
+                        .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ConnectedServiceAccountId, otherBinding.ConnectedServiceAccountId), token);
+                    break;
+                case "detached":
+                    await db.MediaLibraryProviderBindings.Where(row => row.Id == binding.Id)
+                        .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ConnectedServiceAccountId, (int?)null), token);
+                    break;
+                case "title":
+                    await db.MediaLibraryEntries.Where(row => row.Id == entry.Id)
+                        .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.MediaTitleId, otherEntry.MediaTitleId), token);
+                    break;
+            }
+        });
+        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
+        await using var workerDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
+            .AddInterceptors(interceptor).Options);
+
+        var result = await CreateProcessor(workerDb, provider).ProcessOperationAsync(operation.Id, default);
+
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Failed, result.Outcome);
+        Assert.Contains(change == "title" ? "queued provider title" : "provider account or binding changed", result.LastError);
+        Assert.Equal(0, provider.WriteCallCount);
+        Assert.Equal(MediaProviderOperationStatuses.Failed, (await db.MediaProviderOperations.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task DispatchedWriteDoesNotAcknowledgeReplacementAccount()
+    {
+        await using var db = await OpenLeaseTestSqliteAsync();
+        var (entry, binding) = await SeedMediaEntryAsync(db, 421, "account-ack@example.test");
+        var provider = new FakeMediaProvider("anilist")
+        {
+            BeforeStatusOrScoreUpdate = async token =>
+            {
+                await db.ConnectedServiceAccounts.ExecuteUpdateAsync(
+                    setters => setters.SetProperty(row => row.ExternalAccountId, "replacement-viewer"), token);
+            }
+        };
+        var processor = CreateProcessor(db, provider);
+        var operation = await processor.EnqueueStatusUpdateAsync(entry.UserId, binding,
+            new MediaStatusUpdateRequest { ProviderMediaId = "140960", Status = entry.Status }, default);
+
+        var result = await processor.ProcessOperationAsync(operation.Id, default);
+
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(1, provider.StatusUpdateCallCount);
+        var persisted = await db.MediaLibraryProviderBindings.AsNoTracking().SingleAsync();
+        Assert.Null(persisted.LastSyncedAt);
+        Assert.Equal(binding.LastRemoteUpdateAt, persisted.LastRemoteUpdateAt);
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync());
+    }
+
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PostgresAcknowledgementLocksAccountUntilCommit(bool legacyAutoProgress)
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (entry, binding) = await SeedMediaEntryAsync(db, 421, "account-ack-lock@example.test");
+        var provider = new FakeMediaProvider("anilist");
+        var enqueue = CreateProcessor(db, provider);
+        var operation = legacyAutoProgress
+            ? await enqueue.EnqueueAutoProgressAsync(entry.UserId, binding, new AutoProgressUpdatePayload
+            {
+                ProviderMediaId = "140960", ProgressEpisodes = 11, LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
+            }, default)
+            : await enqueue.EnqueueStatusUpdateAsync(entry.UserId, binding,
+                new MediaStatusUpdateRequest { ProviderMediaId = "140960", Status = entry.Status }, default);
+
+        var connectionString = db.Database.GetConnectionString()!;
+        var probes = 0;
+        var interceptor = new BeforeCommitInterceptor(async token =>
+        {
+            if (provider.WriteCallCount == 0)
+            {
+                return;
+            }
+
+            probes++;
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SET LOCAL lock_timeout = '250ms'";
+            await command.ExecuteNonQueryAsync(token);
+            command.CommandText = """
+                UPDATE "ConnectedServiceAccounts" SET "ExternalAccountId" = 'replacement-viewer' WHERE "Id" = @id
+                """;
+            command.Parameters.AddWithValue("id", binding.ConnectedServiceAccountId!.Value);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync(token));
+            Assert.Equal(PostgresErrorCodes.LockNotAvailable, error.SqlState);
+        });
+        await using var workerDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(connectionString).AddInterceptors(interceptor).Options);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var result = await CreateProcessor(workerDb, provider).ProcessOperationAsync(operation.Id, timeout.Token);
+
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(1, probes);
+        Assert.NotNull(await db.MediaLibraryProviderBindings.Select(row => row.LastSyncedAt).SingleAsync());
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync());
+        Assert.Equal(1, await db.ConnectedServiceAccounts.Where(row => row.Id == binding.ConnectedServiceAccountId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ExternalAccountId, "replacement-viewer"), timeout.Token));
+    }
+
+    [PostgresFact]
+    public async Task PostgresAcknowledgementReleasesBindingBeforeWaitingForAccountReplacement()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (entry, binding) = await SeedMediaEntryAsync(db, 421, "account-ack-contention@example.test");
+        var connectionString = db.Database.GetConnectionString()!;
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connectionString).Options;
+        await using var oauthDb = new ApplicationDbContext(options);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var replacement = await oauthDb.Database.BeginTransactionAsync(timeout.Token);
+        await oauthDb.Database.ExecuteSqlRawAsync("SET LOCAL lock_timeout = '250ms'", timeout.Token);
+        var provider = new FakeMediaProvider("anilist")
+        {
+            BeforeStatusOrScoreUpdate = token => oauthDb.ConnectedServiceAccounts
+                .Where(row => row.Id == binding.ConnectedServiceAccountId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ExternalAccountId, "replacement-viewer"), token)
+        };
+        var operation = await CreateProcessor(db, provider).EnqueueStatusUpdateAsync(entry.UserId, binding,
+            new MediaStatusUpdateRequest { ProviderMediaId = "140960", Status = entry.Status }, timeout.Token);
+        var interceptor = new BeforeReaderInterceptor(sql => sql.Contains("\"ConnectedServiceAccounts\"", StringComparison.Ordinal)
+            && sql.Contains("FOR SHARE", StringComparison.Ordinal)
+            && !sql.Contains("NOWAIT", StringComparison.Ordinal), async token =>
+        {
+            Assert.Equal(1, await oauthDb.MediaLibraryProviderBindings.Where(row => row.Id == binding.Id)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ConnectedServiceAccountId, (int?)null), token));
+            await replacement.CommitAsync(token);
+        });
+        await using var workerDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
+            .AddInterceptors(interceptor).Options);
+
+        var result = await CreateProcessor(workerDb, provider).ProcessOperationAsync(operation.Id, timeout.Token);
+
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(1, provider.StatusUpdateCallCount);
+        var persisted = await db.MediaLibraryProviderBindings.AsNoTracking().SingleAsync(timeout.Token);
+        Assert.Null(persisted.ConnectedServiceAccountId);
+        Assert.Null(persisted.LastSyncedAt);
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync(timeout.Token));
+    }
+
+    private sealed class BeforeCommitInterceptor(Func<CancellationToken, Task> beforeCommit) : DbTransactionInterceptor
+    {
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            await beforeCommit(cancellationToken);
+            return result;
+        }
+    }
+
     private static bool IsClaimedOperationLoad(string sql) =>
         sql.Contains("SELECT", StringComparison.Ordinal)
+        && sql.Contains("\"PayloadJson\"", StringComparison.Ordinal)
         && sql.Contains("JOIN \"MediaLibraryEntries\"", StringComparison.Ordinal)
         && sql.Contains("FROM \"MediaProviderOperations\"", StringComparison.Ordinal);
+
+    private static bool IsDispatchBindingLoad(string sql) =>
+        sql.Contains("FROM \"MediaLibraryProviderBindings\"", StringComparison.Ordinal)
+        && sql.Contains("JOIN \"ConnectedServiceAccounts\"", StringComparison.Ordinal);
 
     private sealed class BeforeReaderInterceptor(Func<string, bool> matches, Func<CancellationToken, Task> beforeRead)
         : DbCommandInterceptor
@@ -310,7 +596,7 @@ public class MediaProviderOperationProcessorTests
             await processor.EnqueueProgressUpdateAsync(blockedEntry.UserId, blockedBinding,
                 new MediaProgressUpdateRequest { ProviderMediaId = "140960", ProgressEpisodes = 17 }, default);
         await processor.EnqueueProgressUpdateAsync(healthyEntry.UserId, healthyBinding,
-            new MediaProgressUpdateRequest { ProviderMediaId = "140960", ProgressEpisodes = 17 }, default);
+            new MediaProgressUpdateRequest { ProviderMediaId = "140961", ProgressEpisodes = 17 }, default);
         Assert.Equal(1, await processor.ProcessDueOperationsAsync(default));
         Assert.Equal(1, fake.ProgressUpdateCallCount);
         Assert.Equal(0, await processor.ProcessDueOperationsAsync(default));
@@ -556,15 +842,7 @@ public class MediaProviderOperationProcessorTests
         entry.UpdatedAt = originalEntryUpdatedAt;
         await dbContext.SaveChangesAsync();
 
-        var connectedAccount = await dbContext.ConnectedServiceAccounts.AsNoTracking().SingleAsync();
-        if (scenario == "account-changed")
-        {
-            connectedAccount.ExternalAccountId = "different";
-        }
-        var provider = new FakeMediaProvider("anilist", appliedStatus: MediaLibraryStatuses.Completed)
-        {
-            ConnectedAccount = connectedAccount
-        };
+        var provider = new FakeMediaProvider("anilist", appliedStatus: MediaLibraryStatuses.Completed);
         var processor = new MediaProviderOperationProcessor(
             dbContext,
             new MediaProviderRegistry([provider]),
@@ -592,6 +870,12 @@ public class MediaProviderOperationProcessorTests
             binding.LastRemoteUpdateAt = originalLocalEditAt.AddSeconds(1);
         }
         await dbContext.SaveChangesAsync();
+
+        if (scenario == "account-changed")
+        {
+            await dbContext.ConnectedServiceAccounts.ExecuteUpdateAsync(
+                setters => setters.SetProperty(account => account.ExternalAccountId, "different"));
+        }
 
         var processed = await processor.ProcessOperationAsync(operation.Id, CancellationToken.None);
 
@@ -627,36 +911,25 @@ public class MediaProviderOperationProcessorTests
     }
 
     [Fact]
-    public async Task SyncLibraryState_RechecksLocalEditAfterAccountPreflightOnSqlite()
+    public async Task SyncLibraryState_RechecksLocalEditAtDispatchOnSqlite()
     {
         await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertSyncSkipsLocalEditDuringAccountPreflightAsync(db);
+        await AssertSyncSkipsLocalEditAtDispatchAsync(db);
     }
 
     [PostgresFact]
-    public async Task SyncLibraryState_RechecksLocalEditAfterAccountPreflightOnPostgres()
+    public async Task SyncLibraryState_RechecksLocalEditAtDispatchOnPostgres()
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
-        await AssertSyncSkipsLocalEditDuringAccountPreflightAsync(schema.Db);
+        await AssertSyncSkipsLocalEditAtDispatchAsync(schema.Db);
     }
 
-    private static async Task AssertSyncSkipsLocalEditDuringAccountPreflightAsync(ApplicationDbContext db)
+    private static async Task AssertSyncSkipsLocalEditAtDispatchAsync(ApplicationDbContext db)
     {
         var (entry, binding) = await SeedMediaEntryAsync(db, 414, "sync-preflight@example.test");
         entry.LastLocalEditAt = DateTimeOffset.UtcNow.AddMinutes(-1);
         await db.SaveChangesAsync();
-        var account = await db.ConnectedServiceAccounts.AsNoTracking().SingleAsync();
-        var enteredPreflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releasePreflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var provider = new FakeMediaProvider("anilist")
-        {
-            ConnectedAccount = account,
-            BeforeGetConnectedAccount = async token =>
-            {
-                enteredPreflight.SetResult();
-                await releasePreflight.Task.WaitAsync(token);
-            }
-        };
+        var provider = new FakeMediaProvider("anilist");
         var operation = await CreateProcessor(db, provider).EnqueueLibraryStateSyncAsync(entry.UserId, binding, new()
         {
             ProviderMediaId = "140960",
@@ -667,23 +940,16 @@ public class MediaProviderOperationProcessorTests
         operation.BatchId = Guid.NewGuid();
         await db.SaveChangesAsync();
 
-        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
-        await using var workerDb = new ApplicationDbContext(options);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var processing = CreateProcessor(workerDb, provider).ProcessOperationAsync(operation.Id, timeout.Token);
-        MediaProviderOperationExecutionResult result;
-        try
+        var interceptor = new BeforeReaderInterceptor(IsDispatchBindingLoad, async token =>
         {
-            await enteredPreflight.Task.WaitAsync(timeout.Token);
             entry.ProgressEpisodes = 11;
             entry.LastLocalEditAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(timeout.Token);
-        }
-        finally
-        {
-            releasePreflight.TrySetResult();
-            result = await processing;
-        }
+            await db.SaveChangesAsync(token);
+        });
+        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
+        await using var workerDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
+            .AddInterceptors(interceptor).Options);
+        var result = await CreateProcessor(workerDb, provider).ProcessOperationAsync(operation.Id, default);
 
         Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
         Assert.Equal(0, provider.LibraryStateSyncCallCount);
@@ -1104,24 +1370,7 @@ public class MediaProviderOperationProcessorTests
                 LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
             }, default);
 
-        var preflightSeen = false;
-        var interceptor = new BeforeReaderInterceptor(sql =>
-        {
-            if (!sql.StartsWith("SELECT", StringComparison.Ordinal)
-                || !sql.Contains("FROM \"MediaLibraryProviderBindings\"", StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            // The preflight projects only the remote version. The next binding query reloads the full row.
-            if (!sql.Contains("\"LastSyncedAt\"", StringComparison.Ordinal))
-            {
-                preflightSeen = true;
-                return false;
-            }
-
-            return preflightSeen;
-        }, async token =>
+        var interceptor = new BeforeReaderInterceptor(IsDispatchBindingLoad, async token =>
         {
             Assert.Equal(1, await db.MediaLibraryProviderBindings.Where(row => row.Id == binding.Id)
                 .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.LastRemoteUpdateAt, newerVersion), token));
@@ -1170,6 +1419,86 @@ public class MediaProviderOperationProcessorTests
         await using var schema = await PostgresTestSchema.CreateAsync();
         var options = (DbContextOptions<ApplicationDbContext>)schema.Db.GetService<IDbContextOptions>();
         await AssertOrderedProgressAsync(schema.Db, options, externalRemoteUpdate: false, startsWithoutRemoteTimestamp: false, legacy: true);
+    }
+
+    [Fact]
+    public async Task LegacyAutoProgressAcknowledgementPreservesQueuedSqliteReset()
+    {
+        await using var db = await OpenLeaseTestSqliteAsync();
+        await AssertLegacyAcknowledgementPreservesResetAsync(db);
+    }
+
+    [PostgresFact]
+    public async Task LegacyAutoProgressAcknowledgementPreservesQueuedPostgresReset()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await AssertLegacyAcknowledgementPreservesResetAsync(schema.Db);
+    }
+
+    private static async Task AssertLegacyAcknowledgementPreservesResetAsync(ApplicationDbContext db)
+    {
+        var (entry, binding) = await SeedMediaEntryAsync(db, 414, "in-flight-reset@example.test");
+        var enteredProvider = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acknowledge = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sentProgress = new List<int?>();
+        var provider = new FakeMediaProvider("anilist")
+        {
+            BeforeProgressUpdate = async (request, token) =>
+            {
+                sentProgress.Add(request.ProgressEpisodes);
+                if (request.ProgressEpisodes == 11)
+                {
+                    enteredProvider.SetResult();
+                    await acknowledge.Task.WaitAsync(token);
+                }
+            }
+        };
+        var enqueue = CreateProcessor(db, provider);
+        var legacy = await enqueue.EnqueueAutoProgressAsync(entry.UserId, binding, new AutoProgressUpdatePayload
+        {
+            ProviderMediaId = "140960", ProgressEpisodes = 11, LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
+        }, default);
+        legacy.CreatedAt = legacy.CreatedAt.AddMinutes(-1);
+        await db.SaveChangesAsync();
+
+        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
+        await using var workerDb = new ApplicationDbContext(options);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var worker = CreateProcessor(workerDb, provider);
+        var inFlightWrite = worker.ProcessOperationAsync(legacy.Id, timeout.Token);
+        MediaProviderOperation reset;
+        DateTimeOffset resetAt;
+        try
+        {
+            await enteredProvider.Task.WaitAsync(timeout.Token);
+            resetAt = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            entry.ProgressEpisodes = 0;
+            entry.LastLocalEditAt = entry.UpdatedAt = resetAt;
+            entry.LastMutationSource = MediaMutationSources.UserProgressUpdate;
+            reset = await enqueue.EnqueueProgressUpdateAsync(entry.UserId, binding, new MediaProgressUpdateRequest
+            {
+                ProviderMediaId = "140960", ProgressEpisodes = 0, LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
+            }, timeout.Token);
+        }
+        finally
+        {
+            acknowledge.TrySetResult();
+        }
+
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded, (await inFlightWrite).Outcome);
+        var persisted = await db.MediaLibraryEntries.AsNoTracking().SingleAsync(timeout.Token);
+        Assert.Equal(0, persisted.ProgressEpisodes);
+        Assert.Equal(resetAt, persisted.LastLocalEditAt);
+        Assert.Equal(resetAt, persisted.UpdatedAt);
+        Assert.Equal(MediaMutationSources.UserProgressUpdate, persisted.LastMutationSource);
+        var pending = await db.MediaProviderOperations.AsNoTracking().SingleAsync(timeout.Token);
+        Assert.Equal(reset.Id, pending.Id);
+        Assert.Equal(MediaProviderOperationStatuses.Pending, pending.Status);
+        Assert.Equal(reset.PayloadJson, pending.PayloadJson);
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded,
+            (await worker.ProcessOperationAsync(reset.Id, timeout.Token)).Outcome);
+        Assert.Equal(new int?[] { 11, 0 }, sentProgress);
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync(timeout.Token));
     }
 
     [PostgresTheory]
@@ -1529,7 +1858,7 @@ public class MediaProviderOperationProcessorTests
         };
     }
 
-    private static async Task<(MediaLibraryEntry Entry, MediaLibraryProviderBinding Binding)> SeedMediaEntryAsync(ApplicationDbContext dbContext, int userId, string email, string externalId = "140960")
+    private static async Task<(MediaLibraryEntry Entry, MediaLibraryProviderBinding Binding)> SeedMediaEntryAsync(ApplicationDbContext dbContext, int userId, string email, string externalId = "140960", string provider = "anilist")
     {
         var now = DateTimeOffset.UtcNow;
         var user = TestUserFactory.Create(userId, email);
@@ -1537,7 +1866,7 @@ public class MediaProviderOperationProcessorTests
         {
             Id = 1000 + userId,
             UserId = userId,
-            Service = "anilist",
+            Service = provider,
             ExternalAccountId = $"viewer-{userId}",
             DisplayName = "Queue Tester",
             CreatedAt = now.UtcDateTime,
@@ -1566,7 +1895,7 @@ public class MediaProviderOperationProcessorTests
         };
         var link = new MediaProviderLink
         {
-            Id = Guid.NewGuid(), MediaTitleId = title.Id, Provider = "anilist", ExternalId = externalId,
+            Id = Guid.NewGuid(), MediaTitleId = title.Id, Provider = provider, ExternalId = externalId,
             LinkSource = MediaMappingSources.Imported, CreatedAt = now, UpdatedAt = now
         };
         var binding = new MediaLibraryProviderBinding
@@ -1614,21 +1943,14 @@ public class MediaProviderOperationProcessorTests
         public Func<CancellationToken, Task>? BeforeStatusOrScoreUpdate { get; init; }
 
         public int StatusUpdateCallCount { get; private set; }
+        public int ScoreUpdateCallCount { get; private set; }
 
         public int LibraryStateSyncCallCount { get; private set; }
+        public int WriteCallCount => ProgressUpdateCallCount + StatusUpdateCallCount + ScoreUpdateCallCount + LibraryStateSyncCallCount;
 
         public MediaLibraryStateSyncRequest? LastLibraryStateSyncRequest { get; private set; }
-        public ConnectedServiceAccount? ConnectedAccount { get; init; }
-        public Func<CancellationToken, Task>? BeforeGetConnectedAccount { get; init; }
-
-        public async Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId, CancellationToken cancellationToken = default)
-        {
-            if (BeforeGetConnectedAccount is not null)
-            {
-                await BeforeGetConnectedAccount(cancellationToken);
-            }
-            return ConnectedAccount;
-        }
+        public Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
 
         public string GetAuthorizationUrl(string redirectUri, string state, string codeChallenge)
         {
@@ -1712,6 +2034,8 @@ public class MediaProviderOperationProcessorTests
 
         public async Task<MediaProviderMutationResult> UpdateScoreAsync(int userId, MediaScoreUpdateRequest request, CancellationToken cancellationToken)
         {
+            ScoreUpdateCallCount += 1;
+
             if (_failure is not null) throw _failure;
             if (_shouldThrow)
             {

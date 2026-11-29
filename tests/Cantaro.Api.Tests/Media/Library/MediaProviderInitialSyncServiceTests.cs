@@ -1,9 +1,11 @@
+using System.Data.Common;
 using System.Text.Json;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -61,7 +63,11 @@ public sealed class MediaProviderInitialSyncServiceTests
     [Theory]
     [InlineData("confirmed")]
     [InlineData("source-was-only-seen")]
+    [InlineData("source-link-has-wrong-title")]
     [InlineData("source-changed-after-apply")]
+    [InlineData("source-link-changed-after-apply")]
+    [InlineData("source-account-replaced-after-apply")]
+    [InlineData("source-reconnect-required-after-apply")]
     [InlineData("target-version-regressed")]
     public async Task ApplyAsync_ExportsImportedStateOnlyWithVerifiedSource(string scenario)
     {
@@ -74,6 +80,18 @@ public sealed class MediaProviderInitialSyncServiceTests
         var sourceVersion = fixture.Now.AddHours(-1);
         var targetVersion = fixture.Now.AddHours(-2);
         source.LastRemoteUpdateAt = sourceVersion;
+        const string otherMediaId = "154588";
+        MediaProviderLink? otherLink = null;
+        if (scenario is "source-link-has-wrong-title" or "source-link-changed-after-apply")
+        {
+            var otherEntry = await fixture.SeedEntryAsync(
+                includeTargetLink: false, includeExistingLink: true, existingMediaId: otherMediaId);
+            otherLink = otherEntry.MediaTitle!.ProviderLinks.Single();
+            if (scenario == "source-link-has-wrong-title")
+            {
+                source.MediaProviderLinkId = otherLink.Id;
+            }
+        }
         if (scenario == "target-version-regressed")
         {
             var target = await fixture.SeedTargetBindingAsync(entry);
@@ -83,14 +101,15 @@ public sealed class MediaProviderInitialSyncServiceTests
         fixture.Provider.Snapshot = Snapshot(RemoteItem(
             progressEpisodes: 4, score: entry.Score, remoteUpdatedAt: targetVersion));
         fixture.ExistingProvider!.Snapshot = SnapshotFor(InitialSyncFixture.ExistingProviderId, RemoteItem(
-            providerMediaId: InitialSyncFixture.ExistingMediaId, score: entry.Score, remoteUpdatedAt: sourceVersion,
+            providerMediaId: scenario == "source-link-has-wrong-title" ? otherMediaId : InitialSyncFixture.ExistingMediaId,
+            score: entry.Score, remoteUpdatedAt: sourceVersion,
             progressEpisodes: scenario == "source-was-only-seen" ? 20 : 18));
 
         var preview = await fixture.Service.PreviewAsync(
             fixture.User.Id, fixture.Provider.ProviderId, CancellationToken.None);
         var result = await fixture.Service.ApplyAsync(fixture.User.Id, fixture.Provider.ProviderId,
             Assert.IsType<string>(preview.Fingerprint), CancellationToken.None);
-        if (scenario is "source-was-only-seen" or "target-version-regressed")
+        if (scenario is "source-was-only-seen" or "source-link-has-wrong-title" or "target-version-regressed")
         {
             Assert.Equal(0, preview.WillUpdate);
             Assert.Equal(0, result.QueuedOperations);
@@ -98,18 +117,35 @@ public sealed class MediaProviderInitialSyncServiceTests
         }
 
         Assert.Equal(1, preview.WillUpdate);
+        Assert.Equal(1, result.QueuedOperations);
         var operation = await fixture.Db.MediaProviderOperations.SingleAsync();
-        if (scenario == "source-changed-after-apply")
+        var sourceAccountId = fixture.ExistingAccount!.Id;
+        switch (scenario)
         {
-            source.LastRemoteUpdateAt = sourceVersion.AddMinutes(1);
-            await fixture.Db.SaveChangesAsync();
+            case "source-changed-after-apply":
+                source.LastRemoteUpdateAt = sourceVersion.AddMinutes(1);
+                await fixture.Db.SaveChangesAsync();
+                break;
+            case "source-link-changed-after-apply":
+                source.MediaProviderLinkId = otherLink!.Id;
+                await fixture.Db.SaveChangesAsync();
+                break;
+            case "source-account-replaced-after-apply":
+                await fixture.Db.ConnectedServiceAccounts.Where(account => account.Id == sourceAccountId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(account => account.ExternalAccountId, "replacement-viewer"));
+                break;
+            case "source-reconnect-required-after-apply":
+                await fixture.Db.ConnectedServiceAccounts.Where(account => account.Id == sourceAccountId)
+                    .ExecuteUpdateAsync(update => update.SetProperty(account => account.ConnectionState, "reconnect_required"));
+                break;
         }
         var worker = new MediaProviderOperationProcessor(fixture.Db,
             new MediaProviderRegistry([fixture.Provider]), NullLogger<MediaProviderOperationProcessor>.Instance);
         var execution = await worker.ProcessOperationAsync(operation.Id, CancellationToken.None);
-        if (scenario == "source-changed-after-apply")
+        if (scenario != "confirmed")
         {
             Assert.Equal(MediaProviderOperationExecutionOutcome.Failed, execution.Outcome);
+            Assert.Contains("Create a new sync preview", execution.LastError);
             Assert.Null(fixture.Provider.LastWrite);
         }
         else
@@ -260,6 +296,140 @@ public sealed class MediaProviderInitialSyncServiceTests
     }
 
     [Fact]
+    public async Task ApplyAsync_HeldSimklLinkDoesNotSyncWithOrWithoutRemoteItem()
+    {
+        const string heldId = "anime:1883416";
+        await using var fixture = await InitialSyncFixture.CreateAsync(targetProviderId: "simkl");
+        var entry = await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: heldId);
+        var binding = await fixture.SeedTargetBindingAsync(entry);
+        var remote = RemoteItem(heldId, status: MediaLibraryStatuses.Completed, score: 20, progressEpisodes: 0,
+            remoteUpdatedAt: fixture.Now.AddHours(1), hasNonContiguousProgress: true);
+        remote.WatchedEpisodes = [new() { SeasonNumber = 1, EpisodeNumber = 2 }];
+        // Also include a held item with no catalog link.
+        fixture.Provider.Snapshot = SnapshotFor("simkl", remote, RemoteItem("anime:1771537"));
+
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, "simkl", default);
+        Assert.Equal(0, preview.WillAdd);
+        Assert.Equal(0, preview.WillUpdate);
+        Assert.Equal(0, preview.AlreadyAligned);
+        Assert.Equal(0, preview.ProviderOnly);
+        var applied = await fixture.Service.ApplyAsync(fixture.User.Id, "simkl", preview.Fingerprint!, default);
+        Assert.Equal(0, applied.QueuedOperations);
+
+        fixture.Provider.Snapshot = SnapshotFor("simkl");
+        var absent = await fixture.Service.PreviewAsync(fixture.User.Id, "simkl", default);
+        Assert.Equal(0, absent.WillAdd);
+        applied = await fixture.Service.ApplyAsync(fixture.User.Id, "simkl", absent.Fingerprint!, default);
+        Assert.Equal(0, applied.QueuedOperations);
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+        var storedEntry = await fixture.Db.MediaLibraryEntries.AsNoTracking().SingleAsync();
+        Assert.Equal(4, storedEntry.ProgressEpisodes);
+        Assert.Equal(80m, storedEntry.Score);
+        Assert.Equal(MediaLibraryStatuses.Current, storedEntry.Status);
+        var storedBinding = await fixture.Db.MediaLibraryProviderBindings.AsNoTracking().SingleAsync();
+        Assert.Equal(binding.Id, storedBinding.Id);
+        Assert.Null(storedBinding.LastSyncedAt);
+        Assert.Equal(fixture.Now.AddHours(-2), storedBinding.LastRemoteUpdateAt);
+    }
+
+    [Theory]
+    [InlineData("different-target-id")]
+    [InlineData("target-owned-outside-library")]
+    [InlineData("exact-target-with-unowned-conflicting-reference")]
+    [InlineData("exact-target-with-reference-owned-elsewhere")]
+    public async Task ApplyAsync_RejectsConflictingIdentitiesWithoutExportingTheLocalEntry(string scenario)
+    {
+        const string anotherTargetId = "anime:1";
+        const string anotherSourceId = "110000";
+        await using var fixture = await InitialSyncFixture.CreateAsync();
+        var hasExactTarget = scenario.StartsWith("exact-target", StringComparison.Ordinal);
+        var isOwnedOutsideLibrary = scenario is "target-owned-outside-library"
+            or "exact-target-with-reference-owned-elsewhere";
+        if (isOwnedOutsideLibrary)
+        {
+            var outsideEntry = await fixture.SeedEntryAsync(
+                includeTargetLink: true, includeExistingLink: true,
+                targetMediaId: anotherTargetId, existingMediaId: anotherSourceId);
+            fixture.Db.MediaLibraryEntries.Remove(outsideEntry);
+            await fixture.Db.SaveChangesAsync();
+        }
+        await fixture.SeedEntryAsync(
+            includeTargetLink: scenario != "target-owned-outside-library", includeExistingLink: true);
+        var remote = RemoteItem(hasExactTarget ? InitialSyncFixture.TargetMediaId : anotherTargetId,
+            status: MediaLibraryStatuses.Completed, progressEpisodes: 10, remoteUpdatedAt: fixture.Now.AddHours(1));
+        remote.CrossReferences = [new()
+        {
+            ProviderId = InitialSyncFixture.ExistingProviderId,
+            ProviderMediaId = hasExactTarget ? anotherSourceId : InitialSyncFixture.ExistingMediaId
+        }];
+        fixture.Provider.Snapshot = Snapshot(remote);
+
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, InitialSyncFixture.TargetProviderId, default);
+        Assert.Equal(0, preview.WillAdd);
+        Assert.Equal(0, preview.WillUpdate);
+        Assert.Equal(1, preview.ProviderOnly);
+        Assert.Equal(1, preview.NeedsMatching);
+        var applied = await fixture.Service.ApplyAsync(
+            fixture.User.Id, InitialSyncFixture.TargetProviderId, preview.Fingerprint!, default);
+
+        Assert.Equal(0, applied.QueuedOperations);
+        Assert.Empty(await fixture.Db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+        Assert.Equal(4, (await fixture.Db.MediaLibraryEntries.AsNoTracking().SingleAsync()).ProgressEpisodes);
+    }
+
+    [Fact]
+    public async Task ApplyAsync_RejectsPreviewWhenAnOutsideTitleClaimsTheRemoteIdentity()
+    {
+        await using var fixture = await InitialSyncFixture.CreateAsync();
+        await fixture.SeedEntryAsync(includeTargetLink: false);
+        var remote = RemoteItem(progressEpisodes: 10, remoteUpdatedAt: fixture.Now.AddHours(1));
+        remote.CrossReferences = [new()
+        {
+            ProviderId = InitialSyncFixture.ExistingProviderId, ProviderMediaId = InitialSyncFixture.ExistingMediaId
+        }];
+        fixture.Provider.Snapshot = Snapshot(remote);
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, InitialSyncFixture.TargetProviderId, default);
+        Assert.Equal(1, preview.WillUpdate);
+
+        var outsideEntry = await fixture.SeedEntryAsync(includeTargetLink: true);
+        fixture.Db.MediaLibraryEntries.Remove(outsideEntry);
+        await fixture.Db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<MediaProviderInitialSyncChangedException>(() => fixture.Service.ApplyAsync(
+            fixture.User.Id, InitialSyncFixture.TargetProviderId, preview.Fingerprint!, default));
+        Assert.Empty(await fixture.Db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ApplyAsync_PrefersExactIdentityWhenADifferentRemoteIdReferencesTheSameTitle()
+    {
+        await using var fixture = await InitialSyncFixture.CreateAsync();
+        await fixture.SeedEntryAsync(includeTargetLink: true, includeExistingLink: true);
+        var fallback = RemoteItem("anime:1", status: MediaLibraryStatuses.Completed, progressEpisodes: 12,
+            remoteUpdatedAt: fixture.Now.AddHours(1));
+        fallback.ProviderLibraryEntryId = "wrong-list-entry";
+        fallback.CrossReferences = [new()
+        {
+            ProviderId = InitialSyncFixture.ExistingProviderId, ProviderMediaId = InitialSyncFixture.ExistingMediaId
+        }];
+        fixture.Provider.Snapshot = Snapshot(fallback, RemoteItem());
+
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, InitialSyncFixture.TargetProviderId, default);
+        Assert.Equal(1, preview.AlreadyAligned);
+        Assert.Equal(1, preview.ProviderOnly);
+        Assert.Equal(0, preview.NeedsMatching);
+        var applied = await fixture.Service.ApplyAsync(
+            fixture.User.Id, InitialSyncFixture.TargetProviderId, preview.Fingerprint!, default);
+
+        Assert.Equal(0, applied.QueuedOperations);
+        var binding = await fixture.Db.MediaLibraryProviderBindings.SingleAsync();
+        Assert.Equal("target-list-entry", binding.ProviderLibraryEntryId);
+        Assert.Equal(4, (await fixture.Db.MediaLibraryEntries.AsNoTracking().SingleAsync()).ProgressEpisodes);
+    }
+
+    [Fact]
     public async Task ApplyAsync_RemoteOnlyTarget_RemainsUnpersisted()
     {
         await using var fixture = await InitialSyncFixture.CreateAsync();
@@ -349,6 +519,192 @@ public sealed class MediaProviderInitialSyncServiceTests
                 CancellationToken.None));
 
         Assert.Empty(await fixture.Db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
+    }
+
+    [PostgresTheory]
+    [InlineData("inbound")]
+    [InlineData("aligned")]
+    [InlineData("outbound")]
+    public async Task ApplyAsync_RejectsReferenceMovedAfterPlanning(string branch)
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        await using var fixture = await InitialSyncFixture.SeedAsync(db);
+        var entry = await fixture.SeedEntryAsync(includeTargetLink: branch == "inbound", includeExistingLink: true);
+        var other = await fixture.SeedEntryAsync(includeTargetLink: false, existingMediaId: "154588");
+        var item = RemoteItem(progressEpisodes: branch switch { "inbound" => 9, "aligned" => 4, _ => 1 },
+            remoteUpdatedAt: branch == "inbound" ? fixture.Now.AddHours(1) : fixture.Now.AddHours(-1));
+        item.CrossReferences = [new()
+        {
+            ProviderId = InitialSyncFixture.ExistingProviderId,
+            ProviderMediaId = InitialSyncFixture.ExistingMediaId
+        }];
+        fixture.Provider.Snapshot = Snapshot(item);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var providerId = fixture.Provider.ProviderId;
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, providerId, token);
+        Assert.Equal(branch == "aligned" ? 1 : 0, preview.AlreadyAligned);
+        Assert.Equal(branch == "aligned" ? 0 : 1, preview.WillUpdate);
+
+        var linkService = new MediaLibraryLinkService(db, NullLogger<MediaLibraryLinkService>.Instance);
+        var beforeLock = new BeforeApplyLock(async cancellationToken =>
+        {
+            var removed = await linkService.UnlinkProviderAsync(fixture.User.Id, entry.MediaTitleId,
+                InitialSyncFixture.ExistingProviderId, cancellationToken);
+            Assert.Equal(MediaLinkResultKind.Success, removed.Kind);
+            var moved = await linkService.LinkProviderAsync(fixture.User.Id, other.MediaTitleId,
+                InitialSyncFixture.ExistingProviderId, InitialSyncFixture.ExistingMediaId,
+                confirmReplacement: true, cancellationToken);
+            Assert.Equal(MediaLinkResultKind.Success, moved.Kind);
+        });
+        await using var applyDb = CreateInterceptedDb(db, beforeLock);
+        var service = fixture.CreateService(applyDb);
+        await Assert.ThrowsAsync<MediaProviderInitialSyncChangedException>(() =>
+            service.ApplyAsync(fixture.User.Id, providerId, Assert.IsType<string>(preview.Fingerprint), token));
+
+        Assert.True(beforeLock.Invoked);
+        Assert.Equal(other.MediaTitleId, await db.MediaProviderLinks
+            .Where(link => link.Provider == InitialSyncFixture.ExistingProviderId
+                && link.ExternalId == InitialSyncFixture.ExistingMediaId)
+            .Select(link => link.MediaTitleId).SingleAsync(token));
+        var targetOwners = await db.MediaProviderLinks.Where(link => link.Provider == providerId)
+            .Select(link => link.MediaTitleId).ToListAsync(token);
+        if (branch == "inbound")
+        {
+            Assert.Equal(entry.MediaTitleId, Assert.Single(targetOwners));
+        }
+        else
+        {
+            Assert.Empty(targetOwners);
+        }
+        Assert.Equal(4, await db.MediaLibraryEntries.Where(row => row.Id == entry.Id)
+            .Select(row => row.ProgressEpisodes).SingleAsync(token));
+        Assert.Empty(await db.MediaLibraryProviderBindings.ToListAsync(token));
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync(token));
+    }
+
+    [PostgresFact]
+    public async Task ApplyAsync_RejectsAccountReplacedAfterPlanning()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        await using var fixture = await InitialSyncFixture.SeedAsync(db);
+        await fixture.SeedEntryAsync(includeTargetLink: true);
+        fixture.Provider.Snapshot = Snapshot(RemoteItem(progressEpisodes: 1));
+        var providerId = fixture.Provider.ProviderId;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, providerId, token);
+        Assert.Equal(1, preview.WillUpdate);
+
+        var beforeLock = new BeforeApplyLock(async cancellationToken =>
+        {
+            await db.ConnectedServiceAccounts.Where(account => account.Id == fixture.Account.Id)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(account => account.ExternalAccountId, "replacement-viewer"),
+                    cancellationToken);
+        });
+        await using var applyDb = CreateInterceptedDb(db, beforeLock);
+        var service = fixture.CreateService(applyDb);
+        await Assert.ThrowsAsync<MediaProviderInitialSyncChangedException>(() =>
+            service.ApplyAsync(fixture.User.Id, providerId, Assert.IsType<string>(preview.Fingerprint), token));
+
+        Assert.True(beforeLock.Invoked);
+        Assert.Empty(await db.MediaLibraryProviderBindings.ToListAsync(token));
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync(token));
+    }
+
+    [PostgresFact]
+    public async Task ApplyAsync_RollsBackImportWhenQueueSaveFails()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        await using var fixture = await InitialSyncFixture.SeedAsync(db);
+        var inbound = await fixture.SeedEntryAsync(includeTargetLink: true);
+        await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: "anime:52992");
+        fixture.Provider.Snapshot = Snapshot(RemoteItem(progressEpisodes: 9, remoteUpdatedAt: fixture.Now.AddHours(1)));
+        var providerId = fixture.Provider.ProviderId;
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, providerId, default);
+        Assert.Equal(1, preview.WillAdd);
+        Assert.Equal(1, preview.WillUpdate);
+
+        var failure = new InvalidOperationException("Injected queue save failure");
+        await using var applyDb = CreateInterceptedDb(db, new FailQueueSave(failure));
+        var service = fixture.CreateService(applyDb);
+        var actual = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ApplyAsync(fixture.User.Id, providerId, Assert.IsType<string>(preview.Fingerprint), default));
+
+        Assert.Same(failure, actual);
+        Assert.Equal(4, await db.MediaLibraryEntries.Where(row => row.Id == inbound.Id)
+            .Select(row => row.ProgressEpisodes).SingleAsync());
+        Assert.Empty(await db.MediaLibraryProviderBindings.ToListAsync());
+        Assert.Empty(await db.MediaProviderOperations.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplyAsync_PersistsConfirmedSimklWatchHistoryInQueuePayload(bool hasWatchedEpisodes)
+    {
+        await using var fixture = await InitialSyncFixture.CreateAsync(targetProviderId: "simkl");
+        var entry = await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: "anime:042");
+        entry.ProgressEpisodes = 2;
+        await fixture.Db.SaveChangesAsync();
+        var remoteVersion = fixture.Now.AddHours(-1);
+        var remote = RemoteItem("anime:42", progressEpisodes: hasWatchedEpisodes ? 3 : 0, remoteUpdatedAt: remoteVersion);
+        if (hasWatchedEpisodes)
+        {
+            remote.WatchedEpisodes =
+            [
+                new() { SeasonNumber = 1, EpisodeNumber = 3, WatchedAt = remoteVersion },
+                new() { SeasonNumber = 1, EpisodeNumber = 2 },
+                new() { EpisodeNumber = 1 }
+            ];
+        }
+        fixture.Provider.Snapshot = SnapshotFor("simkl", remote);
+
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, "simkl", default);
+        var applied = await fixture.Service.ApplyAsync(fixture.User.Id, "simkl", Assert.IsType<string>(preview.Fingerprint), default);
+
+        Assert.Equal(1, applied.QueuedOperations);
+        var operation = await fixture.Db.MediaProviderOperations.AsNoTracking().SingleAsync();
+        var request = JsonSerializer.Deserialize<MediaLibraryStateSyncRequest>(operation.PayloadJson, SerializerOptions)!;
+        Assert.Equal("anime:042", request.ProviderMediaId);
+        Assert.True(request.UpdateProgress);
+        Assert.Equal(2, request.ProgressEpisodes);
+        Assert.Equal(remoteVersion, request.LastKnownRemoteUpdateAt);
+        string[] expectedKeys = hasWatchedEpisodes ? ["1:1@", "1:2@", FormattableString.Invariant($"1:3@{remoteVersion.UtcTicks}")] : [];
+        Assert.Equal(expectedKeys, request.ConfirmedSimklWatchHistory);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplyAsync_ResolvesSimklAliasOnlyWhenItHasOneOwner(bool ambiguous)
+    {
+        await using var fixture = await InitialSyncFixture.CreateAsync(targetProviderId: "simkl");
+        var entry = await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: "anime:042");
+        var originalBinding = await fixture.SeedTargetBindingAsync(entry);
+        if (ambiguous)
+        {
+            await fixture.SeedEntryAsync(includeTargetLink: true, targetMediaId: "anime:42");
+        }
+        fixture.Provider.Snapshot = SnapshotFor("simkl", RemoteItem(providerMediaId: "anime:42",
+            progressEpisodes: 9, remoteUpdatedAt: fixture.Now.AddHours(1)));
+
+        var preview = await fixture.Service.PreviewAsync(fixture.User.Id, "simkl", default);
+        Assert.Equal(ambiguous ? 0 : 1, preview.WillUpdate);
+        Assert.Equal(ambiguous ? 1 : 0, preview.ProviderOnly);
+        await fixture.Service.ApplyAsync(fixture.User.Id, "simkl", Assert.IsType<string>(preview.Fingerprint), default);
+
+        var binding = await fixture.Db.MediaLibraryProviderBindings.AsNoTracking()
+            .Include(row => row.MediaProviderLink).SingleAsync();
+        Assert.Equal(originalBinding.Id, binding.Id);
+        Assert.Equal("anime:042", binding.MediaProviderLink!.ExternalId);
+        Assert.Equal(ambiguous ? 4 : 9, await fixture.Db.MediaLibraryEntries.Where(row => row.Id == entry.Id)
+            .Select(row => row.ProgressEpisodes).SingleAsync());
         Assert.Empty(await fixture.Db.MediaProviderOperations.ToListAsync());
     }
 
@@ -788,6 +1144,40 @@ public sealed class MediaProviderInitialSyncServiceTests
                 ?? new DateTimeOffset(2026, 8, 24, 9, 0, 0, TimeSpan.Zero)
         };
 
+    private static ApplicationDbContext CreateInterceptedDb(ApplicationDbContext db, IInterceptor interceptor) =>
+        new(new DbContextOptionsBuilder<ApplicationDbContext>((DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>())
+            .AddInterceptors(interceptor).Options);
+
+    private sealed class BeforeApplyLock(Func<CancellationToken, Task> change) : DbCommandInterceptor
+    {
+        public bool Invoked { get; private set; }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (!Invoked && command.CommandText.Contains("pg_advisory_xact_lock", StringComparison.Ordinal))
+            {
+                Invoked = true;
+                await change(cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class FailQueueSave(InvalidOperationException failure) : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<MediaProviderOperation>().Any(row => row.State == EntityState.Added))
+            {
+                throw failure;
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class InitialSyncFixture : IAsyncDisposable
     {
         public const string TargetProviderId = "myanimelist";
@@ -795,10 +1185,10 @@ public sealed class MediaProviderInitialSyncServiceTests
         public const string ExistingProviderId = "anilist";
         public const string ExistingMediaId = "154587";
 
-        private readonly SqliteConnection _connection;
+        private readonly SqliteConnection? _connection;
 
         private InitialSyncFixture(
-            SqliteConnection connection,
+            SqliteConnection? connection,
             ApplicationDbContext db,
             User user,
             ConnectedServiceAccount account,
@@ -831,7 +1221,8 @@ public sealed class MediaProviderInitialSyncServiceTests
         public List<string> ImportCallOrder { get; }
         public DateTimeOffset Now { get; }
 
-        public static async Task<InitialSyncFixture> CreateAsync(bool includeExistingProvider = false)
+        public static async Task<InitialSyncFixture> CreateAsync(
+            bool includeExistingProvider = false, string targetProviderId = TargetProviderId)
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
@@ -839,13 +1230,20 @@ public sealed class MediaProviderInitialSyncServiceTests
                 .UseSqlite(connection)
                 .Options);
             await db.Database.EnsureCreatedAsync();
+            return await SeedAsync(db, includeExistingProvider, targetProviderId, connection);
+        }
+
+        public static async Task<InitialSyncFixture> SeedAsync(ApplicationDbContext db,
+            bool includeExistingProvider = false, string targetProviderId = TargetProviderId,
+            SqliteConnection? connection = null)
+        {
             var now = new DateTimeOffset(2026, 8, 24, 10, 0, 0, TimeSpan.Zero);
             var user = TestUserFactory.Create(941, "initial-sync@example.test");
             var account = new ConnectedServiceAccount
             {
                 Id = 1941,
                 UserId = user.Id,
-                Service = TargetProviderId,
+                Service = targetProviderId,
                 ExternalAccountId = "target-viewer",
                 CreatedAt = now.UtcDateTime,
                 UpdatedAt = now.UtcDateTime
@@ -871,9 +1269,9 @@ public sealed class MediaProviderInitialSyncServiceTests
             await db.SaveChangesAsync();
 
             var importCallOrder = new List<string>();
-            var provider = new FakeMediaProvider(db, account.Id, TargetProviderId, importCallOrder)
+            var provider = new FakeMediaProvider(db, account.Id, targetProviderId, importCallOrder)
             {
-                Snapshot = Snapshot()
+                Snapshot = SnapshotFor(targetProviderId)
             };
             FakeMediaProvider? existingProvider = null;
             if (existingAccount is not null)
@@ -887,22 +1285,7 @@ public sealed class MediaProviderInitialSyncServiceTests
                     Snapshot = SnapshotFor(ExistingProviderId)
                 };
             }
-            var providers = existingProvider is null
-                ? [provider]
-                : new FakeMediaProvider[] { provider, existingProvider };
-            var registry = new MediaProviderRegistry(providers);
-            var importService = new MediaLibraryImportService(
-                db,
-                new MediaLibraryEventHub(),
-                new MediaCatalogCanonicalizationService(
-                    (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>(),
-                    NullLogger<MediaCatalogCanonicalizationService>.Instance),
-                NullLogger<MediaLibraryImportService>.Instance);
-            var service = new MediaProviderInitialSyncService(
-                db,
-                registry,
-                importService,
-                new MediaProviderInitialSyncGate());
+            var service = CreateService(db, provider, existingProvider);
             return new InitialSyncFixture(
                 connection,
                 db,
@@ -916,10 +1299,29 @@ public sealed class MediaProviderInitialSyncServiceTests
                 now);
         }
 
+        public MediaProviderInitialSyncService CreateService(ApplicationDbContext db) =>
+            CreateService(db, Provider, ExistingProvider);
+
+        private static MediaProviderInitialSyncService CreateService(
+            ApplicationDbContext db, FakeMediaProvider provider, FakeMediaProvider? existingProvider)
+        {
+            var registry = new MediaProviderRegistry(existingProvider is null ? [provider] : [provider, existingProvider]);
+            var importService = new MediaLibraryImportService(
+                db,
+                new MediaLibraryEventHub(),
+                new MediaCatalogCanonicalizationService(
+                    (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>(),
+                    NullLogger<MediaCatalogCanonicalizationService>.Instance),
+                NullLogger<MediaLibraryImportService>.Instance);
+            return new MediaProviderInitialSyncService(db, registry, importService, new MediaProviderInitialSyncGate());
+        }
+
         public async Task<MediaLibraryEntry> SeedEntryAsync(
             bool includeTargetLink,
             bool includeExistingLink = false,
-            string mediaKind = MediaKinds.Anime)
+            string mediaKind = MediaKinds.Anime,
+            string targetMediaId = TargetMediaId,
+            string existingMediaId = ExistingMediaId)
         {
             var title = new MediaTitle
             {
@@ -955,11 +1357,11 @@ public sealed class MediaProviderInitialSyncServiceTests
             };
             if (includeTargetLink)
             {
-                AddProviderLink(title, TargetProviderId, TargetMediaId);
+                AddProviderLink(title, Account.Service, targetMediaId);
             }
             if (!includeTargetLink || includeExistingLink)
             {
-                AddProviderLink(title, ExistingProviderId, mediaKind == MediaKinds.Manga ? "manga:999" : ExistingMediaId);
+                AddProviderLink(title, ExistingProviderId, mediaKind == MediaKinds.Manga ? "manga:999" : existingMediaId);
             }
             title.LibraryEntries.Add(entry);
             Db.AddRange(title, entry);
@@ -994,7 +1396,7 @@ public sealed class MediaProviderInitialSyncServiceTests
         {
             var link = await Db.MediaProviderLinks.SingleAsync(candidate =>
                 candidate.MediaTitleId == entry.MediaTitleId
-                && candidate.Provider == TargetProviderId);
+                && candidate.Provider == Account.Service);
             var binding = new MediaLibraryProviderBinding
             {
                 Id = Guid.NewGuid(),
@@ -1028,8 +1430,11 @@ public sealed class MediaProviderInitialSyncServiceTests
 
         public async ValueTask DisposeAsync()
         {
-            await Db.DisposeAsync();
-            await _connection.DisposeAsync();
+            if (_connection is not null)
+            {
+                await Db.DisposeAsync();
+                await _connection.DisposeAsync();
+            }
         }
     }
 

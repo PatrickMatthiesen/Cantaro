@@ -322,20 +322,25 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
             UpdatedAt = title.UpdatedAt,
             ProviderLinks = title.ProviderLinks
                 .OrderBy(link => link.Provider, StringComparer.Ordinal)
-                .Select(link => new MediaProviderLinkSummaryDto
-                {
-                    Id = link.Id,
-                    Provider = link.Provider,
-                    ExternalId = link.ExternalId,
-                    ExternalUrl = link.ExternalUrl,
-                    LinkSource = link.LinkSource,
-                    LastVerifiedAt = link.LastVerifiedAt,
-                    AvailabilityLinks = MediaProviderAvailabilitySnapshotCodec.Deserialize(link.AvailabilitySnapshot)
-                        .Select(MapAvailabilityLink)
-                        .ToList(),
-                    AvailabilityLastVerifiedAt = link.AvailabilityLastVerifiedAt
-                })
+                .Select(MapProviderLink)
                 .ToList()
+        };
+    }
+
+    private static MediaProviderLinkSummaryDto MapProviderLink(MediaProviderLink link)
+    {
+        var isSyncHeld = MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId);
+        return new MediaProviderLinkSummaryDto
+        {
+            Id = link.Id,
+            Provider = link.Provider,
+            ExternalId = link.ExternalId,
+            ExternalUrl = link.ExternalUrl,
+            LinkSource = link.LinkSource,
+            LastVerifiedAt = link.LastVerifiedAt,
+            AvailabilityLinks = isSyncHeld ? [] : MediaProviderAvailabilitySnapshotCodec.Deserialize(link.AvailabilitySnapshot)
+                .Select(MapAvailabilityLink).ToList(),
+            AvailabilityLastVerifiedAt = isSyncHeld ? null : link.AvailabilityLastVerifiedAt
         };
     }
 

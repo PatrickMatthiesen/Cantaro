@@ -331,9 +331,9 @@ public sealed class AioStreamsAnimeEnricher(
         switch (provider)
         {
             case MediaObservationSiteIdentifiers.Simkl:
-                if (!providerMediaId.StartsWith("anime:", StringComparison.Ordinal)
-                    || !TryParsePositiveInteger(providerMediaId["anime:".Length..], out var simklId)) break;
-                source = new SourceIdentity("simklId", simklId);
+                if (!SimklJson.TryParseId(providerMediaId, out var simkl) || simkl.Type != "anime"
+                    || MediaProviderIdentitySafety.IsSyncHeld(provider, providerMediaId)) break;
+                source = new SourceIdentity("simklId", simkl.Id);
                 return true;
             case MediaObservationSiteIdentifiers.AniList:
                 if (!TryParsePositiveInteger(providerMediaId, out var aniListId)) break;

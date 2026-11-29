@@ -330,12 +330,22 @@ public class MediaProvidersController(
 
         var userId = await GetCurrentUserIdAsync();
         var provider = _mediaProviderRegistry.GetRequired(providerId);
-        var cachedLink = await _dbContext.MediaProviderLinks
+        var identity = MediaCatalogIdentity.Create(provider.ProviderId, providerMediaId);
+        providerMediaId = identity.ProviderMediaId;
+        var isSyncHeld = MediaProviderIdentitySafety.IsSyncHeld(identity.ProviderId, providerMediaId);
+        var aliases = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(_dbContext, [identity], cancellationToken);
+        var cachedLinks = await _dbContext.MediaProviderLinks
             .AsNoTracking()
             .Include(link => link.MediaTitle)
-            .FirstOrDefaultAsync(
-                link => link.Provider == provider.ProviderId && link.ExternalId == providerMediaId,
-                cancellationToken);
+            .Where(link => link.Provider == identity.ProviderId
+                && (link.ExternalId == providerMediaId || aliases.Contains(link.ExternalId)))
+            .Take(2)
+            .ToListAsync(cancellationToken);
+        if (cachedLinks.Count > 1)
+        {
+            return Conflict(new { error = MediaProviderIdentitySafety.IdentityConflictReason });
+        }
+        var cachedLink = cachedLinks.SingleOrDefault();
         MediaProviderTitleDetails? details;
         try
         {
@@ -348,40 +358,60 @@ public class MediaProvidersController(
         {
             _logger.LogWarning(
                 ex,
-                "Provider {ProviderId} title details for {ProviderMediaId} failed; serving the last verified availability snapshot.",
+                "Provider {ProviderId} title details for {ProviderMediaId} failed. Serving cached title details.",
                 provider.ProviderId,
                 providerMediaId);
             var cachedLibraryState = await GetLibraryStateAsync(userId, cachedLink.MediaTitleId, cancellationToken);
-            return Ok(MapCachedTitleDetails(cachedLink, cachedLibraryState));
+            return Ok(MapCachedTitleDetails(cachedLink, providerMediaId, cachedLibraryState, isSyncHeld));
         }
         if (details is null)
         {
             return NotFound();
         }
 
-        await _aioStreamsAnimeEnricher.EnrichAsync(details, cancellationToken);
-
+        if (isSyncHeld)
+        {
+            details.AvailabilityLinks = [];
+            details.AvailabilityRefreshSucceeded = false;
+            details.StremioTarget = null;
+            details.StremioTargets = [];
+            details.AioStreamsIdentityConflict = false;
+        }
+        else
+        {
+            await _aioStreamsAnimeEnricher.EnrichAsync(details, cancellationToken);
+        }
         var now = DateTimeOffset.UtcNow;
         details.ProviderId = provider.ProviderId;
         details.ProviderMediaId = providerMediaId;
         var titleId = await PersistTitleDetailsAsync(details, now, cancellationToken);
+        if (titleId is null)
+        {
+            return Conflict(new { error = MediaProviderIdentitySafety.IdentityConflictReason });
+        }
 
-        var libraryState = await GetLibraryStateAsync(userId, titleId, cancellationToken);
+        var libraryState = await GetLibraryStateAsync(userId, titleId.Value, cancellationToken);
+        var cachedSnapshot = isSyncHeld ? null : cachedLink?.AvailabilitySnapshot;
         var availabilityStatus = details.AvailabilityRefreshSucceeded
             ? "fresh"
-            : cachedLink?.AvailabilitySnapshot is not null ? "stale" : "unavailable";
+            : cachedSnapshot is not null ? "stale" : "unavailable";
         var availabilityLastVerifiedAt = details.AvailabilityRefreshSucceeded
             ? now
-            : cachedLink?.AvailabilityLastVerifiedAt;
+            : isSyncHeld ? null : cachedLink?.AvailabilityLastVerifiedAt;
+        if (!details.AvailabilityRefreshSucceeded && cachedSnapshot is not null
+            && cachedLink?.ExternalId != providerMediaId)
+        {
+            details.AvailabilityLinks = MediaProviderAvailabilitySnapshotCodec.Deserialize(cachedSnapshot);
+        }
         return Ok(MapTitleDetails(
             details,
-            titleId,
+            titleId.Value,
             libraryState,
             availabilityStatus,
             availabilityLastVerifiedAt));
     }
 
-    private async Task<Guid> PersistTitleDetailsAsync(
+    private async Task<Guid?> PersistTitleDetailsAsync(
         MediaProviderTitleDetails details,
         DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -392,6 +422,16 @@ public class MediaProvidersController(
             await using var db = new ApplicationDbContext(options);
             try
             {
+                if (details.ProviderId == MediaObservationSiteIdentifiers.Simkl)
+                {
+                    // Keep the identity lookup and cache write serialized with SIMKL link replacements.
+                    return await MediaProviderSeasonMappingService.WithWriteAsync(db, () =>
+                    {
+                        db.ChangeTracker.Clear();
+                        return PersistTitleDetailsCoreAsync(db, details, now, cancellationToken);
+                    }, cancellationToken);
+                }
+
                 return await PersistTitleDetailsCoreAsync(db, details, now, cancellationToken);
             }
             catch (DbUpdateException exception) when (attempt < 2
@@ -402,7 +442,7 @@ public class MediaProvidersController(
         }
     }
 
-    private async Task<Guid> PersistTitleDetailsCoreAsync(
+    private async Task<Guid?> PersistTitleDetailsCoreAsync(
         ApplicationDbContext db,
         MediaProviderTitleDetails details,
         DateTimeOffset now,
@@ -414,20 +454,24 @@ public class MediaProvidersController(
             now,
             cancellationToken);
         var identity = MediaCatalogIdentity.Create(details.ProviderId, details.ProviderMediaId);
-        var providerLink = resolution.Links[identity];
+        if (!resolution.Links.TryGetValue(identity, out var providerLink))
+        {
+            return null;
+        }
         var title = providerLink.MediaTitle!;
         if (details.AvailabilityRefreshSucceeded)
         {
             providerLink.AvailabilitySnapshot = MediaProviderAvailabilitySnapshotCodec.Serialize(details.AvailabilityLinks);
             providerLink.AvailabilityLastVerifiedAt = now;
         }
-        if (details.EpisodeCatalog is { } episodeCatalog)
+        if (details.EpisodeCatalog is { } episodeCatalog
+            && !MediaProviderIdentitySafety.IsSyncHeld(details.ProviderId, details.ProviderMediaId))
         {
             await _mediaEpisodeIdentityService.CacheProviderEpisodeCatalogAsync(
                 db,
                 title.Id,
-                details.ProviderId,
-                details.ProviderMediaId,
+                providerLink.Provider,
+                providerLink.ExternalId,
                 episodeCatalog,
                 details.SpecialEpisodeCatalog ?? [],
                 details.EpisodeCount,
@@ -466,9 +510,7 @@ public class MediaProvidersController(
             return NotFound(new { error = "Media library entry not found." });
         }
 
-        var connectedBindings = entry.ProviderBindings
-            .Where(binding => binding.ConnectedServiceAccountId is not null && binding.MediaProviderLink is not null)
-            .ToList();
+        var connectedBindings = GetSyncableBindings(entry);
         ApplyLocalProgressUpdate(entry, request);
         if (connectedBindings.Count == 0)
         {
@@ -523,9 +565,7 @@ public class MediaProvidersController(
             return NotFound(new { error = "Media library entry not found." });
         }
 
-        var connectedBindings = entry.ProviderBindings
-            .Where(binding => binding.ConnectedServiceAccountId is not null && binding.MediaProviderLink is not null)
-            .ToList();
+        var connectedBindings = GetSyncableBindings(entry);
         ApplyLocalStatusUpdate(entry, request);
         if (connectedBindings.Count == 0)
         {
@@ -568,9 +608,7 @@ public class MediaProvidersController(
             return NotFound(new { error = "Media library entry not found." });
         }
 
-        var connectedBindings = entry.ProviderBindings
-            .Where(binding => binding.ConnectedServiceAccountId is not null && binding.MediaProviderLink is not null)
-            .ToList();
+        var connectedBindings = GetSyncableBindings(entry);
         ApplyLocalScoreUpdate(entry, request);
         if (connectedBindings.Count == 0)
         {
@@ -597,6 +635,11 @@ public class MediaProvidersController(
         _mediaLibraryEventHub.Publish(userId);
         return Accepted();
     }
+
+    private static List<MediaLibraryProviderBinding> GetSyncableBindings(MediaLibraryEntry entry) =>
+        entry.ProviderBindings.Where(binding => binding.ConnectedServiceAccountId is not null
+            && binding.MediaProviderLink is { } link
+            && !MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId)).ToList();
 
     private static void ApplyLocalProgressUpdate(MediaLibraryEntry entry, MediaProgressUpdateDto request)
     {
@@ -728,17 +771,17 @@ public class MediaProvidersController(
 
     private static MediaProviderTitleDetailsDto MapCachedTitleDetails(
         MediaProviderLink link,
-        MediaCatalogLibraryStateDto libraryState)
+        string providerMediaId,
+        MediaCatalogLibraryStateDto libraryState,
+        bool isSyncHeld)
     {
         var title = link.MediaTitle
             ?? throw new InvalidOperationException("Cached provider link is missing its media title.");
-        var availability = MediaProviderAvailabilitySnapshotCodec.Deserialize(link.AvailabilitySnapshot);
-
         return new MediaProviderTitleDetailsDto
         {
             MediaTitleId = title.Id,
             ProviderId = link.Provider,
-            ProviderMediaId = link.ExternalId,
+            ProviderMediaId = providerMediaId,
             Title = title.CanonicalTitle,
             NativeTitle = title.OriginalTitle,
             MediaKind = title.MediaKind,
@@ -751,9 +794,10 @@ public class MediaProvidersController(
             VolumeCount = title.VolumeCount,
             PrimaryProgressDimension = title.PrimaryProgressDimension,
             ReleaseStatusDimension = title.ReleaseStatusDimension,
-            AvailabilityStatus = "stale",
-            AvailabilityLastVerifiedAt = link.AvailabilityLastVerifiedAt,
-            AvailabilityLinks = availability.Select(MapAvailabilityLink).ToList(),
+            AvailabilityStatus = isSyncHeld ? "unavailable" : "stale",
+            AvailabilityLastVerifiedAt = isSyncHeld ? null : link.AvailabilityLastVerifiedAt,
+            AvailabilityLinks = isSyncHeld ? [] : MediaProviderAvailabilitySnapshotCodec.Deserialize(link.AvailabilitySnapshot)
+                .Select(MapAvailabilityLink).ToList(),
             Characters = [],
             LibraryState = libraryState
         };
@@ -799,19 +843,26 @@ public class MediaProvidersController(
         IEnumerable<string> providerMediaIds,
         CancellationToken cancellationToken)
     {
-        var mediaIds = providerMediaIds.Distinct(StringComparer.Ordinal).ToList();
-        if (mediaIds.Count == 0)
+        var requestedIds = providerMediaIds.Distinct(StringComparer.Ordinal).ToDictionary(
+            id => id, id => MediaCatalogIdentity.Create(providerId, id), StringComparer.Ordinal);
+        if (requestedIds.Count == 0)
         {
             return new Dictionary<string, MediaCatalogLibraryStateDto>(StringComparer.Ordinal);
         }
 
+        var aliases = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(
+            _dbContext, requestedIds.Values, cancellationToken);
+        var linkIds = requestedIds.Values.Select(identity => identity.ProviderMediaId).Concat(aliases).Distinct().ToArray();
         var links = await _dbContext.MediaProviderLinks
             .AsNoTracking()
-            .Where(link => link.Provider == providerId && mediaIds.Contains(link.ExternalId))
+            .Where(link => link.Provider == providerId && linkIds.Contains(link.ExternalId))
             .Select(link => new { link.ExternalId, link.MediaTitleId })
             .ToListAsync(cancellationToken);
 
-        var titleIds = links.Select(link => link.MediaTitleId).Distinct().ToList();
+        var titlesByIdentity = links.GroupBy(link => MediaCatalogIdentity.Create(providerId, link.ExternalId))
+            .Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single().MediaTitleId);
+        var titleIds = titlesByIdentity.Values.Distinct().ToList();
         if (titleIds.Count == 0)
         {
             return new Dictionary<string, MediaCatalogLibraryStateDto>(StringComparer.Ordinal);
@@ -822,14 +873,16 @@ public class MediaProvidersController(
             .Where(entry => entry.UserId == userId && titleIds.Contains(entry.MediaTitleId))
             .ToListAsync(cancellationToken);
 
-        var preferredEntries = entriesByTitleId.ToDictionary(entry => entry.MediaTitleId);
-
-        return links
-            .Where(link => preferredEntries.ContainsKey(link.MediaTitleId))
-            .ToDictionary(
-                link => link.ExternalId,
-                link => MapLibraryState(preferredEntries[link.MediaTitleId]),
-                StringComparer.Ordinal);
+        var entries = entriesByTitleId.ToDictionary(entry => entry.MediaTitleId);
+        var states = new Dictionary<string, MediaCatalogLibraryStateDto>(StringComparer.Ordinal);
+        foreach (var (externalId, identity) in requestedIds)
+        {
+            if (titlesByIdentity.TryGetValue(identity, out var titleId) && entries.TryGetValue(titleId, out var entry))
+            {
+                states.Add(externalId, MapLibraryState(entry));
+            }
+        }
+        return states;
     }
 
     private async Task<MediaCatalogLibraryStateDto> GetLibraryStateAsync(

@@ -293,7 +293,7 @@ public sealed class MyAnimeListMediaProvider(
             }
         }
 
-        return await UpdateListStatusAsync(userId, identity, form, cancellationToken);
+        return await UpdateListStatusAsync(userId, identity, form, request, cancellationToken);
     }
 
     public async Task<MediaProviderMutationResult> UpdateStatusAsync(
@@ -311,7 +311,7 @@ public sealed class MyAnimeListMediaProvider(
                 : "false"
         };
 
-        return await UpdateListStatusAsync(userId, identity, form, cancellationToken);
+        return await UpdateListStatusAsync(userId, identity, form, request, cancellationToken);
     }
 
     public async Task<MediaProviderMutationResult> UpdateScoreAsync(
@@ -333,6 +333,7 @@ public sealed class MyAnimeListMediaProvider(
             {
                 ["score"] = score.ToString(CultureInfo.InvariantCulture)
             },
+            request,
             cancellationToken);
     }
 
@@ -378,7 +379,7 @@ public sealed class MyAnimeListMediaProvider(
             }
         }
 
-        return await UpdateListStatusAsync(userId, identity, form, cancellationToken, request);
+        return await UpdateListStatusAsync(userId, identity, form, request, cancellationToken);
     }
 
     public async Task<MediaReleaseMetadata?> GetReleaseMetadataAsync(
@@ -405,13 +406,15 @@ public sealed class MyAnimeListMediaProvider(
         int userId,
         MyAnimeListIdentity identity,
         IReadOnlyDictionary<string, string?> form,
-        CancellationToken cancellationToken,
-        MediaLibraryStateSyncRequest? expectedState = null)
+        MediaProviderWriteRequest request,
+        CancellationToken cancellationToken)
     {
-        var account = await RequireConnectedAccountAsync(userId, cancellationToken);
+        var account = request.WriteAccount is { } expectedAccount
+            ? await expectedAccount.ReadAsync(_dbContext, cancellationToken)
+            : await RequireConnectedAccountAsync(userId, cancellationToken);
         return await WithAuthorizationAsync(account, async accessToken =>
         {
-            if (expectedState is not null
+            if (request is MediaLibraryStateSyncRequest expectedState
                 && (expectedState.LastKnownRemoteUpdateAt.HasValue || expectedState.ExpectMissingRemote))
             {
                 var current = await _apiClient.GetAsync<MyAnimeListMedia>(
@@ -497,26 +500,21 @@ public sealed class MyAnimeListMediaProvider(
     private async Task<T> WithAuthorizationAsync<T>(ConnectedServiceAccount account,
         Func<string, Task<T>> operation, CancellationToken ct, bool retryRead = true)
     {
-        var expectedExternalId = account.ExternalAccountId;
+        var expected = MediaProviderWriteAccount.From(account);
         async Task<T> ExecuteAsync(string token)
         {
-            var current = await _dbContext.ConnectedServiceAccounts.AsNoTracking().SingleAsync(item => item.Id == account.Id, ct);
-            if (current.ExternalAccountId != expectedExternalId)
-                throw new PlatformApiException("platform_account_changed", "The connected MyAnimeList account changed. Retry from the current account.", 409);
-            ProviderReconnectState.RequireUsable(current);
+            await expected.ReadAsync(_dbContext, ct);
             var result = await operation(token);
-            if (!await _dbContext.ConnectedServiceAccounts.AsNoTracking().AnyAsync(item => item.Id == account.Id
-                && item.ExternalAccountId == expectedExternalId, ct))
-                throw new PlatformApiException("platform_account_changed", "The connected MyAnimeList account changed. Retry from the current account.", 409);
+            if (!await expected.Match(_dbContext).AnyAsync(ct))
+                throw MediaProviderWriteAccount.Changed();
             return result;
         }
-        var access = await ResolveAccessTokenAsync(account, ct);
-        var version = account.TokenVersion;
+        var (access, credential) = await ResolveAccessTokenAsync(expected, account, ct);
         try { return await ExecuteAsync(access); }
         catch (MyAnimeListRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
-            await _dbContext.Entry(account).ReloadAsync(ct);
-            access = await ResolveAccessTokenAsync(account, ct, forceRefresh: account.TokenVersion == version);
+            var current = await expected.ReadAsync(_dbContext, ct);
+            (access, credential) = await ResolveAccessTokenAsync(expected, current, ct, rejectedVersion: credential.TokenVersion);
             if (!retryRead)
                 throw new PlatformApiException("provider_authorization_refreshed",
                     "MyAnimeList authorization was refreshed. Retry the operation.", 503,
@@ -524,43 +522,30 @@ public sealed class MyAnimeListMediaProvider(
             try { return await ExecuteAsync(access); }
             catch (MyAnimeListRequestException rejected) when (rejected.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
-                if (await ProviderReconnectState.MarkOrAlreadyRequiredAsync(_dbContext, account, "access_token_rejected", ct))
+                if (await ProviderReconnectState.MarkOrAlreadyRequiredAsync(_dbContext, credential, "access_token_rejected", ct))
                     throw new PlatformReconnectRequiredException("Reconnect MyAnimeList to continue.", rejected);
                 throw;
             }
         }
     }
 
-    private async Task<string> ResolveAccessTokenAsync(
-        ConnectedServiceAccount account,
-        CancellationToken cancellationToken, bool forceRefresh = false)
+    private async Task<(string AccessToken, ConnectedServiceAccount Account)> ResolveAccessTokenAsync(
+        MediaProviderWriteAccount expected, ConnectedServiceAccount account,
+        CancellationToken cancellationToken, long? rejectedVersion = null)
     {
-        ProviderReconnectState.RequireUsable(account);
-        var now = DateTime.UtcNow;
-        if (!forceRefresh && !string.IsNullOrWhiteSpace(account.EncryptedAccessToken)
-            && (account.TokenExpiresAt is null || account.TokenExpiresAt > now.Add(AccessTokenRefreshMargin)))
-        {
-            return _tokenEncryptionService.Decrypt(account.EncryptedAccessToken);
-        }
+        if (HasUsableAccess(account)) return CurrentToken(account);
 
         using var refreshLease = await _tokenRefreshGate.AcquireAsync(account.Id, cancellationToken);
-        await _dbContext.Entry(account).ReloadAsync(cancellationToken);
-        ProviderReconnectState.RequireUsable(account);
-        now = DateTime.UtcNow;
-        if (!forceRefresh && !string.IsNullOrWhiteSpace(account.EncryptedAccessToken)
-            && (account.TokenExpiresAt is null || account.TokenExpiresAt > now.Add(AccessTokenRefreshMargin)))
-        {
-            return _tokenEncryptionService.Decrypt(account.EncryptedAccessToken);
-        }
+        account = await expected.ReadAsync(_dbContext, cancellationToken);
+        if (HasUsableAccess(account)) return CurrentToken(account);
 
+        var now = DateTime.UtcNow;
         if (string.IsNullOrWhiteSpace(account.EncryptedRefreshToken)
             || account.RefreshTokenExpiresAt is { } refreshExpiresAt && refreshExpiresAt <= now)
         {
             if (await ProviderReconnectState.MarkAsync(_dbContext, account, "refresh_token_expired", cancellationToken))
                 throw new PlatformReconnectRequiredException("Reconnect MyAnimeList to continue.");
-            await _dbContext.Entry(account).ReloadAsync(cancellationToken);
-            ProviderReconnectState.RequireUsable(account);
-            return _tokenEncryptionService.Decrypt(account.EncryptedAccessToken!);
+            return CurrentToken(await expected.ReadAsync(_dbContext, cancellationToken));
         }
 
         var refreshToken = _tokenEncryptionService.Decrypt(account.EncryptedRefreshToken);
@@ -572,28 +557,31 @@ public sealed class MyAnimeListMediaProvider(
         {
             if (await ProviderReconnectState.MarkAsync(_dbContext, account, "refresh_token_invalid", cancellationToken))
                 throw new PlatformReconnectRequiredException("Reconnect MyAnimeList to continue.", ex);
-            await _dbContext.Entry(account).ReloadAsync(cancellationToken);
             // The refresh gate is already held. A newer OAuth result has a usable token.
-            ProviderReconnectState.RequireUsable(account);
-            return _tokenEncryptionService.Decrypt(account.EncryptedAccessToken!);
+            return CurrentToken(await expected.ReadAsync(_dbContext, cancellationToken));
         }
         await using var tokenDb = PlaylistReadIngestion.CreateContext(_dbContext);
         var encryptedAccess = _tokenEncryptionService.Encrypt(token.AccessToken);
         var encryptedRefresh = string.IsNullOrWhiteSpace(token.RefreshToken)
             ? account.EncryptedRefreshToken : _tokenEncryptionService.Encrypt(token.RefreshToken);
         var refreshExpiry = string.IsNullOrWhiteSpace(token.RefreshToken) ? account.RefreshTokenExpiresAt : now.AddMonths(1);
-        var saved = await tokenDb.ConnectedServiceAccounts.Where(item => item.Id == account.Id
-            && item.TokenVersion == version && item.ExternalAccountId == account.ExternalAccountId)
+        await expected.Match(tokenDb).Where(item => item.TokenVersion == version && item.ConnectionState == "connected")
             .ExecuteUpdateAsync(set => set.SetProperty(item => item.EncryptedAccessToken, encryptedAccess)
                 .SetProperty(item => item.EncryptedRefreshToken, encryptedRefresh)
                 .SetProperty(item => item.RefreshTokenExpiresAt, refreshExpiry)
                 .SetProperty(item => item.TokenExpiresAt, now.AddSeconds(token.ExpiresIn))
                 .SetProperty(item => item.TokenVersion, version + 1)
                 .SetProperty(item => item.UpdatedAt, now), cancellationToken);
-        await _dbContext.Entry(account).ReloadAsync(cancellationToken);
-        ProviderReconnectState.RequireUsable(account);
-        if (saved == 0) return _tokenEncryptionService.Decrypt(account.EncryptedAccessToken!);
-        return token.AccessToken;
+        return CurrentToken(await expected.ReadAsync(_dbContext, cancellationToken));
+
+        bool HasUsableAccess(ConnectedServiceAccount candidate) =>
+            candidate.ConnectionState == "connected" && candidate.TokenVersion != rejectedVersion
+            && !string.IsNullOrWhiteSpace(candidate.EncryptedAccessToken)
+            && (candidate.RefreshTokenExpiresAt is null || candidate.RefreshTokenExpiresAt > DateTime.UtcNow)
+            && (candidate.TokenExpiresAt is null || candidate.TokenExpiresAt > DateTime.UtcNow.Add(AccessTokenRefreshMargin));
+
+        (string, ConnectedServiceAccount) CurrentToken(ConnectedServiceAccount candidate) =>
+            (_tokenEncryptionService.Decrypt(candidate.EncryptedAccessToken!), candidate);
     }
 
     private static MediaProviderLibraryItem? MapAnimeLibraryItem(MyAnimeListAnimeListEdge edge)

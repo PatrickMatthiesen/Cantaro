@@ -30,18 +30,36 @@ public sealed class AioStreamsAnimeEnricherTests
         Assert.Equal(12, imdb.EpisodeMapping.EpisodeOffset);
     }
 
+    [Theory]
+    [InlineData("anime:1883416")]
+    [InlineData(" anime:01771537 ")]
+    public async Task HeldSimklIdentitySkipsEnrichmentAndLinkedLookup(string rawId)
+    {
+        var handler = new QueueHandler(Response("{}"));
+        var details = CreateDetails("simkl", rawId);
+        var enricher = CreateEnricher(handler);
+
+        await enricher.EnrichAsync(details, CancellationToken.None);
+        var (entry, unavailable) = await enricher.LookupLinkedAnimeAsync("simkl", rawId, CancellationToken.None);
+
+        Assert.Empty(handler.RequestUris);
+        Assert.Empty(details.StremioTargets);
+        Assert.Null(entry);
+        Assert.False(unavailable);
+    }
+
     [Fact]
     public async Task EnrichAsync_UsesValidTargetsIndependently()
     {
         var kitsuOnly = new QueueHandler(Response("""
-            {"success":true,"data":{"mappings":{"anilistId":11061,"kitsuId":6448}}}
+            {"success":true,"data":{"mappings":{"anilistId":11061,"simklId":1883416,"kitsuId":6448}}}
             """));
         var aniListDetails = CreateDetails("anilist", "11061");
         await CreateEnricher(kitsuOnly).EnrichAsync(aniListDetails, CancellationToken.None);
         Assert.Equal("kitsu:6448", Assert.Single(aniListDetails.StremioTargets).Id);
 
         var imdbOnly = new QueueHandler(Response("""
-            {"success":true,"data":{"mappings":{"malId":9253,"imdbId":"tt2098220"},"imdb":{"id":"tt2098220"}}}
+            {"success":true,"data":{"mappings":{"malId":9253,"simklId":1771537,"imdbId":"tt2098220"},"imdb":{"id":"tt2098220"}}}
             """));
         var malDetails = CreateDetails("myanimelist", "anime:9253");
         await CreateEnricher(imdbOnly).EnrichAsync(malDetails, CancellationToken.None);

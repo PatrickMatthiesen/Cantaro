@@ -70,6 +70,38 @@ public class MediaLibraryApiTests
         Assert.DoesNotContain("seenCount", json);
     }
 
+    [Theory]
+    [InlineData(" anime:01883416 ", false)]
+    [InlineData(" anime:037089 ", true)]
+    public async Task GetEpisodes_OnlyIncludesCoordinatesAndSpecialsFromUsableSimklLinks(
+        string rawSimklId, bool usable)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Titles.ControllerContext.HttpContext.User = new ClaimsPrincipal();
+        var title = fixture.MakeTitle("Public playback");
+        var episode = new MediaEpisode { MediaTitle = title, EpisodeNumber = 1, Title = "First episode" };
+        fixture.Db.AddRange(episode, new MediaProviderLink
+        {
+            MediaTitle = title, Provider = "simkl", ExternalId = rawSimklId,
+            LinkSource = MediaMappingSources.Imported, LastVerifiedAt = DateTimeOffset.UtcNow,
+            SpecialEpisodeCatalogSnapshot = """[{"SpecialEpisodeNumber":1,"Title":"Special"}]"""
+        }, new MediaEpisodeProviderContent
+        {
+            MediaEpisode = episode, Provider = "simkl", ProviderSeriesId = rawSimklId,
+            ProviderSequenceNumber = 1, ProviderSeasonNumber = 2, ProviderEpisodeNumber = 1
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var result = await fixture.Titles.GetEpisodes(title.Id, default);
+        var catalog = Assert.IsType<MediaEpisodeCatalogDto>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        var publishedEpisode = Assert.Single(catalog.Episodes);
+        Assert.Equal(1, publishedEpisode.EpisodeNumber);
+        Assert.Equal("First episode", publishedEpisode.Title);
+        Assert.Equal(usable ? 2 : (int?)null, publishedEpisode.SeasonNumber);
+        Assert.Equal(usable ? 1 : (int?)null, publishedEpisode.SeasonEpisodeNumber);
+        Assert.Equal(usable ? 1 : 0, catalog.Specials.Count);
+    }
+
     [Fact]
     public async Task GetTitle_ReturnsCanonicalMediaWithoutLibraryEntry()
     {
