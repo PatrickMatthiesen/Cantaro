@@ -18,6 +18,7 @@ public class MediaObservationMatchingService(
     private const decimal HighConfidenceThreshold = 0.85m;
     private const decimal LowConfidenceThreshold = 0.40m;
     private const int MaxTitleSuggestions = 50;
+    private const int MaxIndexedCatalogTitles = 100;
     private const int MaxTitleWordProbes = 10;
 
     private readonly ApplicationDbContext _dbContext = dbContext;
@@ -93,6 +94,15 @@ public class MediaObservationMatchingService(
                 var coordinates = await _seasonMappingService.GetCoordinatesAsync(observation, cancellationToken);
                 var evaluation = await GenerateIndependentCandidatesAsync(observation, coordinates, coverage, cancellationToken);
                 var independent = evaluation.Candidates;
+                if (evaluation.IndexedSearchOverflow)
+                {
+                    observation.ResetMatch();
+                    observation.MatchStatus = MediaObservationStatuses.Ambiguous;
+                    observation.ResolutionNotes = "Too many catalog titles share this alias. Review the match.";
+                    ReplaceCandidates(observation, []);
+                    await SaveMatchAsync();
+                    return observation;
+                }
                 if (evaluation.SeasonPlan is { } plan)
                 {
                     var ranges = plan.Ranges;
@@ -463,11 +473,18 @@ public class MediaObservationMatchingService(
         var aliasKeys = aliases.Select(MediaTitleAlias.LookupKey).ToArray();
         var splitAliases = seasonAliases.ToArray();
         var splitKeys = splitAliases.Select(MediaTitleAlias.LookupKey).ToArray();
-        var catalog = await _dbContext.MediaTitleAliases.AsNoTracking()
+        var catalogIds = await _dbContext.MediaTitleAliases.AsNoTracking()
             .Where(alias => (aliasKeys.Contains(alias.NormalizedKey) && aliases.Contains(alias.NormalizedTitle))
                 || (alias.SeasonFamilyKey != null && splitKeys.Contains(alias.SeasonFamilyKey)
                     && splitAliases.Contains(alias.SeasonFamily!)))
-            .Select(alias => alias.MediaTitle).Distinct().ToListAsync(cancellationToken);
+            .Select(alias => alias.MediaTitleId).Distinct().OrderBy(id => id)
+            .Take(MaxIndexedCatalogTitles + 1).ToListAsync(cancellationToken);
+        if (catalogIds.Count > MaxIndexedCatalogTitles)
+        {
+            return new([], [], null, IndexedSearchOverflow: true);
+        }
+        var catalog = catalogIds.Count == 0 ? [] : await _dbContext.MediaTitles.AsNoTracking()
+            .Where(title => catalogIds.Contains(title.Id)).ToListAsync(cancellationToken);
         catalog = catalog.Where(title => IsCompatibleWithObservationSource(observation, title)).ToList();
         var indexedIds = catalog.Where(title => GetNormalizedTitles(title).Any(variants.Contains))
             .Select(title => title.Id).ToHashSet();
@@ -798,10 +815,17 @@ public class MediaObservationMatchingService(
 
         var allFamilies = families.Values.SelectMany(names => names).Distinct().ToArray();
         var familyKeys = allFamilies.Select(MediaTitleAlias.LookupKey).ToArray();
-        var parts = allFamilies.Length == 0 ? [] : await _dbContext.MediaTitleAliases.AsNoTracking()
+        var partIds = allFamilies.Length == 0 ? [] : await _dbContext.MediaTitleAliases.AsNoTracking()
             .Where(alias => alias.SeasonFamilyKey != null && familyKeys.Contains(alias.SeasonFamilyKey)
                 && allFamilies.Contains(alias.SeasonFamily!))
-            .Select(alias => alias.MediaTitle).Distinct().ToListAsync(cancellationToken);
+            .Select(alias => alias.MediaTitleId).Distinct().OrderBy(id => id)
+            .Take(MaxIndexedCatalogTitles + 1).ToListAsync(cancellationToken);
+        if (partIds.Count > MaxIndexedCatalogTitles)
+        {
+            return new([]);
+        }
+        var parts = partIds.Count == 0 ? [] : await _dbContext.MediaTitles.AsNoTracking()
+            .Where(title => partIds.Contains(title.Id)).ToListAsync(cancellationToken);
 
         var hasParts = false;
         foreach (var anchor in anchors)
@@ -953,7 +977,10 @@ public class MediaObservationMatchingService(
         episode.EpisodeNumber > 0
         && MediaDestinationUrlPolicy.TryNormalizePath(provider, episode.ProviderUrl,
             MediaProviderSeasonMappingService.NormalizeId(episode.ProviderEpisodeId), out _)
-        && !Regex.IsMatch(episode.EpisodeTitle ?? string.Empty, @"\brecap\b|\b(?:episode|ep|e)[\s_-]*\d+\.\d+",
+        && !IsExcludedCatalogEpisodeTitle(episode.EpisodeTitle);
+
+    internal static bool IsExcludedCatalogEpisodeTitle(string? title) =>
+        Regex.IsMatch(title ?? string.Empty, @"\brecap\b|\b(?:episode|ep|e)[\s_-]*\d+\.\d+",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static bool MatchesCatalogCoverage(MediaObservation observation, List<MappedProviderEpisode>? coverage,
@@ -1782,7 +1809,8 @@ public class MediaObservationMatchingService(
         Dictionary<Guid, ContinuityComponent> Continuities,
         SeasonRangePlan? SeasonPlan,
         bool SuggestionsComplete = true,
-        Guid[]? PreferredExactIds = null);
+        Guid[]? PreferredExactIds = null,
+        bool IndexedSearchOverflow = false);
 
     private sealed record SeasonRangePlan(IReadOnlyList<SplitSeasonRange> Ranges, bool CoverageOnly = false);
 

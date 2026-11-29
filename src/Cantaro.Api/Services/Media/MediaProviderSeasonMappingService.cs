@@ -575,6 +575,7 @@ public sealed class MediaProviderSeasonMappingService(
             .ToListAsync(cancellationToken);
         if (episodes.Count != submitted.Count || episodes.Any(row =>
                 row.ProviderEpisodeNumber != submitted[row.ProviderEpisodeId]
+                || MediaObservationMatchingService.IsExcludedCatalogEpisodeTitle(row.EpisodeTitle)
                 || !MatchesSplitSeason(Coordinates(row), coordinates)))
         {
             return false;
@@ -737,10 +738,17 @@ public sealed class MediaProviderSeasonMappingService(
     {
         var raw = dbContext.MediaProviderEpisodes.AsNoTracking().Where(row => row.Provider == provider);
         var keys = raw.Where(row => row.ProviderSeriesId == series && row.ContentKey != null).Select(row => row.ContentKey);
+        var plannedNumbers = planned.Keys.ToArray();
+        var directMappings = dbContext.MediaProviderEpisodeMappings.AsNoTracking().Where(row => row.Provider == provider);
+        // SQLite cannot compare DateTimeOffset in SQL.
+        directMappings = dbContext.Database.IsNpgsql()
+            ? directMappings.Where(row => row.MappingSource == MediaProviderSeasonMappingSources.Manual
+                || row.LastObservedAt >= observedAt)
+            : directMappings.Where(row => row.MappingSource == MediaProviderSeasonMappingSources.Manual || row.LastObservedAt != null);
         var candidates = await raw.Where(row => row.ProviderSeriesId == series || (row.ProviderSeriesId == null
                     && row.ContentKey != null && keys.Contains(row.ContentKey)))
-            .Join(dbContext.MediaProviderEpisodeMappings.AsNoTracking().Where(row => row.Provider == provider
-                    && (row.MappingSource == MediaProviderSeasonMappingSources.Manual || row.LastObservedAt != null)),
+            .Where(row => row.ProviderEpisodeNumber == null || plannedNumbers.Contains(row.ProviderEpisodeNumber.Value))
+            .Join(directMappings,
                 episode => episode.ProviderEpisodeId, direct => direct.ProviderEpisodeId, (episode, direct) => new { episode, direct })
             .Select(item => new { item.episode, item.direct, item.direct.MediaTitle })
             .ToListAsync(cancellationToken);

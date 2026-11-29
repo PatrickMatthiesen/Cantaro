@@ -2313,6 +2313,57 @@ public class MediaCatalogObservationsApiTests
     }
 
     [Fact]
+    public async Task Submit_LeavesOversizedExactAliasCollisionForReview()
+    {
+        await using var fixture = await CatalogFixture.CreateAsync();
+        const string alias = "Shared Series Alias";
+        foreach (var number in Enumerable.Range(1, 101))
+        {
+            var title = CreateRegressionTitle($"Title {number}");
+            title.Synonyms.Add(alias);
+            title.Format = MediaFormats.Tv;
+            title.EpisodeCount = number == 101 ? 24 : 12;
+            fixture.Db.MediaTitles.Add(title);
+        }
+        await fixture.Db.SaveChangesAsync();
+
+        var response = GetResponse(await fixture.Controller.Submit(
+            CreateRequest(alias, "SHAREDALIAS", episodeCount: 24), default));
+
+        Assert.Equal(MediaCatalogObservationStatuses.PendingMatch, response.Status);
+        Assert.Equal(MediaObservationStatuses.Ambiguous, response.MatchStatus);
+        Assert.Empty(await fixture.Db.MediaProviderSeasonMappings.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("Season recap")]
+    [InlineData("Episode 36.5")]
+    public Task Submit_SplitScanRejectsNewerStoredSpecialTitle(string storedTitle) =>
+        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(async db =>
+        {
+            var request = CreateCumulativeSplitSeasonRequest();
+            await SeedCumulativeSplitSeasonAsync(db, request);
+            var episode = request.Episodes[11];
+            db.MediaProviderEpisodes.Add(new MediaProviderEpisode
+            {
+                Provider = request.Provider, ProviderEpisodeId = episode.ProviderEpisodeId,
+                ProviderUrlPath = $"/watch/{episode.ProviderEpisodeId}",
+                ProviderSeriesId = request.ProviderSeriesId, ProviderSeasonId = request.ProviderSeasonId,
+                ProviderSeasonNumber = request.SeasonNumber, ProviderEpisodeNumber = episode.EpisodeNumber,
+                EpisodeTitle = storedTitle, LastSeenAt = request.ObservedAt!.Value.AddMinutes(1), SeenCount = 1
+            });
+            await db.SaveChangesAsync();
+
+            var response = GetResponse(await CatalogFixture.CreateController(db, SplitSeasonViewerId).Submit(request, default));
+
+            Assert.Equal(MediaCatalogObservationStatuses.PendingMatch, response.Status);
+            Assert.Equal(MediaObservationStatuses.Ambiguous, response.MatchStatus);
+            Assert.Equal(storedTitle, await db.MediaProviderEpisodes.AsNoTracking()
+                .Where(row => row.ProviderEpisodeId == episode.ProviderEpisodeId).Select(row => row.EpisodeTitle).SingleAsync());
+            Assert.Empty(await db.MediaProviderSeasonMappings.ToListAsync());
+        });
+
+    [Fact]
     public Task Submit_UnnumberedTitleDoesNotAssignCumulativeTvEpisodeToOva() =>
         MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(async db =>
         {
