@@ -32,9 +32,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify-ref:
-    name: Verify release ref
+  build-extension:
+    name: Build extension artifacts
     runs-on: ubuntu-latest
+    environment: "Production"
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      chrome_filename: ${{ steps.package.outputs.chrome_filename }}
+      firefox_filename: ${{ steps.package.outputs.firefox_filename }}
+      firefox_sources_filename: ${{ steps.package.outputs.firefox_sources_filename }}
+
     steps:
       - name: Require main
         env:
@@ -45,18 +52,6 @@ jobs:
             exit 1
           fi
 
-  build-extension:
-    name: Build extension artifacts
-    needs: verify-ref
-    runs-on: ubuntu-latest
-    environment: "Production"
-    outputs:
-      version: ${{ steps.package.outputs.version }}
-      chrome_filename: ${{ steps.package.outputs.chrome_filename }}
-      firefox_filename: ${{ steps.package.outputs.firefox_filename }}
-      firefox_sources_filename: ${{ steps.package.outputs.firefox_sources_filename }}
-
-    steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
@@ -64,6 +59,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-bun-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -220,6 +222,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-bun-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile

@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
+      apphost: ${{ steps.filter.outputs.apphost }}
       frontend: ${{ steps.filter.outputs.frontend }}
       extension: ${{ steps.filter.outputs.extension }}
 
@@ -31,16 +32,23 @@ jobs:
           filters: |
             backend:
               - '.github/workflows/**'
-              - '.github/workflows/music-relation-benchmarks.yml'
               - 'Cantaro.slnx'
               - 'NuGet.config'
               - 'dotnet-tools.json'
-              - 'benchmarks/**/*.cs'
-              - 'benchmarks/**/*.csproj'
+              - 'global.json'
+              - 'aspire.config.json'
+              - 'src/Cantaro.AppHost/**'
               - 'src/**/*.cs'
               - 'src/**/*.csproj'
               - 'tests/**/*.cs'
               - 'tests/**/*.csproj'
+            apphost:
+              - 'src/Cantaro.AppHost/**'
+              - 'Cantaro.slnx'
+              - 'global.json'
+              - 'aspire.config.json'
+              - 'NuGet.config'
+              - '.github/workflows/**'
             frontend:
               - '.github/workflows/**'
               - 'package.json'
@@ -70,13 +78,17 @@ jobs:
           POSTGRES_PASSWORD: cantaro-ci-test
         ports:
           - 5432:5432
+        command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        # PostgreSQL 18 stores PGDATA below /var/lib/postgresql.
         options: >-
-          --health-cmd "pg_isready -U postgres -d cantaro_test"
-          --health-interval 5s
+          --tmpfs /var/lib/postgresql
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d cantaro_test"
+          --health-interval 2s
           --health-timeout 5s
           --health-retries 10
 
     env:
+      ASPIRE_VERSION: 17.0.0
       CANTARO_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Database=cantaro_test;Username=postgres;Password=cantaro-ci-test
 
     steps:
@@ -88,19 +100,42 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ hashFiles('**/*.csproj', 'global.json', 'NuGet.config') }}-${{ needs.changes.outputs.apphost }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-nuget-
+
+      - name: Cache Aspire CLI
+        if: needs.changes.outputs.apphost == 'true'
+        id: aspire-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.aspire/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-aspire-${{ env.ASPIRE_VERSION }}
+
       - name: Install Aspire CLI
-        run: |
-          curl -fsSL https://aspire.dev/install.sh | bash -s -- --version 17.0.0
-          echo "$HOME/.aspire/bin" >> "$GITHUB_PATH"
+        if: needs.changes.outputs.apphost == 'true' && steps.aspire-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: curl -fsSL https://aspire.dev/install.sh | bash -s -- --version "$ASPIRE_VERSION"
 
-      - name: Restore
-        run: dotnet restore
+      - name: Add Aspire CLI to PATH
+        if: needs.changes.outputs.apphost == 'true'
+        run: echo "$HOME/.aspire/bin" >> "$GITHUB_PATH"
 
-      - name: Build
-        run: dotnet build --configuration Release --no-restore
+      - name: Build API tests
+        run: dotnet build tests/Cantaro.Api.Tests/Cantaro.Api.Tests.csproj --configuration Debug
+
+      - name: Build migration service
+        run: dotnet build src/Cantaro.MigrationService/Cantaro.MigrationService.csproj --configuration Debug
+
+      - name: Build AppHost
+        if: needs.changes.outputs.apphost == 'true'
+        run: dotnet build src/Cantaro.AppHost/Cantaro.AppHost.csproj --configuration Debug
 
       - name: Test
-        run: dotnet test --configuration Release --no-build --verbosity normal
+        run: dotnet test tests/Cantaro.Api.Tests/Cantaro.Api.Tests.csproj --configuration Debug --no-build --verbosity normal
 
   frontend:
     name: Frontend
@@ -116,6 +151,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-bun-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -149,6 +191,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-bun-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile

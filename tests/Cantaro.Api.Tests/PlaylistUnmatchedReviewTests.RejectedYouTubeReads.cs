@@ -47,7 +47,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [PostgresFact]
     public async Task RetainedYouTubeRead_PostgresLegitimateAdditionCommitsObservationAndMatchingWork()
     {
-        await using var scope = await Scope.CreateAsync("youtube", postgres: true);
+        await using var scope = await Scope.CreateAsync("youtube", postgres: true, reusableSchema: false);
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
         await InitializeYouTubeReadAsync(scope, handler);
         handler.RemoteIds.Add("fresh-id");
@@ -65,7 +65,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [PostgresFact]
     public async Task RejectedYouTubeRead_PostgresRejectsAfterQueueInsertAndRollsBackEveryWrite()
     {
-        await using var scope = await Scope.CreateAsync("youtube", postgres: true);
+        await using var scope = await Scope.CreateAsync("youtube", postgres: true, reusableSchema: false);
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
         await InitializeYouTubeReadAsync(scope, handler);
         handler.RemoteIds.Add("fresh-id");

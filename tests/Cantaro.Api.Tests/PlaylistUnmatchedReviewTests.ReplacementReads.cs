@@ -537,29 +537,21 @@ public sealed partial class PlaylistUnmatchedReviewTests
                 var spotify = await ProductionSpotifyReadScope.CreateAsync(postgres: postgres);
                 return new(spotify.Scope, service, spotify: spotify);
             }
-            var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres);
+            var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres, reusableSchema: false);
             var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
             await InitializeYouTubeReadAsync(scope, handler, exportYouTube);
             return new(scope, service, youtube: handler);
         }
         public async ValueTask DisposeAsync()
         {
-            var connectionString = Scope.Db.Database.IsNpgsql() ? Scope.Db.Database.GetConnectionString() : null;
-            try
+            if (_spotify is not null)
             {
-                if (_spotify is not null) await _spotify.DisposeAsync();
-                else { _youtube!.Dispose(); await Scope.DisposeAsync(); }
+                await _spotify.DisposeAsync();
+                return;
             }
-            finally
-            {
-                // Each private schema has its own pool. Release its idle clients
-                // when discarding the schema, even after a failed regression.
-                if (connectionString is not null)
-                {
-                    using var connection = new Npgsql.NpgsqlConnection(connectionString);
-                    Npgsql.NpgsqlConnection.ClearPool(connection);
-                }
-            }
+
+            _youtube!.Dispose();
+            await Scope.DisposeAsync();
         }
     }
 }

@@ -76,7 +76,7 @@ public sealed class MediaTitleAliasTests
     [PostgresFact]
     public async Task PostgresMigrationAndSaveChangesPreserveOversizedAliases()
     {
-        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false);
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false, reusable: false);
         var db = schema.Db;
         await db.GetService<IMigrator>().MigrateAsync("20261123070044_AddAioStreamsProgressReset");
         var title = CreateTitle();

@@ -16,16 +16,10 @@ public sealed class PlaylistExportAttemptMigrationTests
     [InlineData(true)]
     public async Task FullMigrationChainRetainsOnlyRecoverableScopedReceipts(bool populated)
     {
-        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false, reusable: false);
         var db = schema.Db;
         var name = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()).SearchPath!;
         Assert.Matches("^cantaro_sync_test_[a-f0-9]+$", name);
-        // This fixture owns the private schema. Start with no tables so the real
-        // migration chain, rather than EnsureCreated, supplies every default/FK.
-        var dropSchema = $"DROP SCHEMA \"{name}\" CASCADE";
-        var createSchema = $"CREATE SCHEMA \"{name}\"";
-        await db.Database.ExecuteSqlRawAsync(dropSchema);
-        await db.Database.ExecuteSqlRawAsync(createSchema);
         var migrator = db.GetService<IMigrator>();
         const string previous = "20260929205853_CacheSpotifyCatalogSearches";
         if (populated)
@@ -107,7 +101,5 @@ public sealed class PlaylistExportAttemptMigrationTests
         await Assert.ThrowsAsync<NotSupportedException>(() => migrator.MigrateAsync(previous));
         await CatalogReductionMigrator.ApplyAsync(db);
         Assert.Empty(await db.PlaylistExportAttempts.ToArrayAsync());
-        using var pool = new NpgsqlConnection(db.Database.GetConnectionString());
-        NpgsqlConnection.ClearPool(pool);
     }
 }
