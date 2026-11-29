@@ -413,6 +413,11 @@ public class MediaObservationsController(
             _dbContext.ChangeTracker.Clear();
             return ProviderEpisodeAssignmentChangedConflict();
         }
+        catch (ProviderIdentityConflictException)
+        {
+            _dbContext.ChangeTracker.Clear();
+            return Conflict(new { error = MediaProviderIdentitySafety.IdentityConflictReason });
+        }
         catch (ArgumentException exception)
         {
             _dbContext.ChangeTracker.Clear();
@@ -453,6 +458,10 @@ public class MediaObservationsController(
         Conflict(new { error = "The provider episode assignment changed during review." });
 
     private sealed class ProviderEpisodeAssignmentChangedException : Exception
+    {
+    }
+
+    private sealed class ProviderIdentityConflictException : Exception
     {
     }
 
@@ -723,7 +732,8 @@ public class MediaObservationsController(
         CancellationToken cancellationToken)
     {
         var synonymsByProviderMediaId = results
-            .Where(result => result.Synonyms.Count > 0)
+            .Where(result => result.Synonyms.Count > 0
+                && !MediaProviderIdentitySafety.IsSyncHeld(result.ProviderId, result.ProviderMediaId))
             .GroupBy(result => result.ProviderMediaId, StringComparer.Ordinal)
             .ToDictionary(
                 group => group.Key,
@@ -752,7 +762,8 @@ public class MediaObservationsController(
             var changedIds = new List<Guid>();
             foreach (var link in links)
             {
-                if (link.MediaTitle is not { } title
+                if (MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId)
+                    || link.MediaTitle is not { } title
                     || !synonymsByProviderMediaId.TryGetValue(link.ExternalId, out var synonyms)
                     || title.Synonyms.SequenceEqual(synonyms, StringComparer.OrdinalIgnoreCase))
                 {
@@ -887,8 +898,7 @@ public class MediaObservationsController(
         ResolveMediaObservationRequest request,
         CancellationToken cancellationToken)
     {
-        var providerId = request.ProviderId!.Trim().ToLowerInvariant();
-        var providerMediaId = request.ProviderMediaId!.Trim();
+        var (providerId, providerMediaId) = MediaCatalogIdentity.Create(request.ProviderId!, request.ProviderMediaId!);
         if (!_mediaProviderRegistry.IsSupported(providerId))
         {
             return ResolveTargetResult.FromError(NotFound(new { error = $"Media provider '{providerId}' is not implemented" }));
@@ -937,14 +947,29 @@ public class MediaObservationsController(
             new ProviderTitleToAdd(account, details));
     }
 
-    private Task<MediaLibraryEntry?> FindProviderLibraryEntryAsync(int userId, string providerId,
-        string providerMediaId, CancellationToken cancellationToken) =>
-        _dbContext.MediaLibraryProviderBindings.AsNoTracking()
+    private async Task<MediaLibraryEntry?> FindProviderLibraryEntryAsync(int userId, string providerId,
+        string providerMediaId, CancellationToken cancellationToken)
+    {
+        var aliases = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(
+            _dbContext, [new MediaCatalogIdentity(providerId, providerMediaId)], cancellationToken);
+        if (aliases.Length > 0)
+        {
+            if (aliases.Length > 1 || await _dbContext.MediaProviderLinks.AnyAsync(
+                    link => link.Provider == providerId && link.ExternalId == providerMediaId, cancellationToken))
+            {
+                throw new ProviderIdentityConflictException();
+            }
+
+            providerMediaId = aliases[0];
+        }
+
+        return await _dbContext.MediaLibraryProviderBindings.AsNoTracking()
             .Where(binding => binding.MediaLibraryEntry!.UserId == userId
                 && binding.MediaProviderLink!.Provider == providerId
                 && binding.MediaProviderLink.ExternalId == providerMediaId)
             .Select(binding => binding.MediaLibraryEntry)
             .FirstOrDefaultAsync(cancellationToken);
+    }
 
     private async Task<(Guid? OperationId, bool ApplyProgress, bool RequireSharedAssignment)> CommitResolutionAsync(
         int userId, MediaObservation observation,
@@ -974,7 +999,11 @@ public class MediaObservationsController(
                         LinkedByUserId: userId)],
                     now,
                     cancellationToken);
-                providerLink = catalog.Links[MediaCatalogIdentity.Create(details.ProviderId, details.ProviderMediaId)];
+                if (!catalog.Links.TryGetValue(MediaCatalogIdentity.Create(details.ProviderId, details.ProviderMediaId),
+                        out providerLink))
+                {
+                    throw new ProviderIdentityConflictException();
+                }
                 titleId = providerLink.MediaTitleId;
             }
         }

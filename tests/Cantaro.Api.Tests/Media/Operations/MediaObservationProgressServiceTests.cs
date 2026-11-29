@@ -288,6 +288,53 @@ public class MediaObservationProgressServiceTests
         Assert.Equal(2, await fixture.Db.MediaProviderOperations.CountAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TryEnqueueAutoProgress_SavesLocallyAndSkipsHeldBinding(bool completion)
+    {
+        await using var fixture = await ProgressFixture.CreateAsync();
+        var (title, entry) = await fixture.SeedTitleAndEntryAsync(currentEpisodes: 1,
+            primaryDimension: completion ? MediaProgressDimensions.CompletionOnly : MediaProgressDimensions.Episode);
+        title.IsCompletionOnly = completion;
+        if (completion)
+        {
+            entry.ProgressEpisodes = null;
+        }
+        var safeBinding = await fixture.Db.MediaLibraryProviderBindings.SingleAsync();
+        var account = new ConnectedServiceAccount
+        {
+            UserId = entry.UserId, Service = "simkl", ExternalAccountId = "simkl-viewer"
+        };
+        fixture.Db.MediaLibraryProviderBindings.Add(new MediaLibraryProviderBinding
+        {
+            Id = Guid.NewGuid(),
+            MediaLibraryEntryId = entry.Id,
+            ConnectedServiceAccount = account,
+            ProviderAccountId = account.ExternalAccountId,
+            MediaProviderLink = new MediaProviderLink
+            {
+                Id = Guid.NewGuid(), MediaTitleId = title.Id,
+                Provider = "simkl", ExternalId = "anime:01771537", LinkSource = MediaMappingSources.Imported
+            }
+        });
+        var observation = fixture.MakeObservation(MediaObservationStatuses.Matched, "2", title.Id);
+        fixture.Db.MediaObservations.Add(observation);
+        await fixture.Db.SaveChangesAsync();
+
+        var result = await fixture.Service.TryEnqueueAutoProgressWithResultAsync(observation, default);
+
+        Assert.Equal(1, result.LocalUpdatesCount);
+        Assert.Equal(1, result.EnqueuedCount);
+        var saved = await fixture.Db.MediaLibraryEntries.AsNoTracking().SingleAsync();
+        Assert.Equal(completion ? null : (int?)2, saved.ProgressEpisodes);
+        Assert.Equal(completion ? MediaLibraryStatuses.Completed : MediaLibraryStatuses.Current, saved.Status);
+        var operation = await fixture.Db.MediaProviderOperations.SingleAsync();
+        Assert.Equal(safeBinding.Id, operation.MediaLibraryProviderBindingId);
+        Assert.Equal(completion ? MediaProviderOperationTypes.UpdateStatus : MediaProviderOperationTypes.AutoProgressUpdate,
+            operation.OperationType);
+    }
+
     [Fact]
     public async Task TryEnqueueAutoProgress_SkipsAllBindingsWhenViewerProgressWouldRegress()
     {

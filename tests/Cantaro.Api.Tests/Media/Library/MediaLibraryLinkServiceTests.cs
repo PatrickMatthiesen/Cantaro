@@ -51,6 +51,99 @@ public class MediaLibraryLinkServiceTests
         Assert.Equal(MediaMappingSources.UserConfirmed, link.LinkSource);
     }
 
+    [Fact]
+    public async Task LinkProviderAsync_UsesCanonicalSimklIdForNewLinks()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 402);
+
+        var result = await MakeService(db).LinkProviderAsync(user.Id, title.Id, " SIMKL ", " anime:00042 ", true, default);
+
+        Assert.Equal(MediaLinkResultKind.Success, result.Kind);
+        Assert.Equal("anime:42", (await db.MediaProviderLinks.AsNoTracking().SingleAsync()).ExternalId);
+    }
+
+    [Fact]
+    public async Task LinkProviderAsync_PreservesLegacySimklAliasAndDetectsItsOwner()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, other) = await SeedAsync(db, 402);
+        var (owner, title) = await SeedAsync(db, 403);
+        db.Add(MakeLink(title, "simkl", "anime:00042"));
+        await db.SaveChangesAsync();
+        var service = MakeService(db);
+
+        var conflict = await service.LinkProviderAsync(user.Id, other.Id, "simkl", "anime:42", true, default);
+        var existing = await service.LinkProviderAsync(owner.Id, title.Id, "simkl", "anime:0042", true, default);
+
+        Assert.Equal(MediaLinkResultKind.ConflictingTitle, conflict.Kind);
+        Assert.Equal(title.Id, conflict.ConflictingMediaTitleId);
+        Assert.Equal(MediaLinkResultKind.AlreadyLinked, existing.Kind);
+        Assert.Equal("anime:00042", (await db.MediaProviderLinks.AsNoTracking().SingleAsync()).ExternalId);
+    }
+
+    [Fact]
+    public async Task LinkProviderAsync_RejectsAmbiguousSimklAliasWithoutSelectingAnOwner()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 402);
+        var other = MakeTitle("Other title");
+        db.AddRange(other, MakeLink(title, "simkl", "anime:42"), MakeLink(other, "simkl", "anime:00042"));
+        await db.SaveChangesAsync();
+
+        var result = await MakeService(db).LinkProviderAsync(user.Id, title.Id, "simkl", "anime:42", true, default);
+
+        Assert.Equal(MediaLinkResultKind.AmbiguousIdentity, result.Kind);
+        Assert.Null(result.ConflictingMediaTitleId);
+        Assert.Equal(2, await db.MediaProviderLinks.CountAsync());
+    }
+
+    [Fact]
+    public async Task LinkProviderAsync_RejectsAddingOtherProviderToHeldOnlyTitleAndAllowsUnlink()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 402);
+        db.Add(MakeLink(title, "simkl", "anime:01883416"));
+        await db.SaveChangesAsync();
+        var service = MakeService(db);
+
+        var blocked = await service.LinkProviderAsync(user.Id, title.Id, "anilist", "42", true, default);
+        var existing = await service.LinkProviderAsync(user.Id, title.Id, "simkl", "anime:01883416", true, default);
+
+        Assert.Equal(MediaLinkResultKind.SyncHeld, blocked.Kind);
+        Assert.Equal(MediaLinkResultKind.AlreadyLinked, existing.Kind);
+        Assert.Null((await db.MediaProviderLinks.AsNoTracking().SingleAsync()).LastVerifiedAt);
+        Assert.Equal(MediaLinkResultKind.Success, (await service.UnlinkProviderAsync(user.Id, title.Id, "simkl", default)).Kind);
+        Assert.Empty(await db.MediaProviderLinks.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public async Task LinkProviderAsync_PreservesManualLinkingOnLegacyMixedTitle()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var (user, title) = await SeedAsync(db, 402);
+        db.AddRange(MakeLink(title, "simkl", "anime:1883416"), MakeLink(title, "anilist", "42"));
+        await db.SaveChangesAsync();
+        var service = MakeService(db);
+
+        var existing = await service.LinkProviderAsync(user.Id, title.Id, "anilist", "42", false, default);
+        var added = await service.LinkProviderAsync(user.Id, title.Id, "myanimelist", "anime:42", false, default);
+
+        Assert.Equal(MediaLinkResultKind.AlreadyLinked, existing.Kind);
+        Assert.Equal(MediaLinkResultKind.Success, added.Kind);
+        Assert.Equal(3, await db.MediaProviderLinks.CountAsync());
+    }
+
     [Theory]
     [InlineData(" anime:1771537 ")]
     [InlineData(" anime:01771537 ")]

@@ -7,8 +7,14 @@ namespace Cantaro.Api.Services;
 
 public readonly record struct MediaCatalogIdentity(string ProviderId, string ProviderMediaId)
 {
-    public static MediaCatalogIdentity Create(string providerId, string providerMediaId) =>
-        new(providerId.Trim().ToLowerInvariant(), providerMediaId.Trim());
+    public static MediaCatalogIdentity Create(string providerId, string providerMediaId)
+    {
+        var provider = providerId.Trim().ToLowerInvariant();
+        var externalId = provider == "simkl" && SimklJson.TryParseId(providerMediaId, out var simkl)
+            ? simkl.ProviderMediaId
+            : providerMediaId.Trim();
+        return new(provider, externalId);
+    }
 }
 
 public sealed record MediaCatalogSearchCandidate(string ProviderId, CachedMediaProviderSearchResult Result);
@@ -113,20 +119,33 @@ public sealed class MediaCatalogCanonicalizationService(
 
         var providers = graph.Keys.Select(key => key.ProviderId).Distinct().ToArray();
         var externalIds = graph.Keys.Select(key => key.ProviderMediaId).Distinct().ToArray();
+        var simklAliasIds = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(db, graph.Keys, cancellationToken);
         var matches = await db.MediaProviderLinks
             .Include(link => link.MediaTitle)!.ThenInclude(title => title!.ProviderLinks)
-            .Where(link => providers.Contains(link.Provider) && externalIds.Contains(link.ExternalId))
+            .Where(link => (providers.Contains(link.Provider) && externalIds.Contains(link.ExternalId))
+                || (link.Provider == "simkl" && simklAliasIds.Contains(link.ExternalId)))
             .ToListAsync(cancellationToken);
         var anchors = matches.Concat(db.MediaProviderLinks.Local).Where(link => graph.ContainsKey(Identity(link)))
             .Select(link => link.MediaTitle!).DistinctBy(title => title.Id).ToArray();
-        var knownLinks = anchors.SelectMany(title => title.ProviderLinks)
-            .ToDictionary(Identity);
+        var linksByIdentity = anchors.SelectMany(title => title.ProviderLinks).GroupBy(Identity).ToArray();
+        var ambiguous = linksByIdentity.Where(group => group.Select(link => link.MediaTitleId).Distinct().Skip(1).Any())
+            .Select(group => group.Key).ToHashSet();
+        var knownLinks = linksByIdentity.Where(group => !ambiguous.Contains(group.Key))
+            .ToDictionary(group => group.Key, group => group.First());
+
+        // Omit ambiguous primaries and prevent their cross-references from joining other titles.
+        foreach (var identity in ambiguous) graph.Remove(identity);
+        if (ambiguous.Count > 0)
+        {
+            foreach (var neighbors in graph.Values) neighbors.ExceptWith(ambiguous);
+        }
 
         // Existing aliases connect candidates too. Otherwise two separate input
         // components could each attach different IDs for one provider to one title.
         foreach (var title in anchors)
         {
-            var identities = title.ProviderLinks.Select(Identity).Where(identity => !IsSyncHeld(identity)).ToArray();
+            var identities = title.ProviderLinks.Select(Identity)
+                .Where(identity => !IsSyncHeld(identity) && !ambiguous.Contains(identity)).ToArray();
             if (!identities.Any(graph.ContainsKey)) continue;
             foreach (var identity in identities) Connect(graph, identities[0], identity);
         }
@@ -168,8 +187,9 @@ public sealed class MediaCatalogCanonicalizationService(
                 .Concat(titles.Select(title => title.MediaKind)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var compatible = titles.Length <= 1 && kinds.Length == 1
                 && component.GroupBy(identity => identity.ProviderId).All(group => group.Count() == 1)
-                // A legacy held link still occupies the title's provider slot.
-                && titles.All(title => title.ProviderLinks.Select(Identity).Where(IsSyncHeld)
+                // Legacy held and ambiguous links still occupy the title's provider slot.
+                && titles.All(title => title.ProviderLinks.Select(Identity)
+                    .Where(identity => IsSyncHeld(identity) || ambiguous.Contains(identity))
                     .All(held => component.All(identity => identity.ProviderId != held.ProviderId)))
                 && component.All(identity => IsKindCompatible(identity, kinds[0]));
             if (!compatible)

@@ -83,6 +83,63 @@ public sealed class MediaCatalogCanonicalizationTests
         Assert.Equal("AbC-42", identity.ProviderMediaId);
     }
 
+    [Theory]
+    [InlineData(" anime:00042 ", "anime:42")]
+    [InlineData("tv:00042", "tv:42")]
+    [InlineData("movie:00042", "movie:42")]
+    [InlineData("anime:0", "anime:0")]
+    [InlineData("ANIME:00042", "ANIME:00042")]
+    public void Identity_NormalizesOnlyValidTypedSimklIds(string externalId, string expected)
+    {
+        Assert.Equal(expected, MediaCatalogIdentity.Create(" SIMKL ", externalId).ProviderMediaId);
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_WritesCanonicalSimklIdsAndReusesLegacyAliasWithoutRenamingIt()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var legacy = MakeTitle("Legacy title");
+        db.AddRange(legacy, MakeLink(legacy, "simkl", "anime:00042"));
+        await db.SaveChangesAsync();
+
+        var ids = await Canonicalizer(options).CanonicalizeAsync([
+            Candidate("simkl", "anime:42", "Legacy title"),
+            Candidate("anilist", "500", "New title", "simkl", "anime:00043"),
+            Candidate("simkl", "anime:043", "New title")
+        ], default);
+
+        Assert.Equal(legacy.Id, ids[Key("simkl", "42")]);
+        Assert.Equal(ids[Key("anilist", "500")], ids[Key("simkl", "43")]);
+        Assert.Equal(["anime:00042", "anime:43"], await db.MediaProviderLinks.AsNoTracking()
+            .Where(link => link.Provider == "simkl").OrderBy(link => link.ExternalId).Select(link => link.ExternalId).ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task CanonicalizeAsync_OmitsAmbiguousSimklIdentityAndItsCrossReferences()
+    {
+        var (db, connection, options) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var canonical = MakeTitle("Canonical row");
+        var legacy = MakeTitle("Alias row");
+        db.AddRange(canonical, legacy, MakeLink(canonical, "simkl", "anime:42"), MakeLink(legacy, "simkl", "anime:00042"));
+        await db.SaveChangesAsync();
+
+        var ids = await Canonicalizer(options).CanonicalizeAsync([
+            Candidate("simkl", "42", "Ambiguous result", "anilist", "500"),
+            Candidate("anilist", "500", "Standalone AniList result", "simkl", "anime:0042")
+        ], default);
+
+        var resolved = Assert.Single(ids);
+        Assert.Equal(Key("anilist", "500"), resolved.Key);
+        Assert.NotEqual(canonical.Id, resolved.Value);
+        Assert.NotEqual(legacy.Id, resolved.Value);
+        Assert.Equal(3, await db.MediaTitles.CountAsync());
+        Assert.Equal(2, await db.MediaProviderLinks.CountAsync(link => link.Provider == "simkl"));
+    }
+
     [Fact]
     public async Task CanonicalizeAsync_IsolatesHeldSimklIdentityInBothReferenceDirections()
     {

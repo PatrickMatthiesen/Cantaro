@@ -340,6 +340,46 @@ public sealed class AioStreamsWatchStateTests
         }
     }
 
+    [PostgresFact]
+    public async Task TrackerCompletionSavesLocallyAndSkipsHeldBinding()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var fixture = await Fixture.StartAsync(schema.Db);
+        var entry = await schema.Db.MediaLibraryEntries.Include(item => item.MediaTitle).SingleAsync();
+        entry.MediaTitle!.Format = MediaFormats.Movie;
+        var simklLink = await schema.Db.MediaProviderLinks.SingleAsync();
+        simklLink.ExternalId = "anime:01883416";
+        var simklAccount = new ConnectedServiceAccount { UserId = 1, Service = "simkl", ExternalAccountId = "simkl-viewer" };
+        AddProviderBinding(schema.Db, entry, simklAccount.ExternalAccountId, simklAccount);
+        AddLink(schema.Db, entry.MediaTitle, "imdb", MetaId);
+        AddLink(schema.Db, entry.MediaTitle, "anilist", "1");
+        var safeBinding = new MediaLibraryProviderBinding
+        {
+            Id = Guid.NewGuid(),
+            MediaLibraryEntry = entry,
+            MediaProviderLink = schema.Db.MediaProviderLinks.Local.Single(link => link.Provider == "anilist"),
+            ProviderAccountId = "anilist-viewer",
+            ConnectedServiceAccount = new ConnectedServiceAccount
+            {
+                UserId = 1, Service = "anilist", ExternalAccountId = "anilist-viewer"
+            }
+        };
+        schema.Db.Add(safeBinding);
+        await schema.Db.SaveChangesAsync();
+
+        var played = Event("held-binding", "played", At) with
+        {
+            VideoId = MetaId, Scope = "movie", Season = null, Episode = null
+        };
+        await fixture.ExpectPushAsync(played, HttpStatusCode.NoContent, $"{Route}/watch_state/push/movie/{MetaId}.json");
+
+        await schema.Db.Entry(entry).ReloadAsync();
+        Assert.Equal(MediaLibraryStatuses.Completed, entry.Status);
+        var operation = await schema.Db.MediaProviderOperations.SingleAsync();
+        Assert.Equal(safeBinding.Id, operation.MediaLibraryProviderBindingId);
+        Assert.Equal(MediaProviderOperationTypes.UpdateStatus, operation.OperationType);
+    }
+
     [PostgresTheory]
     [InlineData(2)]
     [InlineData(1)]

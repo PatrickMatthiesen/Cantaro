@@ -304,6 +304,40 @@ public class MediaProviderOperationProcessorTests
     }
 
     [Theory]
+    [InlineData("anime:42", "anime:00042", true)]
+    [InlineData("anime:00042", "anime:42", true)]
+    [InlineData("anime:00042", "tv:42", false)]
+    public async Task Dispatch_ChecksOwnersOfCanonicalAndLegacySimklIds(string externalId, string otherExternalId, bool ambiguous)
+    {
+        await using var db = await OpenLeaseTestSqliteAsync();
+        await AssertSimklAliasDispatchAsync(db, externalId, otherExternalId, ambiguous);
+    }
+
+    [PostgresFact]
+    public async Task Dispatch_FindsLegacySimklAliasOnPostgres()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await AssertSimklAliasDispatchAsync(schema.Db, "anime:42", "anime:00042", ambiguous: true);
+    }
+
+    private static async Task AssertSimklAliasDispatchAsync(
+        ApplicationDbContext db, string externalId, string otherExternalId, bool ambiguous)
+    {
+        var (entry, binding) = await SeedMediaEntryAsync(db, 420, "title@example.test", externalId, "simkl");
+        await SeedMediaEntryAsync(db, 421, "other-title@example.test", otherExternalId, "simkl");
+        var provider = new FakeMediaProvider("simkl");
+        var processor = CreateProcessor(db, provider);
+        var operation = await processor.EnqueueStatusUpdateAsync(entry.UserId, binding,
+            new MediaStatusUpdateRequest { ProviderMediaId = externalId, Status = entry.Status }, default);
+
+        var result = await processor.ProcessOperationAsync(operation.Id, default);
+
+        Assert.Equal(ambiguous ? MediaProviderOperationExecutionOutcome.Failed : MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(ambiguous ? 0 : 1, provider.WriteCallCount);
+        if (ambiguous) Assert.Equal(MediaProviderIdentitySafety.IdentityConflictReason, result.LastError);
+    }
+
+    [Theory]
     [InlineData("external-account")]
     [InlineData("account-row")]
     [InlineData("detached")]

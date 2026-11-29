@@ -6,7 +6,7 @@ namespace Cantaro.Api.Services;
 
 internal readonly record struct SimklIdentity(string Type, int Id)
 {
-    public string ProviderMediaId => $"{Type}:{Id}";
+    public string ProviderMediaId => $"{Type}:{Id.ToString(CultureInfo.InvariantCulture)}";
 }
 
 internal static class SimklJson
@@ -44,7 +44,7 @@ internal static class SimklJson
 
     public static bool TryParseId(string id, out SimklIdentity identity)
     {
-        var parts = id.Split(':', 2);
+        var parts = id.Trim().Split(':', 2);
         if (parts.Length != 2 || parts[0] is not ("tv" or "movie" or "anime")
             || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number <= 0)
         {

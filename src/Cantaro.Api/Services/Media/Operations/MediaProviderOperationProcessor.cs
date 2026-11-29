@@ -424,12 +424,20 @@ public class MediaProviderOperationProcessor(
             throw new PlatformApiException("platform_sync_conflict", "The queued provider title does not match the current binding.", 409);
         }
 
-        // The SIMKL adapter parses numeric IDs before sending them to SIMKL.
-        var externalId = string.Equals(link.Provider, "simkl", StringComparison.OrdinalIgnoreCase)
-            ? SimklJson.ParseId(link.ExternalId).ProviderMediaId : link.ExternalId;
-        if (MediaProviderIdentitySafety.IsSyncHeld(link.Provider, externalId))
+        if (MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
         {
             throw new PlatformApiException("platform_sync_conflict", MediaProviderIdentitySafety.HoldReason, 409);
+        }
+        var identity = MediaCatalogIdentity.Create(link.Provider, link.ExternalId);
+        if (identity.ProviderId == "simkl")
+        {
+            var aliasIds = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(_dbContext, [identity], cancellationToken);
+            if (await _dbContext.MediaProviderLinks.AnyAsync(candidate => candidate.Provider == "simkl"
+                && candidate.MediaTitleId != link.MediaTitleId
+                && (candidate.ExternalId == identity.ProviderMediaId || aliasIds.Contains(candidate.ExternalId)), cancellationToken))
+            {
+                throw new PlatformApiException("platform_sync_conflict", MediaProviderIdentitySafety.IdentityConflictReason, 409);
+            }
         }
 
         // A detached binding keeps its external ID for explicit relinking. It cannot use the user's current account.

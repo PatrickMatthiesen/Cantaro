@@ -31,7 +31,7 @@ public class MediaLibraryImportService(
         // failed inserts out of the caller's tracker and preserves its pending work.
         for (var attempt = 0; ; attempt++)
         {
-            await using var db = new LibraryImportContext(_options);
+            await using var db = CreateWriteContext();
             try
             {
                 // A confirmed import must hold the same lock as manual link edits from
@@ -45,11 +45,7 @@ public class MediaLibraryImportService(
                         return ImportCoreAsync(db, userId, account, importResult, cancellationToken,
                             fanOutChanges, expectedTitleIds);
                     }, cancellationToken);
-                if (result.ImportedCount > 0)
-                {
-                    _eventHub.Publish(userId);
-                }
-
+                PublishImport(userId, result.ImportedCount);
                 return result;
             }
             catch (DbUpdateException exception) when (attempt < 2
@@ -64,6 +60,16 @@ public class MediaLibraryImportService(
         }
     }
 
+    internal ApplicationDbContext CreateWriteContext() => new LibraryImportContext(_options);
+
+    internal void PublishImport(int userId, int importedCount)
+    {
+        if (importedCount > 0)
+        {
+            _eventHub.Publish(userId);
+        }
+    }
+
     private sealed class LibraryImportContext(DbContextOptions<ApplicationDbContext> options) : ApplicationDbContext(options)
     {
         protected override void OnModelCreating(ModelBuilder builder)
@@ -74,7 +80,7 @@ public class MediaLibraryImportService(
         }
     }
 
-    private async Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
+    internal async Task<MediaLibraryImportPersistenceResult> ImportCoreAsync(
         ApplicationDbContext db,
         int userId,
         ConnectedServiceAccount account,
@@ -99,11 +105,6 @@ public class MediaLibraryImportService(
                 ImportedAt = importResult.ImportedAt
             };
         }
-
-        var mediaIds = items
-            .Select(item => item.ProviderMediaId)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
 
         var candidates = items.Select(item => new MediaCatalogCandidate(
             new MediaProviderTitleDetails
@@ -143,6 +144,7 @@ public class MediaLibraryImportService(
             throw new MediaProviderInitialSyncChangedException();
         }
 
+        var linkIds = resolvedLinks.Values.Select(link => link.Id).Distinct().ToArray();
         var existingBindings = await db.MediaLibraryProviderBindings
             .Include(binding => binding.MediaLibraryEntry)
             .Include(binding => binding.MediaProviderLink)
@@ -150,11 +152,8 @@ public class MediaLibraryImportService(
             .Where(binding => binding.MediaLibraryEntry!.UserId == userId
                 && binding.MediaProviderLink!.Provider == importResult.ProviderId
                 && binding.ProviderAccountId == account.ExternalAccountId
-                && mediaIds.Contains(binding.MediaProviderLink.ExternalId))
-            .ToDictionaryAsync(
-                binding => binding.MediaProviderLink!.ExternalId,
-                StringComparer.Ordinal,
-                cancellationToken);
+                && linkIds.Contains(binding.MediaProviderLinkId))
+            .ToDictionaryAsync(binding => binding.MediaProviderLinkId, cancellationToken);
 
         var knownTitleIds = resolvedLinks.Values
             .Select(link => link.MediaTitleId)
@@ -170,11 +169,17 @@ public class MediaLibraryImportService(
         var createdEntries = 0;
         var updatedEntries = 0;
         var createdBindings = 0;
+        var importedCount = 0;
         var fanOutOperations = new List<MediaProviderOperation>();
 
         foreach (var item in items)
         {
-            var link = resolvedLinks[MediaCatalogIdentity.Create(importResult.ProviderId, item.ProviderMediaId)];
+            var identity = MediaCatalogIdentity.Create(importResult.ProviderId, item.ProviderMediaId);
+            if (!resolvedLinks.TryGetValue(identity, out var link))
+            {
+                continue;
+            }
+            importedCount++;
 
             entriesByTitleId.TryGetValue(link.MediaTitleId, out var entry);
             var entryWasCreated = entry is null;
@@ -187,7 +192,7 @@ public class MediaLibraryImportService(
             }
 
             var previousState = CaptureState(entry);
-            existingBindings.TryGetValue(item.ProviderMediaId, out var binding);
+            existingBindings.TryGetValue(link.Id, out var binding);
             var sourceBindingExisted = binding is not null;
             var shouldApplyRemoteState = ShouldApplyRemoteLibraryState(
                 entry, binding, item, importResult.ProviderId, out var recoveringSeenState) || entryWasCreated;
@@ -195,7 +200,7 @@ public class MediaLibraryImportService(
             {
                 binding = CreateProviderBinding(entry, link, account, item, importResult.ImportedAt);
                 db.MediaLibraryProviderBindings.Add(binding);
-                existingBindings[item.ProviderMediaId] = binding;
+                existingBindings[link.Id] = binding;
                 createdBindings++;
             }
             else
@@ -243,7 +248,7 @@ public class MediaLibraryImportService(
 
         _logger.LogInformation(
             "Imported {Count} {Provider} media items for user {UserId}. Created titles: {CreatedTitles}, created entries: {CreatedEntries}, created bindings: {CreatedBindings}, updated entries: {UpdatedEntries}",
-            items.Count,
+            importedCount,
             importResult.ProviderId,
             userId,
             createdTitles,
@@ -254,7 +259,7 @@ public class MediaLibraryImportService(
         return new MediaLibraryImportPersistenceResult
         {
             ProviderId = importResult.ProviderId,
-            ImportedCount = items.Count,
+            ImportedCount = importedCount,
             CreatedTitles = createdTitles,
             CreatedEntries = createdEntries,
             UpdatedEntries = updatedEntries,

@@ -329,12 +329,17 @@ public sealed class AioStreamsWatchStateController(
         {
             foreach (var binding in bindings)
             {
-                var providerMediaId = binding.MediaProviderLink!.ExternalId;
+                var link = binding.MediaProviderLink!;
+                if (MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId))
+                {
+                    continue;
+                }
+
                 if (progressChanged)
                 {
                     operations.Add(await operationProcessor.EnqueueProgressUpdateAsync(userId, binding, new MediaProgressUpdateRequest
                     {
-                        ProviderMediaId = providerMediaId,
+                        ProviderMediaId = link.ExternalId,
                         ProgressEpisodes = progress,
                         LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
                     }, cancellationToken, deferSave: true));
@@ -343,7 +348,7 @@ public sealed class AioStreamsWatchStateController(
                 {
                     operations.Add(await operationProcessor.EnqueueStatusUpdateAsync(userId, binding, new MediaStatusUpdateRequest
                     {
-                        ProviderMediaId = providerMediaId,
+                        ProviderMediaId = link.ExternalId,
                         Status = MediaLibraryStatuses.Completed,
                         LastKnownRemoteUpdateAt = binding.LastRemoteUpdateAt
                     }, cancellationToken, deferSave: true));

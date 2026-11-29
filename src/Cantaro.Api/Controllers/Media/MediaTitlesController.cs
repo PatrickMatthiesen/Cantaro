@@ -188,6 +188,7 @@ public class MediaTitlesController(
             MediaLinkResultKind.EntryNotFound => NotFound(new { error = "This title is not in your library." }),
             MediaLinkResultKind.ProviderLinkNotFound => NotFound(new { error = "No link found for this provider." }),
             MediaLinkResultKind.SyncHeld => Conflict(new { error = MediaProviderIdentitySafety.HoldReason }),
+            MediaLinkResultKind.AmbiguousIdentity => Conflict(new { error = MediaProviderIdentitySafety.IdentityConflictReason }),
             MediaLinkResultKind.ConflictingTitle => Conflict(new MediaLinkConflictDto
             {
                 Error = "That provider title belongs to another Cantaro title.",
