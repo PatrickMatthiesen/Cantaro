@@ -55,6 +55,7 @@ var extensionAuthJwtSigningKey = builder.ExecutionContext.IsRunMode
 
 // Add PostgreSQL database
 var postgres = builder.AddPostgres("postgres")
+    .WithImageTag("18.7")
     .WithLifetime(ContainerLifetime.Persistent)
     .WithDataVolume("cantaro-postgres-data")
     .WithHostPort(5432)
