@@ -39,7 +39,7 @@ export type ContinueWatchingState =
 
 export type EpisodeCatalogState =
   | { status: 'loading' }
-  | { status: 'loaded'; value: MediaEpisodeCatalogDto }
+  | { status: 'loaded'; value: MediaEpisodeCatalogDto; refreshStatus?: 'refreshing' | 'error' }
   | { status: 'error' };
 
 export type FranchiseGraphState =

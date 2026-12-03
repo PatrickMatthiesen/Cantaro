@@ -520,6 +520,24 @@ function EpisodeAudioSelector({
   );
 }
 
+function EpisodeRefreshAction({ state, onRefresh }: { state: EpisodeCatalogState; onRefresh: () => void }) {
+  const refreshStatus = state.status === "loaded" ? state.refreshStatus : undefined;
+  const isLoading = state.status === "loading" || refreshStatus === "refreshing";
+  const refreshFailed = refreshStatus === "error";
+
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      {refreshFailed ? (
+        <span className="text-sm text-content-muted" role="alert">Episode links could not be refreshed.</span>
+      ) : null}
+      <ActionButton tone="ghost" onClick={onRefresh} disabled={isLoading} aria-busy={isLoading}>
+        <RefreshCcw size={17} className={isLoading ? "animate-spin" : ""} aria-hidden />
+        {refreshFailed ? "Try again" : "Check for updates"}
+      </ActionButton>
+    </div>
+  );
+}
+
 export function EpisodesSection({
   entry,
   state,
@@ -567,8 +585,6 @@ export function EpisodesSection({
     streamingDestinations.seriesDestinations,
     preferredServiceId,
   );
-  const isLoading = state.status === "loading";
-
   return (
     <section
       className="@container/episodes py-6"
@@ -585,14 +601,7 @@ export function EpisodesSection({
             onChange={setAudioLanguage}
           />
         </div>
-        <ActionButton tone="ghost" onClick={onRefresh} disabled={isLoading}>
-          <RefreshCcw
-            size={17}
-            className={isLoading ? "animate-spin" : ""}
-            aria-hidden
-          />
-          Check for updates
-        </ActionButton>
+        <EpisodeRefreshAction state={state} onRefresh={onRefresh} />
       </div>
       <EpisodeSectionContent
         entry={entry}
