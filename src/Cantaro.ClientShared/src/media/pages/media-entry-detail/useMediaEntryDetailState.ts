@@ -11,7 +11,6 @@ import { type ShowSnackbar, type SnackbarNotification } from '../../../ui';
 import { mediaApi } from '../../services/mediaApi';
 import type {
   MediaEntryDetailModel,
-  MediaEpisodeCatalogDto,
   MediaProviderLinkSummaryDto,
   MediaProviderTitleDetailsDto,
   MediaTitleDetailDto,
@@ -382,16 +381,6 @@ export function useProviderAvailability(
   return { availabilityByProviderLink, seasonCatalogHydrationRevision, reload };
 }
 
-function getEpisodeCatalogRevision(state: EpisodeCatalogState): string {
-  if (state.status !== 'loaded') return state.status;
-  const destinations = (items: MediaEpisodeCatalogDto['standaloneDestinations']) =>
-    items?.map(({ serviceId, url }) => `${serviceId}:${url}`).join(',') ?? '';
-  return [
-    destinations(state.value.standaloneDestinations),
-    ...state.value.episodes.map(episode => `${episode.episodeNumber}:${destinations(episode.destinations)}`),
-  ].join('|');
-}
-
 export function useContinueWatching(
   entry: MediaEntryDetailModel | null,
   episodeCatalog: EpisodeCatalogState,
@@ -400,7 +389,7 @@ export function useContinueWatching(
   const mediaTitleId = entry?.mediaTitleId;
   const isInLibrary = entry?.isInLibrary;
   const persistedProgress = entry?.progressEpisodes;
-  const episodeCatalogRevision = getEpisodeCatalogRevision(episodeCatalog);
+  const episodeCatalogValue = episodeCatalog.status === 'loaded' ? episodeCatalog.value : null;
 
   useEffect(() => {
     if (!mediaTitleId || !isInLibrary || episodeCatalog.status === 'loading') {
@@ -422,44 +411,57 @@ export function useContinueWatching(
     return () => {
       isCancelled = true;
     };
-  }, [mediaTitleId, isInLibrary, persistedProgress, episodeCatalog.status, episodeCatalogRevision]);
+  }, [mediaTitleId, isInLibrary, persistedProgress, episodeCatalog.status, episodeCatalogValue]);
 
   return state;
 }
 
 type ReloadableResourceState<TValue, TError> =
   | { status: 'loading' }
-  | { status: 'loaded'; value: TValue }
+  | { status: 'loaded'; value: TValue; refreshStatus?: 'refreshing' | 'error' }
   | TError;
 
-function useReloadableMediaResource<TValue, TError>(
+function useReloadableMediaResource<TValue, TError extends { status: 'error' }>(
   mediaTitleId: string | undefined,
   loader: (id: string) => Promise<TValue>,
   createErrorState: (error: unknown) => TError,
+  preserveLoaded = false,
 ) {
-  const [state, setState] = useState<ReloadableResourceState<TValue, TError>>({ status: 'loading' });
+  type State = ReloadableResourceState<TValue, TError>;
+  const [resource, setResource] = useState<{ mediaTitleId: string | undefined; state: State }>({
+    mediaTitleId,
+    state: { status: 'loading' },
+  });
   const requestGenerationRef = useRef(0);
 
   const reload = useCallback(() => {
     const requestGeneration = ++requestGenerationRef.current;
+    const setPendingOrFailed = (fallback: State, refreshStatus: 'refreshing' | 'error') => {
+      setResource((current) => ({
+        mediaTitleId,
+        state: preserveLoaded && current.mediaTitleId === mediaTitleId && current.state.status === 'loaded'
+          ? { ...current.state, refreshStatus }
+          : fallback,
+      }));
+    };
     if (!mediaTitleId) {
-      setState({ status: 'loading' });
+      setResource({ mediaTitleId, state: { status: 'loading' } });
       return;
     }
 
-    setState({ status: 'loading' });
+    setPendingOrFailed({ status: 'loading' }, 'refreshing');
     void loader(mediaTitleId)
       .then((value) => {
         if (requestGenerationRef.current === requestGeneration) {
-          setState({ status: 'loaded', value });
+          setResource({ mediaTitleId, state: { status: 'loaded', value } });
         }
       })
       .catch((error) => {
         if (requestGenerationRef.current === requestGeneration) {
-          setState(createErrorState(error));
+          setPendingOrFailed(createErrorState(error), 'error');
         }
       });
-  }, [createErrorState, loader, mediaTitleId]);
+  }, [createErrorState, loader, mediaTitleId, preserveLoaded]);
 
   useEffect(() => {
     reload();
@@ -468,6 +470,9 @@ function useReloadableMediaResource<TValue, TError>(
     };
   }, [reload]);
 
+  const state: State = preserveLoaded && resource.mediaTitleId !== mediaTitleId
+    ? { status: 'loading' }
+    : resource.state;
   return { state, reload };
 }
 
@@ -484,6 +489,7 @@ export function useEpisodeCatalog(entry: MediaEntryDetailModel | null) {
     entry?.mediaTitleId,
     loadEpisodeCatalog,
     createEpisodeCatalogError,
+    true,
   );
 }
 
