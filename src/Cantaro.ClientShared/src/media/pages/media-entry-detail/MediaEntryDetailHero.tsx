@@ -221,7 +221,7 @@ function MobilePosterTrigger({
       type="button"
       aria-label="View full poster"
       onClick={onOpen}
-      className="group absolute inset-x-0 top-0 z-10 h-44 text-right outline-none md:hidden"
+      className="group absolute inset-x-0 top-0 z-25 h-44 text-right outline-none md:hidden"
     >
       <Maximize2
         size={18}
