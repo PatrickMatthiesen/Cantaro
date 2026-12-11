@@ -19,9 +19,9 @@
     "check:fallow": "bunx fallow"
   },
   "dependencies": {
-    "@thesvg/react": "^4.0.20",
-    "dompurify": "^3.5.0",
-    "lucide-react": "^1.84.0",
+    "@thesvg/react": "^4.1.1",
+    "dompurify": "^3.5.1",
+    "lucide-react": "^1.89.0",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
