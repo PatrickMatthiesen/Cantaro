@@ -20,6 +20,7 @@ function node(
     providerMediaId: mediaTitleId,
     canonicalTitle: mediaTitleId,
     mediaKind: 'anime',
+    isInLibrary: false,
     isCurrent: false,
     ...overrides,
   };

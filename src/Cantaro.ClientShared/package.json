@@ -16,7 +16,8 @@
     "./ui": "./src/ui/index.ts"
   },
   "scripts": {
-    "check": "tsc -p tsconfig.json --noEmit && bun run test",
+    "check": "tsc -p tsconfig.json --noEmit && bun run typecheck:tests && bun run test",
+    "typecheck:tests": "tsc -p tsconfig.test.json",
     "test": "bun test tests",
     "check:fallow": "bunx fallow"
   },
@@ -31,6 +32,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/bun": "~1.4.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "linkedom": "^0.18.15",

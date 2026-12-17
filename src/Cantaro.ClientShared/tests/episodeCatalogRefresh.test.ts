@@ -80,7 +80,7 @@ test('episode link refresh retains the selected season and row window through ov
   const panel = () => container.querySelector('#media-detail-panel-episodes')!;
   const links = () => [...panel().querySelectorAll('ol a')];
   const button = (label: string) => [...panel().querySelectorAll('button')].find(item => item.textContent === label)!;
-  const season = () => panel().querySelector('select[aria-label="Season"]')!;
+  const season = () => panel().querySelector<HTMLSelectElement>('select[aria-label="Season"]')!;
   const click = (label: string) => act(async () => {
     button(label).dispatchEvent(new window.Event('click', { bubbles: true }));
   });
@@ -89,7 +89,7 @@ test('episode link refresh retains the selected season and row window through ov
     expect(links()).toHaveLength(0);
     await act(async () => requests[0]!.resolve(createCatalog('OLD')));
     await act(async () => {
-      season().querySelector('option[value="season:2"]')!.selected = true;
+      season().querySelector<HTMLOptionElement>('option[value="season:2"]')!.selected = true;
       season().dispatchEvent(new window.Event('change', { bubbles: true }));
     });
     await click('Show later episodes');
@@ -267,6 +267,59 @@ test('an unverified Simkl link hydrates before the first episode request and def
   } finally {
     await cleanup();
     for (const stub of mocks) stub.mockRestore();
+    clearProviderTitleDetailsCache();
+  }
+});
+
+test('a progress update event refreshes viewer state and episodes without refiring provider availability', async () => {
+  const { root, cleanup } = createTestRoot({ localStorage: { getItem: () => null, setItem: noop } });
+  const encode = new TextEncoder();
+  let pushEvent!: (chunk: string) => void;
+  const providerLink = {
+    id: 'link', provider: 'anilist', externalId: '42', linkSource: 'imported',
+    lastVerifiedAt: '2026-10-15T12:00:00Z',
+  };
+  const title = { ...createEntry('title').title, providerLinks: [providerLink] };
+  const getMediaTitle = spyOn(mediaApi, 'getMediaTitle').mockResolvedValue(title);
+  const getViewerState = spyOn(mediaApi, 'getViewerState').mockResolvedValue(null);
+  const getTitleDetails = spyOn(mediaApi, 'getTitleDetails').mockResolvedValue({
+    mediaTitleId: title.id, providerId: providerLink.provider, providerMediaId: providerLink.externalId,
+    title: 'Title', mediaKind: 'series', primaryProgressDimension: 'episode', releaseStatusDimension: 'unknown',
+    availabilityStatus: 'fresh', availabilityLinks: [], characters: [], stremioTarget: null,
+  });
+  const getEpisodes = spyOn(mediaApi, 'getEpisodes').mockResolvedValue(createCatalog('SSE'));
+  const openLibraryEvents = spyOn(mediaApi, 'openLibraryEvents').mockImplementation(async (signal) => new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        pushEvent = (chunk) => controller.enqueue(encode.encode(chunk));
+        signal.addEventListener('abort', () => controller.close());
+      },
+    }),
+    { headers: { 'content-type': 'text/event-stream' } },
+  ));
+  clearProviderTitleDetailsCache();
+  try {
+    await act(async () => root.render(createElement(MediaEntryDetailPage, {
+      mediaTitleId: title.id, onNavigateBack: noop, activeTab: 'episodes',
+    })));
+    expect(getViewerState).toHaveBeenCalledTimes(1);
+    expect(getEpisodes).toHaveBeenCalledTimes(1);
+    expect(getTitleDetails).toHaveBeenCalledTimes(1);
+    expect(getMediaTitle).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      pushEvent(`event: library-changed\ndata: {"mediaTitleId":"${title.id}"}\n\n`);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(getViewerState).toHaveBeenCalledTimes(2);
+    expect(getEpisodes).toHaveBeenCalledTimes(2);
+    expect(getTitleDetails).toHaveBeenCalledTimes(1);
+    expect(getMediaTitle).toHaveBeenCalledTimes(2);
+  } finally {
+    await cleanup();
+    for (const stub of [getMediaTitle, getViewerState, getTitleDetails, getEpisodes, openLibraryEvents]) {
+      stub.mockRestore();
+    }
     clearProviderTitleDetailsCache();
   }
 });

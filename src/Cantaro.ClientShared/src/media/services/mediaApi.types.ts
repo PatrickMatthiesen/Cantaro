@@ -51,7 +51,7 @@ export interface MediaTitleDetailDto {
     posterUrl?: string;
     backgroundUrl?: string;
     startYear?: number;
-    episodeCount?: number;
+    episodeCount?: number | null;
     chapterCount?: number;
     volumeCount?: number;
     releasedCount?: number;

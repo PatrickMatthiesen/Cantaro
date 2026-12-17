@@ -6,6 +6,7 @@ import {
   toMediaApiError,
   type MediaApiError,
 } from '@cantaro/client-shared/media';
+import { stubFetch } from './stubFetch';
 
 const originalFetch = globalThis.fetch;
 
@@ -27,7 +28,7 @@ async function expectApiError(request: () => Promise<unknown>): Promise<MediaApi
 
 describe('media API user-facing errors', () => {
   it('classifies a network failure without exposing the browser error', async () => {
-    globalThis.fetch = () => Promise.reject(new TypeError('Failed to fetch'));
+    stubFetch(() => Promise.reject(new TypeError('Failed to fetch')));
 
     const error = await expectApiError(() => mediaApi.getLibrary());
 
@@ -38,7 +39,7 @@ describe('media API user-facing errors', () => {
   });
 
   it('maps authentication failures to safe copy', async () => {
-    globalThis.fetch = () => Promise.resolve(Response.json({ error: { message: 'internal detail' } }, { status: 401 }));
+    stubFetch(async () => Response.json({ error: { message: 'internal detail' } }, { status: 401 }));
 
     const error = await expectApiError(() => mediaApi.getLibrary());
 
@@ -48,7 +49,7 @@ describe('media API user-facing errors', () => {
   });
 
   it('maps service-unavailable failures to retryable safe copy', async () => {
-    globalThis.fetch = () => Promise.resolve(Response.json({ error: { message: 'database stack trace' } }, { status: 503 }));
+    stubFetch(async () => Response.json({ error: { message: 'database stack trace' } }, { status: 503 }));
 
     const error = await expectApiError(() => mediaApi.getLibrary());
 
@@ -59,7 +60,7 @@ describe('media API user-facing errors', () => {
   });
 
   it('identifies rate limits without calling them a server failure', async () => {
-    globalThis.fetch = () => Promise.resolve(new Response(null, { status: 429 }));
+    stubFetch(async () => new Response(null, { status: 429 }));
 
     const error = await expectApiError(() => mediaApi.getLibrary());
 
@@ -69,7 +70,7 @@ describe('media API user-facing errors', () => {
   });
 
   it('keeps an application server failure distinct from gateway unavailability', async () => {
-    globalThis.fetch = () => Promise.resolve(new Response(null, { status: 500 }));
+    stubFetch(async () => new Response(null, { status: 500 }));
 
     const error = await expectApiError(() => mediaApi.getLibrary());
 

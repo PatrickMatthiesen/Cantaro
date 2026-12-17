@@ -5,6 +5,7 @@ import {
 } from '@cantaro/client-shared/media';
 import { readLibraryEvents } from '../src/media/services/mediaLibraryEventStream';
 import { subscribeToMediaProgressUpdates } from '../src/media/services/mediaProgressEvents';
+import { stubFetch } from './stubFetch';
 
 const originalFetch = globalThis.fetch;
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -38,14 +39,7 @@ async function flushPromises(): Promise<void> {
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
 
-function installDomStubs(): {
-  window: { addEventListener: ReturnType<typeof mock>; removeEventListener: ReturnType<typeof mock> };
-  document: {
-    visibilityState: 'visible';
-    addEventListener: ReturnType<typeof mock>;
-    removeEventListener: ReturnType<typeof mock>;
-  };
-} {
+function installDomStubs() {
   const windowStub = { addEventListener: mock((_event: string, _listener: () => void) => {}), removeEventListener: mock(() => {}) };
   const documentStub = {
     visibilityState: 'visible' as const,
@@ -125,10 +119,9 @@ describe('media progress event subscription', () => {
     const { document, window } = installDomStubs();
     const cancelled = mock();
     const stream = new ReadableStream<Uint8Array>({ cancel: cancelled });
-    const fetch = mock(() => Promise.resolve(new Response(stream, {
+    const fetch = stubFetch(() => Promise.resolve(new Response(stream, {
       headers: { 'content-type': 'text/event-stream' },
     })));
-    globalThis.fetch = fetch as typeof globalThis.fetch;
     const unsubscribe = subscribeToMediaProgressUpdates(mock());
     try {
       await flushPromises();
@@ -156,12 +149,12 @@ describe('media progress event subscription', () => {
     }) as typeof setTimeout;
     globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
     let requests = 0;
-    globalThis.fetch = mock(() => {
+    stubFetch(() => {
       requests++;
       return Promise.resolve(requests === 1
         ? new Response(null, { status: 401 })
         : eventResponse('event: library-changed\ndata: {}\n\n'));
-    }) as typeof fetch;
+    });
     const listener = mock(() => {});
     const unsubscribe = subscribeToMediaProgressUpdates(listener);
     try {
@@ -185,12 +178,12 @@ describe('media progress event subscription', () => {
     }) as typeof setTimeout;
     globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
     let requests = 0;
-    globalThis.fetch = mock(() => {
+    stubFetch(() => {
       requests++;
       return Promise.resolve(requests === 1
         ? new Response(null, { status: 429, headers: { 'Retry-After': '7' } })
         : eventResponse('data: {}\n\n'));
-    }) as typeof fetch;
+    });
 
     const listener = mock(() => {});
     const unsubscribe = subscribeToMediaProgressUpdates(listener);
@@ -210,8 +203,8 @@ describe('media progress event subscription', () => {
   test('shares one connection and aborts it after the final unsubscribe', async () => {
     const dom = installDomStubs();
     let requestSignal: AbortSignal | undefined;
-    globalThis.fetch = mock((_input, init) => {
-      requestSignal = init?.signal;
+    const fetch = stubFetch((_input, init) => {
+      requestSignal = init?.signal ?? undefined;
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(encoder.encode('data: {"mediaTitleId":"title-1"}\n\n'));
@@ -221,7 +214,7 @@ describe('media progress event subscription', () => {
       return Promise.resolve(new Response(body, {
         headers: { 'content-type': 'text/event-stream' },
       }));
-    }) as typeof fetch;
+    });
 
     const firstListener = mock(() => {});
     const secondListener = mock(() => {});
@@ -229,7 +222,7 @@ describe('media progress event subscription', () => {
     const unsubscribeSecond = subscribeToMediaProgressUpdates(secondListener);
     await flushPromises();
 
-    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
     expect(firstListener).toHaveBeenCalledWith({ mediaTitleId: 'title-1' });
     expect(secondListener).toHaveBeenCalledWith({ mediaTitleId: 'title-1' });
 
@@ -256,14 +249,14 @@ describe('media progress event subscription', () => {
     }) as typeof clearTimeout;
 
     const requests: Array<{ url: string; headers: Headers; credentials: RequestCredentials }> = [];
-    globalThis.fetch = mock((input, init) => {
+    stubFetch((input, init) => {
       requests.push({
         url: String(input),
         headers: new Headers(init?.headers),
         credentials: init?.credentials ?? 'same-origin',
       });
       return Promise.resolve(eventResponse('data: {"mediaTitleId":"title-1"}\n\n'));
-    }) as typeof fetch;
+    });
     configureMediaApi(() => ({
       baseUrl: 'https://cantaro.test/',
       accessToken: `token-${requests.length + 1}`,
@@ -292,13 +285,13 @@ describe('mediaApi.openLibraryEvents', () => {
     const controller = new AbortController();
     let requestedUrl = '';
     let requestedInit: RequestInit | undefined;
-    globalThis.fetch = mock((input, init) => {
+    stubFetch((input, init) => {
       requestedUrl = String(input);
       requestedInit = init;
       return Promise.resolve(new Response(null, {
         headers: { 'content-type': 'text/event-stream' },
       }));
-    }) as typeof fetch;
+    });
     configureMediaApi(() => ({
       baseUrl: 'https://cantaro.test///',
       accessToken: 'access-token',

@@ -308,8 +308,8 @@ describe('canonical playback sources', () => {
         { source: 'youtube', externalId: 'M7lc1UVf-VE' },
       ],
       platformLinks: [
-        { platform: 'spotify', label: 'Listen on Spotify', url: 'https://open.spotify.com/track/sp1' },
-        { platform: 'youtube', label: 'Watch on YouTube', url: 'https://www.youtube.com/watch?v=M7lc1UVf-VE' },
+        { platform: 'spotify', source: 'spotify', externalId: 'sp1', label: 'Listen on Spotify', url: 'https://open.spotify.com/track/sp1' },
+        { platform: 'youtube', source: 'youtube', externalId: 'M7lc1UVf-VE', label: 'Watch on YouTube', url: 'https://www.youtube.com/watch?v=M7lc1UVf-VE' },
       ],
     }));
     const selected = apply({ type: 'replaceQueue', tracks: [track] }, { type: 'select', index: 0, play: true });
@@ -323,7 +323,7 @@ describe('canonical playback sources', () => {
   test('metadata identities are not mistaken for playable audio and unknown providers can be added', () => {
     const metadata = playbackTrackFromSong(song({
       sourceIdentities: [{ source: 'musicbrainz', externalId: 'recording' }],
-      platformLinks: [{ platform: 'musicbrainz', label: 'View on MusicBrainz', url: 'https://musicbrainz.org/recording/recording' }],
+      platformLinks: [{ platform: 'musicbrainz', source: 'musicbrainz', externalId: 'recording', label: 'View on MusicBrainz', url: 'https://musicbrainz.org/recording/recording' }],
     }));
     const state = apply({ type: 'replaceQueue', tracks: [metadata] }, { type: 'select', index: 0, play: true });
     expect(state.status).toBe('paused');
@@ -348,8 +348,8 @@ describe('canonical playback sources', () => {
         { source: 'youtube', externalId: 'aqz-KE-bpKQ' },
       ],
       platformLinks: [
-        { platform: 'youtube', label: 'Watch on YouTube', url: 'https://www.youtube.com/watch?v=M7lc1UVf-VE' },
-        { platform: 'youtube', label: 'Watch on YouTube', url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' },
+        { platform: 'youtube', source: 'youtube', externalId: 'M7lc1UVf-VE', label: 'Watch on YouTube', url: 'https://www.youtube.com/watch?v=M7lc1UVf-VE' },
+        { platform: 'youtube', source: 'youtube', externalId: 'aqz-KE-bpKQ', label: 'Watch on YouTube', url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' },
       ],
     }));
     expect(track.sources.map((source) => source.capability)).toEqual([

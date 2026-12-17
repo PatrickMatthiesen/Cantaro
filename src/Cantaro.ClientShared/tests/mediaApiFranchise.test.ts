@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { configureMediaApi, mediaApi } from '@cantaro/client-shared/media';
+import { stubFetch } from './stubFetch';
 
 const originalFetch = globalThis.fetch;
 
@@ -11,7 +12,7 @@ afterEach(() => {
 describe('franchise graph API', () => {
   it('loads the graph from the canonical media title endpoint', async () => {
     let requestedUrl = '';
-    globalThis.fetch = (input) => {
+    stubFetch((input) => {
       requestedUrl = String(input);
       return Promise.resolve(Response.json({
         currentMediaTitleId: 'current',
@@ -24,7 +25,7 @@ describe('franchise graph API', () => {
           isComplete: false,
         },
       }));
-    };
+    });
     configureMediaApi(() => ({ baseUrl: 'https://cantaro.test/', includeCredentials: true }));
 
     await mediaApi.getFranchiseGraph('title / 1');

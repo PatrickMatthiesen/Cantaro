@@ -1,11 +1,13 @@
-import { expect, mock, spyOn, test } from 'bun:test';
+import { expect, mock, test } from 'bun:test';
 import { act, createElement } from 'react';
 import { TurnstileWidget } from '../src/auth/TurnstileWidget';
 import { createTestRoot } from './testDom';
+import { stubFetch } from './stubFetch';
 
 test('a failed Turnstile script is removed and the retry loads a new script', async () => {
   const { root, container, window, cleanup } = createTestRoot({ turnstile: undefined });
-  const configuration = spyOn(globalThis, 'fetch').mockImplementation(async () =>
+  const originalFetch = globalThis.fetch;
+  stubFetch(async () =>
     Response.json({ enabled: true, siteKey: 'test-key' }));
   const render = mock(() => 'widget');
   const onToken = mock();
@@ -31,6 +33,6 @@ test('a failed Turnstile script is removed and the retry loads a new script', as
     expect(container.querySelector('button')).toBeNull();
   } finally {
     await cleanup();
-    configuration.mockRestore();
+    globalThis.fetch = originalFetch;
   }
 });

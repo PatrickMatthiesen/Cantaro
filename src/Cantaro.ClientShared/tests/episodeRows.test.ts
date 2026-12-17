@@ -2,18 +2,27 @@ import { describe, expect, it } from 'bun:test';
 import type { EpisodeStreamingDestinations, MediaEntryDetailModel } from '@cantaro/client-shared/media';
 import { getEpisodeRows } from '../src/media/pages/media-entry-detail/episodeRows';
 
-function createEntry(episodeCount: number | null | undefined, progressEpisodes: number) {
+function createEntry(episodeCount: number | null | undefined, progressEpisodes: number): MediaEntryDetailModel {
+  const updatedAt = '2026-10-15T12:00:00Z';
   return {
+    id: 'entry', mediaTitleId: 'title', viewerStateStatus: 'loaded', isInLibrary: true,
+    provider: '', providerMediaId: '', status: 'current', score: null,
+    providerListNames: [], isConnected: false, providerLinks: [], updatedAt,
     progressEpisodes,
-    title: { episodeCount },
-  } as MediaEntryDetailModel;
+    title: {
+      id: 'title', canonicalTitle: 'Title', synonyms: [], mediaKind: 'series', episodeCount,
+      primaryProgressDimension: 'episode', releaseStatusDimension: 'airing', providerLinks: [], updatedAt,
+    },
+  };
 }
 
-function createEpisodes(count: number) {
+function createEpisodes(count: number): EpisodeStreamingDestinations[] {
   return Array.from({ length: count }, (_, index) => ({
     episodeNumber: index + 1,
     destinations: [],
-  })) as EpisodeStreamingDestinations[];
+    availableAudioLanguageCodes: [],
+    availableSubtitleLanguageCodes: [],
+  }));
 }
 
 describe('getEpisodeRows', () => {

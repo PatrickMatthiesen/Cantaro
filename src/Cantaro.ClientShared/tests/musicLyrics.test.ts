@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { displayLyricsText, musicLibraryApi, type LyricsResult } from '@cantaro/client-shared/music';
+import { stubFetch } from './stubFetch';
 
 const originalFetch = globalThis.fetch;
 
@@ -21,11 +22,11 @@ describe('song details lyrics', () => {
   test('loads lyrics for canonical track identifiers using the signed-in web session', async () => {
     let requestedUrl = '';
     let requestedInit: RequestInit | undefined;
-    globalThis.fetch = (input, init) => {
+    stubFetch((input, init) => {
       requestedUrl = String(input);
       requestedInit = init;
       return Promise.resolve(Response.json(availableLyrics));
-    };
+    });
 
     await expect(musicLibraryApi.getLyrics('track:abc-123')).resolves.toEqual(availableLyrics);
 
@@ -34,7 +35,7 @@ describe('song details lyrics', () => {
   });
 
   test('reports a missing canonical song without hiding it as a provider failure', async () => {
-    globalThis.fetch = () => Promise.resolve(new Response(null, { status: 404 }));
+    stubFetch(async () => new Response(null, { status: 404 }));
 
     await expect(musicLibraryApi.getLyrics('missing-song')).rejects.toThrow('This song is not available in Cantaro.');
   });

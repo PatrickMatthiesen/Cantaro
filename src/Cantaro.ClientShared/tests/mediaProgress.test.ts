@@ -10,6 +10,7 @@ function makeEntry(overrides: Partial<MediaLibraryListItemDto> = {}): MediaLibra
     canonicalTitle: 'Test series',
     mediaKind: 'anime',
     status: 'current',
+    score: null,
     progressEpisodes: 12,
     episodeCount: 24,
     releasedCount: 15,

@@ -1,4 +1,4 @@
-import { expect, mock, spyOn, test } from 'bun:test';
+import { expect, jest, mock, spyOn, test } from 'bun:test';
 import { act, createElement } from 'react';
 import { useProviderPanelState } from '../src/media/components/media-providers/useProviderPanelState';
 import { mediaApi } from '../src/media/services/mediaApi';
@@ -99,15 +99,15 @@ test('cancelling a refresh closes a late subscription', async () => {
 
 test('an import that never publishes completion stops waiting after the timeout', async () => {
   const { client, close, subscribed } = createImport();
-  const schedule = globalThis.setTimeout;
-  const timer = spyOn(globalThis, 'setTimeout').mockImplementationOnce((callback) => schedule(callback, 0));
+  jest.useFakeTimers();
   try {
     const work = client.importLibraryAndWait('myanimelist');
     await subscribed;
+    jest.runOnlyPendingTimers();
     await expect(work).rejects.toThrow('Reload is taking longer than expected');
     expect(close).toHaveBeenCalledTimes(1);
   } finally {
-    timer.mockRestore();
+    jest.useRealTimers();
   }
 });
 
@@ -195,5 +195,27 @@ test('the connected provider panel pauses its background stream while its own im
   } finally {
     await cleanup();
     for (const stub of [status, subscribe, runImport]) stub.mockRestore();
+  }
+});
+
+test('a disconnected provider panel does not open an import event stream', async () => {
+  const { root, cleanup } = createTestRoot({ location: { search: '' } });
+  const status = spyOn(mediaApi, 'getProviderStatus').mockResolvedValue({
+    providerId: 'myanimelist', isConnected: false, connectionState: 'disconnected', needsReconnect: false,
+  });
+  const subscribe = spyOn(mediaApi, 'subscribeToImportEvents').mockResolvedValue({ close: mock() });
+
+  function Panel() {
+    useProviderPanelState('myanimelist');
+    return null;
+  }
+  try {
+    await act(async () => root.render(createElement(Panel)));
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(subscribe).not.toHaveBeenCalled();
+  } finally {
+    await cleanup();
+    status.mockRestore();
+    subscribe.mockRestore();
   }
 });

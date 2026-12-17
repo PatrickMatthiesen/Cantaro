@@ -167,6 +167,9 @@ jobs:
       - name: Check shared package
         run: bun run check:shared
 
+      - name: Typecheck frontend tests
+        run: cd src/Cantaro.Web && bun run typecheck:tests
+
       - name: Test frontend
         run: bun run test:web
 

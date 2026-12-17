@@ -276,7 +276,7 @@ function EpisodeProgressControl({ props }: { props: ProgressCockpitProps }) {
       label="Episodes"
       heading={heading}
       value={props.progressEpisodes}
-      max={props.entry.title.episodeCount}
+      max={props.entry.title.episodeCount ?? undefined}
       onChange={props.onSetProgressEpisodes}
     />
   );
