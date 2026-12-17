@@ -28,6 +28,7 @@ public sealed class YouTubePlaylistSyncProvider(
         var raw = await youtubeService.GetSyncReadSnapshotAsync(account, playlistId, cancellationToken);
         if (!raw.IsComplete)
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
+        account = account with { ExpectedExternalAccountId = raw.Account.ExternalAccountId };
         await youtubeService.ValidateSyncAccountAsync(account, cancellationToken);
         Func<Task>? validateProvenance = null;
         return await PlaylistReadIngestion.RunAsync(dbContext, raw.Account, async readDb =>
@@ -36,27 +37,45 @@ public sealed class YouTubePlaylistSyncProvider(
                 raw.Items.Select(item => new PlaylistRemoteTrack(item.ExternalId, null, null, item.Title,
                     item.Position, item.IsAvailable)).ToArray(), cancellationToken);
             validateProvenance = await PlaylistExportAttemptStore.GuardReadAsync(readDb, raw.Account, playlistId, bound, cancellationToken);
+            var rejectedBindings = new Dictionary<string, Guid>(StringComparer.Ordinal);
+            foreach (var keys in bound.Where(item => item.ReadScope is not null
+                && (item.TrackId is not null || item.ObservationId is not null)).Select(item => item.ExternalId)
+                .Distinct(StringComparer.Ordinal).ToArray().Chunk(256))
+            {
+                var rejected = await readDb.TrackObservations.AsNoTracking().Where(item =>
+                        item.OwnerUserId == account.UserId && item.SourceType == PlatformId
+                        && item.MatchStatus == TrackMatchingStatuses.NotMusic && keys.Contains(item.ExternalId))
+                    .Select(item => new { item.ExternalId, item.Id }).ToListAsync(cancellationToken);
+                foreach (var item in rejected) rejectedBindings.Add(item.ExternalId, item.Id);
+            }
             var tracks = new List<PlaylistRemoteTrack>(raw.Items.Count);
             var cache = new Dictionary<string, TrackObservation>(StringComparer.Ordinal);
             var unavailableIdentityCache = new Dictionary<string, (Guid? TrackId, Guid? ObservationId)>(StringComparer.Ordinal);
+            // A readable occurrence of the same video can create or refresh an
+            // observation. Capture unavailable identities before that happens.
+            foreach (var id in bound.Where(item => !item.IsAvailable && item.ReadScope is null)
+                .Select(item => item.ExternalId).Distinct(StringComparer.Ordinal))
+                unavailableIdentityCache.Add(id, await FindExistingUnavailableIdentityAsync(readDb, account, id, cancellationToken));
             var enqueue = new HashSet<Guid>();
             var now = DateTimeOffset.UtcNow;
+            var associations = new ProviderRecordingAssociations(readDb, matchingOptions.Value);
+            var readReconciler = new PlaylistCanonicalReconciliationService(readDb);
             foreach (var item in raw.Items)
             {
-                if (bound[item.Position].ReadScope is not null)
-                {
-                    tracks.Add(bound[item.Position]);
-                    continue;
-                }
+                var binding = bound[item.Position];
                 if (!item.IsAvailable)
                 {
-                    var existing = unavailableIdentityCache.GetValueOrDefault(item.ExternalId);
-                    if (!unavailableIdentityCache.ContainsKey(item.ExternalId))
-                    {
-                        existing = await FindExistingUnavailableIdentityAsync(readDb, account, item.ExternalId, cancellationToken);
-                        unavailableIdentityCache.Add(item.ExternalId, existing);
-                    }
+                    var existing = binding.ReadScope is null ? unavailableIdentityCache[item.ExternalId]
+                        : (binding.TrackId, binding.ObservationId);
+                    if (existing.TrackId is not null && rejectedBindings.ContainsKey(item.ExternalId)) existing = (null, null);
                     tracks.Add(MapUnavailableItem(item, existing.TrackId, existing.ObservationId));
+                    continue;
+                }
+                if (binding.ReadScope is not null)
+                {
+                    tracks.Add(rejectedBindings.TryGetValue(item.ExternalId, out var rejectedId)
+                        ? new PlaylistRemoteTrack(item.ExternalId, null, rejectedId, item.Title, item.Position)
+                        : binding);
                     continue;
                 }
                 if (!cache.TryGetValue(item.ExternalId, out var observation))
@@ -91,30 +110,8 @@ public sealed class YouTubePlaylistSyncProvider(
                             });
                     }
                     observation.UpdatedAt = now;
-                    var associations = new ProviderRecordingAssociations(readDb, matchingOptions.Value);
-                    var knownTrackId = (await associations.FindUsableAsync(PlatformId, item.ExternalId, cancellationToken))?.TrackId;
-                    if (knownTrackId is null && item.ProviderCatalogItemId is { } catalogId)
-                    {
-                        var catalogItem = await readDb.ProviderCatalogItems.SingleAsync(row => row.Id == catalogId,
-                            cancellationToken);
-                        knownTrackId = (await associations.RevalidateExactAsync(catalogItem, cancellationToken))?.Id;
-                    }
-                    if (observation.InputKind == ObservationInputKind.Public && knownTrackId == null
-                        && !await associations.CanReuseObservationResultAsync(observation, account.UserId, cancellationToken))
-                        observation.TrackId = null;
-                    if (observation.TrackId is null)
-                    {
-                        if (knownTrackId is not null)
-                        {
-                            observation.TrackId = knownTrackId;
-                            observation.MatchStatus = TrackMatchingStatuses.Matched;
-                        }
-                        else
-                        {
-                            observation.MatchStatus = TrackMatchingStatuses.Pending;
-                            enqueue.Add(observation.Id);
-                        }
-                    }
+                    if (await associations.RefreshObservationResultAsync(observation, readReconciler, cancellationToken))
+                        enqueue.Add(observation.Id);
                     cache.Add(item.ExternalId, observation);
                 }
                 tracks.Add(new PlaylistRemoteTrack(item.ExternalId, observation.TrackId,
@@ -134,15 +131,14 @@ public sealed class YouTubePlaylistSyncProvider(
         ApplicationDbContext readDb, PlatformAccountContext account, string externalId, CancellationToken cancellationToken)
     {
         if (externalId.StartsWith("!unavailable:", StringComparison.Ordinal)) return (null, null);
-        var observation = readDb.TrackObservations.Local.FirstOrDefault(existing =>
-                existing.OwnerUserId == account.UserId && existing.SourceType == PlatformId && existing.ExternalId == externalId)
-            ?? await readDb.TrackObservations.AsNoTracking().SingleOrDefaultAsync(existing =>
+        var observation = await readDb.TrackObservations.AsNoTracking().Include(existing => existing.ProviderCatalogItem).SingleOrDefaultAsync(existing =>
                 existing.OwnerUserId == account.UserId && existing.SourceType == PlatformId && existing.ExternalId == externalId,
                 cancellationToken);
-        if (observation is not null) return (observation.TrackId, observation.Id);
-
-        var sourceId = await new ProviderRecordingAssociations(readDb).FindUsableAsync(PlatformId, externalId, cancellationToken);
-        return (sourceId?.TrackId, null);
+        if (observation is null) return (null, null);
+        if (observation.TrackId is null) return (null, observation.Id);
+        return await new ProviderRecordingAssociations(readDb, matchingOptions.Value)
+            .CanReuseObservationResultAsync(observation, account.UserId, cancellationToken)
+            ? (observation.TrackId, observation.Id) : (null, null);
     }
 
     internal static PlaylistRemoteTrack MapUnavailableItem(
@@ -170,6 +166,11 @@ public sealed class YouTubePlaylistSyncProvider(
     public Task RenameAsync(
         PlatformAccountContext account, string playlistId, string name, CancellationToken cancellationToken)
         => youtubeService.RenamePlaylistForSyncAsync(account, playlistId, name, cancellationToken);
+
+    public Task RenameAsync(
+        PlatformAccountContext account, string playlistId, string name, string expectedName, CancellationToken cancellationToken)
+        => youtubeService.RenamePlaylistForSyncAsync(account, playlistId, name, cancellationToken,
+            expectedName ?? throw new ArgumentNullException(nameof(expectedName)));
 
     public Task DeleteAsync(
         PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)

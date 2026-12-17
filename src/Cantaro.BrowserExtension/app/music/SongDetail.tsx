@@ -11,17 +11,18 @@ import {
   usePlaylistController,
 } from './usePlaylistController';
 
-export function SongDetail({ song, playlists, librarySongs, onSelectSong, onUpdateSong, onBack }: {
+export function SongDetail({ song, playlists, librarySongs, onSelectSong, onUpdateSong, onRefreshLibrary, onBack }: {
   song: MusicLibrarySong;
   playlists: MusicLibraryResponse['playlists'];
   librarySongs: MusicLibrarySong[];
   onSelectSong: (song: MusicLibrarySong) => void;
   onUpdateSong: UpdateLibrarySong;
+  onRefreshLibrary: () => Promise<void>;
   onBack: () => void;
 }) {
   useSongDetails(song, onUpdateSong);
   const [openError, setOpenError] = useState(false);
-  const controller = usePlaylistController(song, playlists, onUpdateSong);
+  const controller = usePlaylistController(song, playlists, onRefreshLibrary);
   const openPage = (path: string) => {
     setOpenError(false);
     void openCantaroPage(path).catch(() => setOpenError(true));

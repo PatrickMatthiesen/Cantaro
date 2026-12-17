@@ -94,6 +94,9 @@ public class YouTubeService : IYouTubePlaylistClient
     private readonly ILogger<YouTubeService> _logger;
     private readonly ProviderCatalogStore? _catalogStore;
     private readonly Func<ConnectedServiceAccount, CancellationToken, Task<Google.Apis.YouTube.v3.YouTubeService>>? _serviceFactory;
+    private readonly Google.Apis.Http.IHttpClientFactory? _httpClientFactory;
+    private readonly TimeProvider _timeProvider = TimeProvider.System;
+    private CachedAccessToken? _cachedAccessToken;
 
     private const string ServiceName = "youtube";
 
@@ -118,6 +121,15 @@ public class YouTubeService : IYouTubePlaylistClient
         : this(configuration, dbContext, tokenEncryption, logger, catalogStore)
     {
         _serviceFactory = serviceFactory;
+    }
+
+    internal YouTubeService(IConfiguration configuration, ApplicationDbContext dbContext,
+        TokenEncryptionService tokenEncryption, ILogger<YouTubeService> logger,
+        Google.Apis.Http.IHttpClientFactory httpClientFactory, TimeProvider timeProvider)
+        : this(configuration, dbContext, tokenEncryption, logger)
+    {
+        _httpClientFactory = httpClientFactory;
+        _timeProvider = timeProvider;
     }
 
     private static DateTimeOffset? ParsePublishedAtRaw(string? publishedAtRaw)
@@ -147,10 +159,11 @@ public class YouTubeService : IYouTubePlaylistClient
             var request = youtubeService.Videos.List("snippet,contentDetails,topicDetails,status");
             request.Id = videoId;
             request.MaxResults = 1;
-            response = await request.ExecuteAsync(cancellationToken);
+            response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
         }
         catch (Exception ex) when (ex is TokenResponseException or PlatformReconnectRequiredException
-            or PlatformApiException { Code: "youtube_unavailable" })
+            or PlatformApiException { Code: "youtube_unavailable" or "youtube_rate_limited" }
+            or PlatformApiException { InnerException: Google.GoogleApiException })
         {
             _logger.LogWarning(ex, "Optional YouTube metadata is unavailable for user {UserId}", userId);
             return null;
@@ -228,12 +241,12 @@ public class YouTubeService : IYouTubePlaylistClient
         var account = await GetConnectedAccountAsync(userId) ?? throw new InvalidOperationException("YouTube account not connected");
         if (!HasPlaylistWriteScope(account.Scopes))
             throw new InvalidOperationException("Reconnect YouTube to allow playlist edits.");
-        using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
+        using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
         var existing = service.PlaylistItems.List("id");
         existing.PlaylistId = playlistId;
         existing.VideoId = videoId;
         existing.MaxResults = 1;
-        if ((await existing.ExecuteAsync(cancellationToken)).Items?.Count > 0)
+        if ((await YouTubeApiErrors.ExecuteAsync(existing, cancellationToken, playlistRequest: true)).Items?.Count > 0)
             return false;
         await InsertVideoIntoPlaylistAsync(service, playlistId, videoId, position, cancellationToken);
         return true;
@@ -249,7 +262,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var account = await GetConnectedAccountAsync(userId) ?? throw new InvalidOperationException("YouTube account not connected");
         if (!HasPlaylistWriteScope(account.Scopes))
             throw new InvalidOperationException("Reconnect YouTube to allow playlist edits.");
-        using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
+        using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
         await InsertVideoIntoPlaylistAsync(service, playlistId, videoId, position, cancellationToken);
     }
 
@@ -269,7 +282,7 @@ public class YouTubeService : IYouTubePlaylistClient
                 ResourceId = new ResourceId { Kind = "youtube#video", VideoId = videoId }
             }
         };
-        await service.PlaylistItems.Insert(item, "snippet").ExecuteAsync(cancellationToken);
+        await YouTubeApiErrors.ExecuteAsync(service.PlaylistItems.Insert(item, "snippet"), cancellationToken);
     }
 
     public async Task<YouTubePlaylistRemovalResult> RemoveVideoFromPlaylistAsync(int userId, string playlistId, string videoId, CancellationToken cancellationToken)
@@ -277,7 +290,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var account = await GetConnectedAccountAsync(userId) ?? throw new InvalidOperationException("YouTube account not connected");
         if (!HasPlaylistWriteScope(account.Scopes))
             throw new InvalidOperationException("Reconnect YouTube to allow playlist edits.");
-        using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
+        using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
         var items = new List<PlaylistItem>();
         string? pageToken = null;
         do
@@ -287,7 +300,7 @@ public class YouTubeService : IYouTubePlaylistClient
             list.VideoId = videoId;
             list.MaxResults = 50;
             list.PageToken = pageToken;
-            var response = await list.ExecuteAsync(cancellationToken);
+            var response = await YouTubeApiErrors.ExecuteAsync(list, cancellationToken, playlistRequest: true);
             if (response.Items is not null) items.AddRange(response.Items);
             pageToken = response.NextPageToken;
         }
@@ -299,7 +312,7 @@ public class YouTubeService : IYouTubePlaylistClient
         {
             foreach (var item in items)
             {
-                await service.PlaylistItems.Delete(item.Id).ExecuteAsync(cancellationToken);
+                await YouTubeApiErrors.ExecuteAsync(service.PlaylistItems.Delete(item.Id), cancellationToken);
                 deletedItems.Add(item);
             }
         }
@@ -345,10 +358,9 @@ public class YouTubeService : IYouTubePlaylistClient
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
         var metadataRequest = service.Playlists.List("snippet,contentDetails");
         metadataRequest.Id = playlistId;
-        var before = (await metadataRequest.ExecuteAsync(cancellationToken)).Items?.SingleOrDefault();
+        var before = (await YouTubeApiErrors.ExecuteAsync(metadataRequest, cancellationToken, playlistRequest: true)).Items?.SingleOrDefault();
         if (before?.Id != playlistId || string.IsNullOrWhiteSpace(before.Snippet?.Title))
-            throw new PlatformApiException("youtube_playlist_unavailable",
-                "YouTube did not return complete playlist details.", 404);
+            throw YouTubeApiErrors.Missing();
 
         var items = new List<SyncReadItem>();
         var seenTokens = new HashSet<string>(StringComparer.Ordinal);
@@ -365,7 +377,7 @@ public class YouTubeService : IYouTubePlaylistClient
             request.PlaylistId = playlistId;
             request.MaxResults = 50;
             request.PageToken = pageToken;
-            var response = await request.ExecuteAsync(cancellationToken);
+            var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken, playlistRequest: true);
             if (response.Items is null)
                 throw new PlatformApiException("youtube_playlist_incomplete_response",
                     "YouTube returned an incomplete playlist page.", 502);
@@ -380,7 +392,7 @@ public class YouTubeService : IYouTubePlaylistClient
                 var videosRequest = service.Videos.List("snippet,contentDetails,topicDetails,status");
                 videosRequest.Id = string.Join(',', videoIds);
                 videosRequest.MaxResults = videoIds.Length;
-                var videos = await videosRequest.ExecuteAsync(cancellationToken);
+                var videos = await YouTubeApiErrors.ExecuteAsync(videosRequest, cancellationToken);
                 foreach (var video in videos.Items ?? [])
                     if (!string.IsNullOrWhiteSpace(video.Id)) videosById[video.Id] = video;
                 if (_catalogStore is not null)
@@ -409,7 +421,8 @@ public class YouTubeService : IYouTubePlaylistClient
                 var structurallyReadable = IsPlaylistItemStructurallyReadable(item?.Snippet?.Position,
                     position, playlistItemId, item?.Snippet?.Title);
                 if (!structurallyReadable) complete = false;
-                items.Add(new SyncReadItem(videoId ?? $"!unavailable:{playlistItemId ?? position.ToString(CultureInfo.InvariantCulture)}",
+                items.Add(new SyncReadItem(string.IsNullOrWhiteSpace(videoId)
+                        ? $"!unavailable:{playlistItemId ?? position.ToString(CultureInfo.InvariantCulture)}" : videoId,
                     playlistItemId ?? $"!missing-playlist-item:{position.ToString(CultureInfo.InvariantCulture)}",
                     video?.Snippet?.Title ?? item?.Snippet?.Title ?? "Unavailable YouTube item",
                     video?.Snippet?.ChannelTitle ?? item?.Snippet?.VideoOwnerChannelTitle,
@@ -427,7 +440,7 @@ public class YouTubeService : IYouTubePlaylistClient
         if (before.ContentDetails?.ItemCount != items.Count) complete = false;
         var afterRequest = service.Playlists.List("snippet,contentDetails");
         afterRequest.Id = playlistId;
-        var after = (await afterRequest.ExecuteAsync(cancellationToken)).Items?.SingleOrDefault();
+        var after = (await YouTubeApiErrors.ExecuteAsync(afterRequest, cancellationToken, playlistRequest: true)).Items?.SingleOrDefault();
         if (after?.Id != playlistId || after.ETag != before.ETag
             || after.ContentDetails?.ItemCount != before.ContentDetails?.ItemCount)
             complete = false;
@@ -459,13 +472,13 @@ public class YouTubeService : IYouTubePlaylistClient
         request.Q = string.Join(" ", new[] { searchTitle, searchArtist }.Where(part => !string.IsNullOrWhiteSpace(part)));
         request.Type = "video";
         request.MaxResults = 10;
-        var result = await request.ExecuteAsync(cancellationToken);
+        var result = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
         var ids = result.Items?.Select(item => item.Id?.VideoId)
             .Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToArray() ?? [];
         if (ids.Length == 0 && !string.IsNullOrWhiteSpace(searchArtist))
         {
             request.Q = searchTitle;
-            result = await request.ExecuteAsync(cancellationToken);
+            result = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
             ids = result.Items?.Select(item => item.Id?.VideoId)
                 .Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToArray() ?? [];
         }
@@ -473,7 +486,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var videosRequest = service.Videos.List("snippet,contentDetails,topicDetails,status");
         videosRequest.Id = string.Join(',', ids);
         videosRequest.MaxResults = ids.Length;
-        var videos = await videosRequest.ExecuteAsync(cancellationToken);
+        var videos = await YouTubeApiErrors.ExecuteAsync(videosRequest, cancellationToken);
         if (_catalogStore is not null)
         {
             foreach (var withdrawn in videos.Items?.Where(video => video.Id is { Length: > 0 }
@@ -525,7 +538,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var request = service.Videos.List("snippet,contentDetails,topicDetails,status");
         request.Id = videoId;
         request.MaxResults = 1;
-        var video = (await request.ExecuteAsync(cancellationToken)).Items?.SingleOrDefault();
+        var video = (await YouTubeApiErrors.ExecuteAsync(request, cancellationToken)).Items?.SingleOrDefault();
         if (video?.Id != videoId || video.Snippet?.Title is not { Length: > 0 }
             || video.Status?.PrivacyStatus != "public")
         {
@@ -560,17 +573,21 @@ public class YouTubeService : IYouTubePlaylistClient
     }
 
     internal async Task RenamePlaylistForSyncAsync(
-        PlatformAccountContext accountContext, string playlistId, string name, CancellationToken cancellationToken)
+        PlatformAccountContext accountContext, string playlistId, string name, CancellationToken cancellationToken,
+        string? expectedName = null)
     {
         var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
         var read = service.Playlists.List("snippet,status");
         read.Id = playlistId;
-        var playlist = (await read.ExecuteAsync(cancellationToken)).Items?.SingleOrDefault();
-        if (playlist?.Snippet?.ChannelId != account.ExternalAccountId)
+        var playlist = (await YouTubeApiErrors.ExecuteAsync(read, cancellationToken, playlistRequest: true)).Items?.SingleOrDefault();
+        if (playlist?.Id != playlistId) throw YouTubeApiErrors.Missing();
+        if (playlist.Snippet?.ChannelId != account.ExternalAccountId)
             throw new PlatformApiException("youtube_playlist_not_owned", "Only the playlist owner can rename it.", 403);
+        if (expectedName is not null && playlist.Snippet.Title != expectedName)
+            throw PlaylistWritePreflight.RemoteChanged();
         playlist.Snippet.Title = name;
-        await service.Playlists.Update(playlist, "snippet").ExecuteAsync(cancellationToken);
+        await YouTubeApiErrors.ExecuteAsync(service.Playlists.Update(playlist, "snippet"), cancellationToken, playlistRequest: true);
     }
 
     internal async Task DeletePlaylistForSyncAsync(
@@ -580,10 +597,11 @@ public class YouTubeService : IYouTubePlaylistClient
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
         var read = service.Playlists.List("snippet");
         read.Id = playlistId;
-        var playlist = (await read.ExecuteAsync(cancellationToken)).Items?.SingleOrDefault();
-        if (playlist?.Snippet?.ChannelId != account.ExternalAccountId)
+        var playlist = (await YouTubeApiErrors.ExecuteAsync(read, cancellationToken, playlistRequest: true)).Items?.SingleOrDefault();
+        if (playlist?.Id != playlistId) throw YouTubeApiErrors.Missing();
+        if (playlist.Snippet?.ChannelId != account.ExternalAccountId)
             throw new PlatformApiException("youtube_playlist_not_owned", "Only the playlist owner can delete it.", 403);
-        await service.Playlists.Delete(playlistId).ExecuteAsync(cancellationToken);
+        await YouTubeApiErrors.ExecuteAsync(service.Playlists.Delete(playlistId), cancellationToken, playlistRequest: true);
     }
 
     private async Task<ConnectedServiceAccount> RequireWritableAccountAsync(
@@ -605,7 +623,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var request = service.Channels.List("id");
         request.Mine = true;
         request.MaxResults = 50;
-        var response = await request.ExecuteAsync(cancellationToken);
+        var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
         if (response.Items?.Any(channel => channel.Id == account.ExternalAccountId) != true)
             throw new InvalidOperationException("The selected YouTube channel changed. Reconnect YouTube before creating a playlist.");
     }
@@ -618,9 +636,13 @@ public class YouTubeService : IYouTubePlaylistClient
         {
             var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
             service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
-            cancellationToken.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (PlatformApiException ex)
+        {
+            throw new PlatformApiException("youtube_playlist_creation_rejected",
+                ex.Message, ex.StatusCode, ex.RetryAfter, ex);
+        }
         catch (Exception ex)
         {
             // ExecuteAsync has not started, so creation definitely did not happen.
@@ -630,6 +652,9 @@ public class YouTubeService : IYouTubePlaylistClient
                 innerException: ex);
         }
         using var ownedService = service;
+        if (cancellationToken.IsCancellationRequested)
+            throw new PlatformApiException("youtube_playlist_creation_rejected",
+                "YouTube playlist creation was cancelled before the request was sent.", 409);
         var playlist = new Google.Apis.YouTube.v3.Data.Playlist
         {
             Snippet = new PlaylistSnippet { Title = name },
@@ -654,22 +679,41 @@ public class YouTubeService : IYouTubePlaylistClient
     {
         var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
-        var seenTokens = new HashSet<string>(StringComparer.Ordinal);
-        string? pageToken = null;
-        do
-        {
-            var request = service.Playlists.List("id");
-            request.Mine = true;
-            request.MaxResults = 50;
-            request.PageToken = pageToken;
-            var response = await request.ExecuteAsync(cancellationToken);
-            if (response.Items?.Any(item => item.Id == playlistId) == true)
-                return;
-            pageToken = response.NextPageToken;
-            if (!string.IsNullOrEmpty(pageToken) && !seenTokens.Add(pageToken))
-                throw new InvalidOperationException("YouTube returned a repeated playlist page token.");
-        } while (!string.IsNullOrEmpty(pageToken));
-        throw new InvalidOperationException("The selected YouTube account does not own this playlist.");
+        await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
+    }
+
+    async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> IYouTubePlaylistClient.GetPlaylistWritePreflightAsync(
+        PlatformAccountContext accountContext, string playlistId, PlaylistRemoteSnapshot expected,
+        CancellationToken cancellationToken)
+    {
+        var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
+        using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
+        var before = await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
+        ValidateExpectedPlaylist(before, expected);
+        var items = await ReadWritableItemsAsync(service, playlistId, cancellationToken);
+        var after = await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
+        ValidateExpectedPlaylist(after, expected);
+        return items;
+    }
+
+    private static async Task<Google.Apis.YouTube.v3.Data.Playlist> ReadOwnedPlaylistAsync(
+        Google.Apis.YouTube.v3.YouTubeService service, ConnectedServiceAccount account, string playlistId,
+        CancellationToken cancellationToken)
+    {
+        var request = service.Playlists.List("snippet,contentDetails");
+        request.Id = playlistId;
+        var playlist = (await YouTubeApiErrors.ExecuteAsync(request, cancellationToken, playlistRequest: true)).Items?.SingleOrDefault();
+        if (playlist?.Id != playlistId) throw YouTubeApiErrors.Missing();
+        if (playlist.Snippet?.ChannelId != account.ExternalAccountId)
+            throw new PlatformApiException("destination_unavailable", "The selected YouTube account does not own this playlist.", 409);
+        return playlist;
+    }
+
+    private static void ValidateExpectedPlaylist(Google.Apis.YouTube.v3.Data.Playlist playlist, PlaylistRemoteSnapshot expected)
+    {
+        if (playlist.Snippet?.Title != expected.Name || playlist.ETag != expected.Revision
+            || playlist.ContentDetails?.ItemCount != expected.Tracks.Count)
+            throw PlaylistWritePreflight.RemoteChanged();
     }
 
     async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> IYouTubePlaylistClient.GetRawPlaylistItemsAsync(
@@ -677,19 +721,26 @@ public class YouTubeService : IYouTubePlaylistClient
     {
         var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken);
+        return await ReadWritableItemsAsync(service, playlistId, cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> ReadWritableItemsAsync(
+        Google.Apis.YouTube.v3.YouTubeService service, string playlistId, CancellationToken cancellationToken)
+    {
         var items = new List<YouTubeWritablePlaylistItem>();
         var seenTokens = new HashSet<string>(StringComparer.Ordinal);
         var seenItemIds = new HashSet<string>(StringComparer.Ordinal);
         string? pageToken = null;
         do
         {
+            if (seenTokens.Count >= 120)
+                throw IncompleteWriteSnapshot();
             var request = service.PlaylistItems.List("id,snippet,contentDetails,status");
             request.PlaylistId = playlistId;
             request.MaxResults = 50;
             request.PageToken = pageToken;
-            var response = await request.ExecuteAsync(cancellationToken);
-            var pageItems = response.Items
-                ?? throw new InvalidOperationException("YouTube returned a missing playlist page. No changes were made.");
+            var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken, playlistRequest: true);
+            var pageItems = response.Items ?? throw IncompleteWriteSnapshot();
             var videoIds = pageItems.Select(item => item?.ContentDetails?.VideoId ?? item?.Snippet?.ResourceId?.VideoId)
                 .Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id!)
                 .Distinct(StringComparer.Ordinal).ToArray();
@@ -699,8 +750,8 @@ public class YouTubeService : IYouTubePlaylistClient
                 var videosRequest = service.Videos.List("id,status");
                 videosRequest.Id = string.Join(',', videoIds);
                 videosRequest.MaxResults = videoIds.Length;
-                var videosResponse = await videosRequest.ExecuteAsync(cancellationToken);
-                foreach (var video in videosResponse.Items ?? [])
+                var videosResponse = await YouTubeApiErrors.ExecuteAsync(videosRequest, cancellationToken);
+                foreach (var video in videosResponse.Items ?? throw IncompleteWriteSnapshot())
                 {
                     if (!string.IsNullOrWhiteSpace(video.Id)
                         && video.Status?.PrivacyStatus is ("public" or "unlisted"))
@@ -709,29 +760,27 @@ public class YouTubeService : IYouTubePlaylistClient
             }
             foreach (var item in pageItems)
             {
-                if (item is null)
-                    throw new InvalidOperationException("YouTube returned a playlist item without details. No changes were made.");
-                if (string.IsNullOrWhiteSpace(item.Id))
-                    throw new InvalidOperationException("YouTube returned a playlist item without an ID. No changes were made.");
-                var snippet = item.Snippet;
-                if (!seenItemIds.Add(item.Id) || snippet is null || snippet.Position is null)
-                    throw new InvalidOperationException("YouTube returned an incomplete playlist snapshot. No changes were made.");
-                var videoId = item.ContentDetails?.VideoId ?? item.Snippet?.ResourceId?.VideoId;
+                if (string.IsNullOrWhiteSpace(item?.Id) || !seenItemIds.Add(item.Id) || item.Snippet?.Position != items.Count)
+                    throw IncompleteWriteSnapshot();
+                var videoId = item.ContentDetails?.VideoId ?? item.Snippet.ResourceId?.VideoId;
                 var isAvailable = !string.IsNullOrWhiteSpace(videoId)
                     && availableVideoIds.Contains(videoId)
                     && !string.Equals(item.Status?.PrivacyStatus, "private", StringComparison.OrdinalIgnoreCase);
                 items.Add(new YouTubeWritablePlaylistItem(
                     item.Id,
-                    videoId,
-                    snippet.Position,
+                    string.IsNullOrWhiteSpace(videoId) ? null : videoId,
+                    item.Snippet.Position,
                     isAvailable));
             }
             pageToken = response.NextPageToken;
             if (!string.IsNullOrEmpty(pageToken) && !seenTokens.Add(pageToken))
-                throw new InvalidOperationException("YouTube returned a repeated playlist item page token. No changes were made.");
+                throw IncompleteWriteSnapshot();
         } while (!string.IsNullOrEmpty(pageToken));
-        return items.OrderBy(item => item.Position ?? long.MaxValue).ToArray();
+        return items;
     }
+
+    private static PlatformApiException IncompleteWriteSnapshot() => new(
+        "youtube_playlist_incomplete_response", "YouTube returned an incomplete playlist snapshot. Retry synchronization.", 502);
 
     async Task<string> IYouTubePlaylistClient.InsertPlaylistItemAsync(
         PlatformAccountContext accountContext, string playlistId, string videoId, long position,
@@ -748,7 +797,7 @@ public class YouTubeService : IYouTubePlaylistClient
                 ResourceId = new ResourceId { Kind = "youtube#video", VideoId = videoId }
             }
         };
-        var inserted = await service.PlaylistItems.Insert(item, "snippet").ExecuteAsync(cancellationToken);
+        var inserted = await YouTubeApiErrors.ExecuteAsync(service.PlaylistItems.Insert(item, "snippet"), cancellationToken);
         return inserted.Id ?? throw new InvalidOperationException("YouTube inserted a playlist item without returning its ID.");
     }
 
@@ -770,7 +819,7 @@ public class YouTubeService : IYouTubePlaylistClient
                 ResourceId = new ResourceId { Kind = "youtube#video", VideoId = item.VideoId }
             }
         };
-        await service.PlaylistItems.Update(body, "snippet").ExecuteAsync(cancellationToken);
+        await YouTubeApiErrors.ExecuteAsync(service.PlaylistItems.Update(body, "snippet"), cancellationToken);
     }
 
     async Task IYouTubePlaylistClient.DeletePlaylistItemAsync(
@@ -778,7 +827,7 @@ public class YouTubeService : IYouTubePlaylistClient
     {
         var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
-        await service.PlaylistItems.Delete(itemId).ExecuteAsync(cancellationToken);
+        await YouTubeApiErrors.ExecuteAsync(service.PlaylistItems.Delete(itemId), cancellationToken);
     }
 
     /// <summary>
@@ -944,7 +993,7 @@ public class YouTubeService : IYouTubePlaylistClient
     /// </summary>
     public async Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId)
     {
-        return await _dbContext.ConnectedServiceAccounts
+        return await _dbContext.ConnectedServiceAccounts.AsNoTracking()
             .FirstOrDefaultAsync(a => a.UserId == userId && a.Service == ServiceName);
     }
 
@@ -1035,7 +1084,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var account = await RequireAccountAsync(accountContext, cancellationToken);
         var userId = accountContext.UserId;
 
-        using var youtubeService = await CreateYouTubeServiceAsync(account);
+        using var youtubeService = await CreateYouTubeServiceAsync(account, cancellationToken);
         var playlists = new List<YouTubePlaylistDto>();
         string? nextPageToken = null;
         const int maxPages = 20; // Limit to ~1000 playlists to prevent runaway requests
@@ -1054,7 +1103,7 @@ public class YouTubeService : IYouTubePlaylistClient
             request.MaxResults = 50;
             request.PageToken = nextPageToken;
 
-            var response = await request.ExecuteAsync(cancellationToken);
+            var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
 
             if (response.Items != null)
             {
@@ -1112,7 +1161,7 @@ public class YouTubeService : IYouTubePlaylistClient
         var account = await RequireAccountAsync(accountContext, cancellationToken);
         var userId = accountContext.UserId;
 
-        using var youtubeService = await CreateYouTubeServiceAsync(account);
+        using var youtubeService = await CreateYouTubeServiceAsync(account, cancellationToken);
         var items = new List<YouTubePlaylistItemDto>();
         string? nextPageToken = null;
         const int maxPages = 40; // Limit to ~2000 items to prevent runaway requests
@@ -1131,7 +1180,7 @@ public class YouTubeService : IYouTubePlaylistClient
             request.MaxResults = 50;
             request.PageToken = nextPageToken;
 
-            var response = await request.ExecuteAsync(cancellationToken);
+            var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken, playlistRequest: true);
 
             if (response.Items != null)
             {
@@ -1142,7 +1191,7 @@ public class YouTubeService : IYouTubePlaylistClient
                     .Distinct(StringComparer.Ordinal)
                     .ToList();
 
-                var availableVideos = await GetAvailableVideosAsync(youtubeService, videoIds);
+                var availableVideos = await GetAvailableVideosAsync(youtubeService, videoIds, cancellationToken);
 
                 foreach (var item in response.Items)
                 {
@@ -1224,7 +1273,7 @@ public class YouTubeService : IYouTubePlaylistClient
 
     private async Task<Dictionary<string, AvailableVideoMetadata>> GetAvailableVideosAsync(
         Google.Apis.YouTube.v3.YouTubeService youtubeService,
-        IReadOnlyCollection<string> videoIds)
+        IReadOnlyCollection<string> videoIds, CancellationToken cancellationToken)
     {
         if (videoIds.Count == 0)
         {
@@ -1235,7 +1284,7 @@ public class YouTubeService : IYouTubePlaylistClient
         request.Id = string.Join(",", videoIds);
         request.MaxResults = videoIds.Count;
 
-        var response = await request.ExecuteAsync();
+        var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
         var availableVideos = new Dictionary<string, AvailableVideoMetadata>(StringComparer.Ordinal);
 
         if (response.Items == null)
@@ -1278,17 +1327,32 @@ public class YouTubeService : IYouTubePlaylistClient
         ConnectedServiceAccount account, CancellationToken cancellationToken = default,
         bool disableAutomaticRetries = false, bool allowCredentialReload = true)
     {
+        if (_cachedAccessToken is { } cached && (cached.Account != AccessTokenAccount.From(account)
+            || account.ConnectionState != "connected"))
+            _cachedAccessToken = null;
         ProviderReconnectState.RequireUsable(account);
         var expectedExternalId = account.ExternalAccountId;
         try
         {
             return await CreateAuthorizedServiceAsync(account, cancellationToken, disableAutomaticRetries, allowCredentialReload);
         }
-        catch (TokenResponseException ex) when (ex.Error?.Error is "temporarily_unavailable" or "server_error"
-            || ex.StatusCode is System.Net.HttpStatusCode.TooManyRequests || (int?)ex.StatusCode >= 500)
+        catch (TokenResponseException ex) when (ex.StatusCode is System.Net.HttpStatusCode.TooManyRequests)
         {
-            throw new PlatformApiException("youtube_unavailable", "YouTube is temporarily unavailable. Retry the sync.",
-                ex.StatusCode is System.Net.HttpStatusCode.TooManyRequests ? 429 : 503, innerException: ex);
+            throw new PlatformApiException("youtube_rate_limited", "YouTube is limiting authentication requests. Retry synchronization later.",
+                429, TimeSpan.FromMinutes(1), ex);
+        }
+        catch (TokenResponseException ex) when (ex.Error?.Error is "temporarily_unavailable" or "server_error"
+            || (int?)ex.StatusCode is 408 or >= 500)
+        {
+            throw YouTubeApiErrors.Unavailable(ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw YouTubeApiErrors.Unavailable(ex);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && ex is TaskCanceledException)
+        {
+            throw YouTubeApiErrors.Unavailable(ex);
         }
         catch (TokenResponseException ex) when (ex.Error?.Error == "invalid_grant")
         {
@@ -1308,8 +1372,9 @@ public class YouTubeService : IYouTubePlaylistClient
     {
         if (_serviceFactory is not null) return await _serviceFactory(account, cancellationToken);
         if (string.IsNullOrEmpty(account.EncryptedRefreshToken)
-            || account.RefreshTokenExpiresAt <= DateTime.UtcNow)
+            || account.RefreshTokenExpiresAt <= _timeProvider.GetUtcNow().UtcDateTime)
         {
+            _cachedAccessToken = null;
             var expectedExternalId = account.ExternalAccountId;
             if (await ProviderReconnectState.MarkAsync(_dbContext, account, "refresh_token_missing", cancellationToken))
                 throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.");
@@ -1320,51 +1385,66 @@ public class YouTubeService : IYouTubePlaylistClient
                 throw new PlatformApiException("youtube_credentials_changed", "YouTube credentials changed. Retry the sync.", 503);
             return await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries, allowCredentialReload: false);
         }
-        var clientId = _configuration["YouTube:ClientId"]
-            ?? throw new InvalidOperationException("YouTube:ClientId is not configured");
-        var clientSecret = _configuration["YouTube:ClientSecret"]
-            ?? throw new InvalidOperationException("YouTube:ClientSecret is not configured");
-
-        var refreshToken = _tokenEncryption.Decrypt(account.EncryptedRefreshToken);
-
-        using var flow = new GoogleAuthorizationCodeFlow(new GoogleAuthorizationCodeFlow.Initializer
+        var accessToken = await GetAccessTokenAsync(account, cancellationToken);
+        var initializer = new BaseClientService.Initializer
         {
-            ClientSecrets = new ClientSecrets { ClientId = clientId, ClientSecret = clientSecret }
-        });
-
-        var token = new TokenResponse
-        {
-            RefreshToken = refreshToken
-        };
-
-        var credential = new UserCredential(flow, account.UserId.ToString(), token);
-
-        // Refresh the access token
-        if (await credential.RefreshTokenAsync(cancellationToken))
-        {
-            _logger.LogDebug("Successfully refreshed YouTube access token for user {UserId}", account.UserId);
-        }
-
-        flow.HttpClient.MessageHandler.AddUnsuccessfulResponseHandler(new RefreshRejectionHandler(
-            ct => ProviderReconnectState.MarkAsync(_dbContext, account, "refresh_token_invalid", ct)));
-        var service = new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
-        {
-            HttpClientInitializer = credential,
+            HttpClientInitializer = GoogleCredential.FromAccessToken(accessToken.Value),
             ApplicationName = "Cantaro",
             // An insert can succeed before its response is lost. The next job attempt
             // rereads the playlist; an SDK retry here could create a duplicate video.
             DefaultExponentialBackOffPolicy = disableAutomaticRetries
                 ? Google.Apis.Http.ExponentialBackOffPolicy.None
                 : Google.Apis.Http.ExponentialBackOffPolicy.UnsuccessfulResponse503
-        });
-        // Access is freshly refreshed above and refreshed by the interceptor on expiry.
-        // A rejected request must not replay a mutation through the SDK 401 handler.
-        if (credential is Google.Apis.Http.IHttpUnsuccessfulResponseHandler handler)
-            service.HttpClient.MessageHandler.RemoveUnsuccessfulResponseHandler(handler);
+        };
+        if (_httpClientFactory is not null) initializer.HttpClientFactory = _httpClientFactory;
+        var service = new Google.Apis.YouTube.v3.YouTubeService(initializer);
         service.HttpClient.MessageHandler.AddUnsuccessfulResponseHandler(new AccessRejectionHandler(
-            ct => ProviderReconnectState.MarkOrAlreadyRequiredAsync(_dbContext, account, "access_token_rejected", ct)));
+            ct =>
+            {
+                if (ReferenceEquals(_cachedAccessToken, accessToken)) _cachedAccessToken = null;
+                return ProviderReconnectState.MarkOrAlreadyRequiredAsync(_dbContext, account, "access_token_rejected", ct);
+            }));
         return service;
     }
+
+    private async Task<CachedAccessToken> GetAccessTokenAsync(ConnectedServiceAccount account, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var now = _timeProvider.GetUtcNow();
+        var identity = AccessTokenAccount.From(account);
+        if (_cachedAccessToken is { } cached && cached.Account == identity && cached.ExpiresAt > now.AddMinutes(1))
+            return cached;
+
+        _cachedAccessToken = null;
+        var initializer = new GoogleAuthorizationCodeFlow.Initializer
+        {
+            ClientSecrets = new ClientSecrets
+            {
+                ClientId = _configuration["YouTube:ClientId"]
+                    ?? throw new InvalidOperationException("YouTube:ClientId is not configured"),
+                ClientSecret = _configuration["YouTube:ClientSecret"]
+                    ?? throw new InvalidOperationException("YouTube:ClientSecret is not configured")
+            }
+        };
+        if (_httpClientFactory is not null) initializer.HttpClientFactory = _httpClientFactory;
+        using var flow = new GoogleAuthorizationCodeFlow(initializer);
+        var token = await flow.RefreshTokenAsync(account.Id.ToString(CultureInfo.InvariantCulture),
+            _tokenEncryption.Decrypt(account.EncryptedRefreshToken!), cancellationToken);
+        if (string.IsNullOrWhiteSpace(token.AccessToken))
+            throw new PlatformApiException("youtube_unavailable", "YouTube did not return an access token. Retry synchronization later.", 503);
+
+        var expiresAt = now.AddSeconds(Math.Clamp(token.ExpiresInSeconds ?? 0, 0, 3600));
+        return _cachedAccessToken = new(identity, token.AccessToken, expiresAt);
+    }
+
+    private sealed record CachedAccessToken(AccessTokenAccount Account, string Value, DateTimeOffset ExpiresAt);
+
+    private readonly record struct AccessTokenAccount(int UserId, int AccountId, string ExternalAccountId, long Version)
+    {
+        public static AccessTokenAccount From(ConnectedServiceAccount account)
+            => new(account.UserId, account.Id, account.ExternalAccountId, account.TokenVersion);
+    }
+
     internal sealed class AccessRejectionHandler(Func<CancellationToken, Task<bool>> markRejected)
         : Google.Apis.Http.IHttpUnsuccessfulResponseHandler
     {
@@ -1378,24 +1458,4 @@ public class YouTubeService : IYouTubePlaylistClient
         }
     }
 
-    private sealed class RefreshRejectionHandler(Func<CancellationToken, Task<bool>> markRejected)
-        : Google.Apis.Http.IHttpUnsuccessfulResponseHandler
-    {
-        public async Task<bool> HandleResponseAsync(Google.Apis.Http.HandleUnsuccessfulResponseArgs args)
-        {
-            if (args.Response.StatusCode != System.Net.HttpStatusCode.BadRequest) return false;
-            var body = await args.Response.Content.ReadAsStringAsync(args.CancellationToken);
-            try
-            {
-                using var json = System.Text.Json.JsonDocument.Parse(body);
-                if (json.RootElement.TryGetProperty("error", out var error)
-                    && error.ValueKind == System.Text.Json.JsonValueKind.String
-                    && error.GetString() == "invalid_grant"
-                    && await markRejected(args.CancellationToken))
-                    throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.");
-            }
-            catch (System.Text.Json.JsonException) { }
-            return false;
-        }
-    }
 }

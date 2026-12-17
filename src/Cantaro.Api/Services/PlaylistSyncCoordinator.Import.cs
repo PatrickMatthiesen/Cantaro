@@ -14,14 +14,25 @@ public sealed partial class PlaylistSyncCoordinator
             throw new PlatformApiException("account_changed", "The connected platform account changed.", 409);
         ProviderReconnectState.RequireUsable(connected);
         var pinned = account with { ExpectedExternalAccountId = connected.ExternalAccountId };
-        var existing = await db.ServicePlaylistMappings.SingleOrDefaultAsync(link => link.Service == service
+        var existing = await db.ServicePlaylistMappings.AsNoTracking().SingleOrDefaultAsync(link => link.Service == service
             && link.ServicePlaylistId == remoteId && link.UserId == account.UserId && link.ExternalAccountId == connected.ExternalAccountId
             && link.State != "unlinked", ct);
         if (existing is not null)
         {
-            if (existing.State is "unlinked" or "missing")
-                throw new PlatformApiException("link_removed", "This playlist was previously unlinked. Attach it explicitly to resume syncing.", 409);
-            await QueueAsync(account.UserId, existing.PlaylistId, service, ct);
+            await WithLeaseAsync(account.UserId, existing.PlaylistId, async (playlist, token) =>
+            {
+                var link = await db.ServicePlaylistMappings.SingleOrDefaultAsync(item => item.Id == existing.Id
+                    && item.ConnectedServiceAccountId == connected.Id && item.ExternalAccountId == connected.ExternalAccountId
+                    && item.ServicePlaylistId == remoteId, token);
+                if (link is null || link.State is "unlinked" or "missing")
+                    throw new PlatformApiException("link_removed",
+                        "This playlist link is no longer available. Attach it explicitly to resume syncing.", 409);
+                if (link.State != "active")
+                    throw new PlatformApiException("playlist_link_unavailable",
+                        "Review this platform link before syncing it.", 409);
+                await RequireAccountAsync(playlist, link, token);
+                await QueueAsync(account.UserId, playlist.Id, service, token);
+            }, ct);
             return existing.PlaylistId;
         }
 
@@ -31,6 +42,7 @@ public sealed partial class PlaylistSyncCoordinator
 
         var snapshot = await Provider(service).ReadAsync(pinned, remoteId, ct);
         RequireComplete(snapshot);
+        var incoming = KnownTracks(snapshot, service).Select(item => PlaylistSyncItem.From(item, service)).ToList();
         var now = clock.GetUtcNow();
         var playlist = new Playlist
         {
@@ -42,7 +54,7 @@ public sealed partial class PlaylistSyncCoordinator
             Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = account.UserId,
             ConnectedServiceAccountId = connected.Id, ExternalAccountId = connected.ExternalAccountId,
             Service = service, ServicePlaylistId = remoteId, SyncMode = "bidirectional", State = "active",
-            BaselineName = snapshot.Name, BaselineJson = new PlaylistSyncBaseline(KnownTracks(snapshot).Select(item => PlaylistSyncItem.From(item, service)).ToList(), snapshot.Revision).Serialize(),
+            BaselineName = snapshot.Name, BaselineJson = new PlaylistSyncBaseline(incoming, snapshot.Revision).Serialize(),
             LastSyncedAt = now, LastSyncStatus = "success"
         };
         await PersistAtomicallyAsync(async () =>
@@ -50,7 +62,7 @@ public sealed partial class PlaylistSyncCoordinator
             db.Playlists.Add(playlist);
             db.ServicePlaylistMappings.Add(mapping);
             await db.SaveChangesAsync(ct);
-            await SaveItemsAsync(playlist, KnownTracks(snapshot).Select(item => PlaylistSyncItem.From(item, service)).ToList(), ct);
+            await SaveItemsAsync(playlist, incoming, ct);
             await db.SaveChangesAsync(ct);
         }, ct);
         return playlist.Id;
@@ -83,29 +95,24 @@ public sealed partial class PlaylistSyncCoordinator
             if (connected is null) throw new PlatformApiException("account_not_connected", "Connect this platform before creating its playlist.", 409);
             ProviderReconnectState.RequireUsable(connected);
             var current = await db.ServicePlaylistMappings.FirstOrDefaultAsync(link =>
-                link.PlaylistId == playlistId && link.Service == service && link.State != "unlinked", token);
+                link.PlaylistId == playlistId && link.Service == service && link.State != "unlinked"
+                && link.ConnectedServiceAccountId == connected.Id
+                && (link.ExternalAccountId == connected.ExternalAccountId || link.ExternalAccountId == ""), token);
             if (current?.State == "active")
             {
                 await QueueAsync(userId, playlistId, service, token);
                 return;
             }
-            if (current?.State is "creating" or "creation_uncertain")
+            if (current is not null && !IsUnwrittenCreation(current))
                 throw new PlatformApiException("playlist_creation_unavailable",
-                    current.LastError ?? "Check whether the platform created this playlist before trying again.", 409);
+                    current.LastError ?? "Review the existing platform link before creating a new copy.", 409);
+            if (current is not null) RequireNoLinkBackoff([current]);
             await validateBeforeCreate(token);
-            var tombstones = await db.ServicePlaylistMappings.Where(link => link.PlaylistId == playlistId && link.Service == service
-                && link.ExternalAccountId == connected.ExternalAccountId && (link.State == "unlinked" || link.State == "creation_failed")).ToListAsync(token);
-            foreach (var tombstone in tombstones)
+            if (current is not null)
             {
-                if (IsUnwrittenCreation(tombstone))
-                {
-                    db.ServicePlaylistMappings.Remove(tombstone);
-                    continue;
-                }
-                tombstone.State = "unlinked";
-                tombstone.NextAttemptAt = null;
+                db.ServicePlaylistMappings.Remove(current);
+                await db.SaveChangesAsync(token);
             }
-            await db.SaveChangesAsync(token);
             var reads = new List<LinkRead>();
             await CreateMissingLinksAsync(playlist, reads, token, service,
                 skipDuplicateNameCheck: reviewedCreate, ignoreUnlinked: true,
@@ -113,7 +120,9 @@ public sealed partial class PlaylistSyncCoordinator
             if (reads.Count == 0)
             {
                 var existing = await db.ServicePlaylistMappings.FirstOrDefaultAsync(link => link.PlaylistId == playlistId
-                    && link.Service == service && link.State != "unlinked", token);
+                    && link.Service == service && link.State != "unlinked"
+                    && link.ConnectedServiceAccountId == connected.Id && link.ExternalAccountId == connected.ExternalAccountId, token);
+                if (existing is { State: "creation_failed" or "active" }) RequireNoLinkBackoff([existing]);
                 throw new PlatformApiException("playlist_creation_unavailable", existing?.LastError
                     ?? "The platform playlist could not be created. Check the connection or attach an existing playlist.", 409);
             }

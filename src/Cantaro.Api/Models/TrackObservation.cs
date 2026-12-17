@@ -78,6 +78,8 @@ public class TrackObservation
     /// </summary>
     public string? ResolutionNotes { get; set; }
 
+    public string? MatchProvenanceJson { get; set; }
+
     /// <summary>
     /// Candidate accepted during review, if any.
     /// </summary>

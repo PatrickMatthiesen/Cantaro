@@ -110,6 +110,7 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
 
         Assert.Equal("success", scenario.Mapping("youtube").LastSyncStatus);
         Assert.Equal("rate_limited", scenario.Mapping("spotify").LastSyncStatus);
+        Assert.Equal(scenario.Mapping("spotify").NextAttemptAt, scenario.Playlist.NextSyncAt);
         Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
     }
 
@@ -303,6 +304,65 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
                 .Select(item => item.ExternalId).ToArray());
     }
 
+    [Fact]
+    public async Task SpotifyMatching_SkipsYouTubeReferencesWithoutLookupInput()
+    {
+        await using var scenario = await Scenario.CreateAsync([]);
+        var videoIds = Enumerable.Range(0, 26).Select(index => $"video-{index}").ToArray();
+        foreach (var (videoId, position) in videoIds.Select((videoId, position) => (videoId, position)))
+        {
+            var observation = new TrackObservation
+            {
+                Id = Guid.NewGuid(),
+                OwnerUserId = scenario.Playlist.UserId,
+                SourceType = "youtube",
+                ExternalId = videoId,
+                InputKind = ObservationInputKind.Reference,
+                MatchStatus = TrackMatchingStatuses.Pending
+            };
+            scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+            {
+                Id = Guid.NewGuid(),
+                OwnerUserId = scenario.Playlist.UserId,
+                PlaylistId = scenario.Playlist.Id,
+                TrackObservation = observation,
+                TrackObservationId = observation.Id,
+                Position = position
+            });
+        }
+
+        var trackId = scenario.TrackId("A");
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(),
+            OwnerUserId = scenario.Playlist.UserId,
+            PlaylistId = scenario.Playlist.Id,
+            TrackId = trackId,
+            Position = videoIds.Length
+        });
+        scenario.Link("spotify", []);
+        var spotify = scenario.Provider("spotify");
+        var lookups = new List<Guid?>();
+        spotify.OnResolve = (entry, _) =>
+        {
+            lookups.Add(entry.TrackId);
+            return Task.FromResult(entry.TrackId == trackId ? "A" : null);
+        };
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal(trackId, Assert.Single(lookups));
+        var membership = await scenario.CanonicalIdsAsync();
+        Assert.Equal([.. videoIds, "A"], membership);
+        var link = scenario.Mapping("spotify");
+        Assert.Equal(videoIds.Length, link.UnresolvedCount);
+        Assert.Equal("partial", link.LastSyncStatus);
+        Assert.Equal(1, scenario.Writer("spotify").ReconcileCount);
+        Assert.Equal("A", Assert.Single(spotify.Items));
+        Assert.Equal("A", Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items).ExternalId);
+    }
+
     [Theory]
     [InlineData("rate_limited")]
     [InlineData("quota_limited")]
@@ -441,6 +501,127 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(1, scenario.Writer("youtube").ReconcileCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnavailableVideo_KeepsAcknowledgedOccurrenceWhileOtherChangesSync(bool hasCanonicalTrack)
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
+        var added = scenario.AddTrack("D");
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry { Id = Guid.NewGuid(), OwnerUserId = 42,
+            PlaylistId = scenario.Playlist.Id, TrackId = added, Position = 3 });
+        scenario.Link("youtube", ["A", "B", "C"]);
+        scenario.Link("spotify", ["A", "B", "C"]);
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        var entry = await scenario.Db.PlaylistEntries.SingleAsync(item => item.TrackId == scenario.TrackId("B"));
+        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+        var acknowledged = baseline.Items[1] with { DestinationBinding = PlaylistDestinationBinding.From(link, entry) };
+        baseline.Items[1] = acknowledged;
+        link.BaselineJson = baseline.Serialize();
+        var observation = new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42, SourceType = "youtube",
+            ExternalId = "B", InputKind = ObservationInputKind.Private, Title = "Current source",
+            TrackId = hasCanonicalTrack ? scenario.TrackId("C") : null, MatchStatus = TrackMatchingStatuses.Pending };
+        scenario.Db.TrackObservations.Add(observation);
+        youtube.UnavailableIdentities["B"] = (observation.TrackId, observation.Id);
+        youtube.Items = ["A", "B"];
+        youtube.Unavailable.Add("B");
+        var lookups = new List<Guid>();
+        youtube.OnResolve = (item, _) =>
+        {
+            lookups.Add(item.Id);
+            return Task.FromResult<string?>(item.Id == entry.Id ? "C" : null);
+        };
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(["A", "B", "D"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "B", "D"], scenario.Provider("spotify").Items);
+        Assert.Equal(["A", "D"], scenario.Writer("youtube").Requested);
+        Assert.Single(youtube.Items, id => id == "B");
+        Assert.DoesNotContain(entry.Id, lookups);
+        Assert.False(PlaylistMatchingProgress.Read(link.MatchingProgressJson).ContainsKey(entry.Id));
+        Assert.False(await scenario.Db.PlaylistExportAttempts.AnyAsync(attempt =>
+            attempt.Service == "youtube" && attempt.ExternalTrackId == "B"));
+        Assert.Equal(acknowledged, Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items,
+            item => item.ExternalId == "B"));
+        Assert.Equal("success", link.LastSyncStatus);
+
+        youtube.Items = ["A", "B", "D"];
+        youtube.Unavailable.Clear();
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(["A", "B", "D"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(entry.Id, (await scenario.Db.PlaylistEntries.SingleAsync(item => item.TrackId == scenario.TrackId("B"))).Id);
+        Assert.Equal(["A", "B", "D"], youtube.Items);
+        Assert.Equal(1, scenario.Writer("youtube").ReconcileCount);
+
+        youtube.Items.Remove("B");
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(["A", "D"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "D"], scenario.Provider("spotify").Items);
+    }
+
+    [Fact]
+    public async Task UnavailableVideo_SkipsManualResolutionWhenTheBoundEntryChangesIdentity()
+    {
+        await using var scenario = await Scenario.CreateAsync(["B"]);
+        scenario.Link("youtube", ["B"]);
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        var entry = await scenario.Db.PlaylistEntries.Include(item => item.Track).SingleAsync();
+        var acknowledged = youtube.SyncItem("B") with { DestinationBinding = PlaylistDestinationBinding.From(link, entry) };
+        link.BaselineJson = new PlaylistSyncBaseline([acknowledged]).Serialize();
+        entry.TrackId = scenario.TrackId("C");
+        await scenario.SaveAsync();
+        var manual = PlaylistMatchingProgress.Create(link, entry, "C", manualConfirmation: true);
+        link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(new() { [entry.Id] = manual });
+        youtube.Unavailable.Add("B");
+        youtube.OnResolve = (_, _) => throw new InvalidOperationException("The unavailable entry was resolved.");
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(["C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["B"], youtube.Items);
+        Assert.Equal(acknowledged, Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items));
+        Assert.Equal(manual, PlaylistMatchingProgress.Read(link.MatchingProgressJson)[entry.Id]);
+        Assert.Empty(await scenario.Db.PlaylistExportAttempts.ToListAsync());
+        Assert.Equal("success", link.LastSyncStatus);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OpaqueUnavailableVideo_DefersInferredRemovalWithoutBlockingAdditions(bool hasReportedTrack)
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B"]);
+        scenario.Link("youtube", ["A", "B"]);
+        scenario.Link("spotify", ["A", "B"]);
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["A", "!unavailable:hidden", "C"];
+        youtube.Unavailable.Add("!unavailable:hidden");
+        if (hasReportedTrack) youtube.UnavailableIdentities["!unavailable:hidden"] = (scenario.TrackId("C"), null);
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(["A", "C", "B"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "C", "B"], scenario.Provider("spotify").Items);
+        Assert.Equal(["A", "!unavailable:hidden", "C"], youtube.Items);
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+
+        youtube.Items = ["A", "C"];
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(["A", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "C"], scenario.Provider("spotify").Items);
+    }
+
     [Fact]
     public async Task RemovingKnownUnavailableTrackElsewhere_DoesNotRestoreItOnNextSync()
     {
@@ -458,6 +639,130 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(["A"], scenario.Provider("spotify").Items);
         Assert.Contains("B", scenario.Provider("youtube").Items);
         Assert.Equal("success", scenario.Mapping("youtube").LastSyncStatus);
+    }
+
+    [Fact]
+    public async Task MarkedNotMusic_KeepsObservedOccurrenceAndSkipsOutboundMatching()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        var excluded = new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
+            InputKind = ObservationInputKind.Private, SourceType = "youtube", ExternalId = "clip",
+            Title = "Non-music item", MatchStatus = TrackMatchingStatuses.NotMusic };
+        scenario.Provider("youtube").Observations.Add("clip", excluded.Id);
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry { Id = Guid.NewGuid(), PlaylistId = scenario.Playlist.Id,
+            OwnerUserId = 42, Position = 1, TrackObservationId = excluded.Id, TrackObservation = excluded });
+        scenario.Link("youtube", ["clip"]);
+        scenario.Link("spotify", ["A"]);
+        scenario.Provider("spotify").OnResolve = (_, _) => throw new InvalidOperationException("No search expected.");
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(["A", "clip"], scenario.Provider("youtube").Items);
+        Assert.Equal(["A"], scenario.Provider("spotify").Items);
+        Assert.False(await scenario.Db.PlaylistExportAttempts.AnyAsync(attempt => attempt.ExternalTrackId == "clip"));
+        Assert.Equal("success", scenario.Mapping("spotify").LastSyncStatus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedCheckpoint_DoesNotAuthorizeAnExport(bool alreadyPresent)
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("spotify", alreadyPresent ? ["A"] : []);
+        await scenario.CheckpointMatchAsync("spotify", "A");
+        scenario.Db.TrackObservations.Add(new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
+            SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
+        await scenario.SaveAsync();
+        var searches = 0;
+        var provider = scenario.Provider("spotify");
+        provider.OnResolve = (_, _) =>
+        {
+            searches++;
+            throw new PlatformApiException("no_match", "No match", 404);
+        };
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal(alreadyPresent ? ["A"] : Array.Empty<string>(), provider.Items);
+        Assert.Equal(alreadyPresent ? 0 : 1, searches);
+        Assert.Equal(alreadyPresent ? "success" : "partial", scenario.Mapping("spotify").LastSyncStatus);
+        Assert.Null(scenario.Mapping("spotify").MatchingProgressJson);
+        Assert.Equal(0, scenario.Writer("spotify").ReconcileCount);
+        Assert.Empty(await scenario.Db.PlaylistExportAttempts.ToListAsync());
+    }
+
+    [Fact]
+    public async Task DestinationRejectedDuringFinalRead_AbortsBeforeExport()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("spotify", []);
+        await scenario.CheckpointMatchAsync("spotify", "A");
+        scenario.Db.TrackObservations.AddRange(
+            new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 43,
+                SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic },
+            new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
+                SourceType = "youtube", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
+        await scenario.SaveAsync();
+        var provider = scenario.Provider("spotify");
+        provider.OnResolve = (_, _) => throw new InvalidOperationException("No search expected.");
+        provider.AfterRead = count =>
+        {
+            if (count != 2) return;
+            scenario.Db.TrackObservations.Add(new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
+                SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
+            scenario.Db.SaveChanges();
+        };
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal(2, provider.ReadCount);
+        Assert.Empty(provider.Items);
+        Assert.Equal(0, scenario.Writer("spotify").ReconcileCount);
+        var link = scenario.Mapping("spotify");
+        Assert.Equal("error", link.LastSyncStatus);
+        Assert.NotNull(link.NextAttemptAt);
+        Assert.Null(link.PendingWriteJson);
+        Assert.Empty(await scenario.Db.PlaylistExportAttempts.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task PrivateObservationCheckpoint_RevalidatesCandidateAndKeepsManualMatch(
+        bool manual, bool currentCandidate)
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("spotify", []);
+        var entry = await scenario.Db.PlaylistEntries.SingleAsync();
+        var observation = new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
+            InputKind = ObservationInputKind.Private, SourceType = "youtube", ExternalId = "video",
+            Title = "Song", Artist = "Artist", DurationSeconds = 180, TrackId = entry.TrackId,
+            MatchStatus = TrackMatchingStatuses.Matched };
+        var catalog = new ProviderCatalogItem { Id = Guid.NewGuid(), SourceType = "spotify", ExternalId = "A",
+            TrackId = entry.TrackId, FactsJson = "{}", Revision = 2 };
+        CatalogFixture.Verify(catalog, new ProviderCatalogFacts { Title = "Song", Artist = "Artist", DurationSeconds = 180 });
+        var candidate = new TrackResolutionCandidate { Id = Guid.NewGuid(), TrackObservationId = observation.Id,
+            CandidateSource = "spotify", ExternalId = "A", ProviderCatalogItem = catalog,
+            ProviderCatalogRevision = currentCandidate ? catalog.Revision : catalog.Revision - 1, IsAccepted = true };
+        observation.AcceptedCandidateId = candidate.Id;
+        ObservationInput.RecordMatch(observation, new(manual ? ObservationMatchKind.Manual : ObservationMatchKind.Candidate));
+        entry.TrackObservation = observation;
+        scenario.Db.TrackResolutionCandidates.Add(candidate);
+        await scenario.SaveAsync();
+        await scenario.CheckpointMatchAsync("spotify", "A");
+        var provider = scenario.Provider("spotify");
+        provider.OnResolve = (_, _) => throw new InvalidOperationException("No search expected.");
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        var shouldExport = manual || currentCandidate;
+        Assert.Equal("success", scenario.Mapping("spotify").LastSyncStatus);
+        Assert.Equal(shouldExport ? ["A"] : Array.Empty<string>(), provider.Items);
+        Assert.Equal(shouldExport ? 1 : 0, scenario.Writer("spotify").ReconcileCount);
+        Assert.Equal(shouldExport, await scenario.Db.PlaylistExportAttempts.AnyAsync());
     }
 
     [Fact]
@@ -492,6 +797,8 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(["A", "C"], await scenario.CanonicalIdsAsync());
         Assert.Equal(["A"], scenario.Provider("spotify").Items);
         Assert.Equal(0, scenario.Writer("spotify").ReconcileCount);
+        Assert.NotNull(scenario.Mapping("youtube").NextAttemptAt);
+        Assert.Equal(scenario.Mapping("youtube").NextAttemptAt, scenario.Playlist.NextSyncAt);
     }
 
     [Fact]
@@ -549,6 +856,45 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Fact]
+    public async Task NameChangedDuringTrackWrite_RemainsProposedAcrossSyncs()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B"]);
+        scenario.Link("youtube", ["A"]);
+        var link = scenario.Mapping("youtube");
+        link.DesiredName = "Approved name";
+        var provider = scenario.Provider("youtube");
+        scenario.Writer("youtube").OnReconcile = () => provider.Name = "Later external edit";
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal("Road songs", link.BaselineName);
+        Assert.Equal("Later external edit", link.PendingName);
+        Assert.Null(link.DesiredName);
+        Assert.Null(link.PendingWriteJson);
+        Assert.Equal(0, provider.RenameCount);
+    }
+
+    [Fact]
+    public async Task FailedRenameWithoutTrackChanges_DoesNotLeaveTrackWriteIntent()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("youtube", ["A"]);
+        var link = scenario.Mapping("youtube");
+        link.DesiredName = "Approved name";
+        scenario.Provider("youtube").RenameFailure = new PlatformApiException("provider_unavailable", "Rename unavailable.", 503);
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal("error", link.LastSyncStatus);
+        Assert.Null(link.PendingWriteJson);
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        Assert.Equal("Road songs", scenario.Provider("youtube").ExpectedName);
+    }
+
+    [Fact]
     public async Task RemoteDriftBeforeWrite_AbortsMutationAndQueuesRetry()
     {
         await using var scenario = await Scenario.CreateAsync(["A", "C"]);
@@ -582,6 +928,31 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(2, await scenario.Db.ServicePlaylistMappings.CountAsync());
         Assert.All(await scenario.Db.ServicePlaylistMappings.ToListAsync(),
             mapping => Assert.Equal(scenario.Playlist.Id, mapping.PlaylistId));
+    }
+
+    [Theory]
+    [InlineData(true, true, 0)]
+    [InlineData(false, false, 0)]
+    [InlineData(false, true, 1)]
+    public async Task AutomaticCreationRetriesOnlyDueUnwrittenFailures(bool hasReceipt, bool retryDue, int creates)
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("spotify", []);
+        var link = scenario.Mapping("spotify");
+        link.State = "creation_failed";
+        link.LastSyncStatus = "error";
+        link.NextAttemptAt = retryDue ? DateTimeOffset.UtcNow.AddMinutes(-1) : null;
+        if (!hasReceipt)
+        {
+            link.ServicePlaylistId = $"pending:{Guid.NewGuid():N}";
+            link.BaselineJson = null;
+        }
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, null, default);
+
+        Assert.Equal(creates, scenario.Writer("spotify").CreateCount);
+        if (creates == 0) Assert.Equal("creation_failed", scenario.Mapping("spotify").State);
     }
 
     [Fact]
@@ -633,6 +1004,35 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Theory]
+    [InlineData("cantaro", "C,A,B")]
+    [InlineData("platform", "B,A,C")]
+    public async Task OrderConflict_AcknowledgesMembershipWithoutRestoringLaterRemoval(string use, string expected)
+    {
+        await using var scenario = await Scenario.CreateAsync(["C", "A", "B"]);
+        scenario.AddTrack("D");
+        scenario.Link("spotify", ["A", "B", "C"]);
+        scenario.Link("youtube", ["C", "A", "B", "D"]);
+        var spotify = scenario.Provider("spotify");
+        spotify.Items = ["B", "A", "C", "D"];
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        var link = scenario.Mapping("spotify");
+        Assert.Contains("D", await scenario.CanonicalIdsAsync());
+        Assert.Equal("order_conflict", link.LastSyncStatus);
+        Assert.Contains(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items, item => item.ExternalId == "D");
+
+        scenario.Provider("youtube").Items = ["C", "A", "B"];
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        Assert.Equal("order_conflict", link.LastSyncStatus);
+        Assert.DoesNotContain("D", await scenario.CanonicalIdsAsync());
+
+        await scenario.Coordinator.ResolveOrderAsync(42, scenario.Playlist.Id, link.Id, use, default);
+        Assert.Equal(expected.Split(','), await scenario.CanonicalIdsAsync());
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]
     public async Task Scheduler_GlobalDisableStopsDueWorkButAutomaticDisableAllowsLinkRetry(
@@ -668,7 +1068,33 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Fact]
-    public async Task RetryAfterPartialWrite_DoesNotImportTemporaryRemoteRemoval()
+    public async Task RetryAfterRecognizablePartialDeletion_ResumesWithoutLosingRetainedTracks()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "C"]);
+        scenario.AddTrack("D");
+        scenario.Link("youtube", ["A", "B", "D"]);
+        var provider = scenario.Provider("youtube");
+        var writer = scenario.Writer("youtube");
+        writer.FailAfterRemoving = "B";
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", CancellationToken.None);
+        Assert.Equal(["A", "D"], provider.Items);
+        Assert.Equal(["A", "C"], await scenario.CanonicalIdsAsync());
+        Assert.NotNull(PlaylistSyncBaseline.Parse(scenario.Mapping("youtube").PendingWriteJson)!.TrackWrite);
+
+        writer.FailAfterRemoving = null;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", CancellationToken.None);
+
+        Assert.Equal(["A", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "C"], provider.Items);
+        Assert.Null(scenario.Mapping("youtube").PendingWriteJson);
+    }
+
+    [Theory]
+    [InlineData("A")]
+    [InlineData("C,B,A")]
+    public async Task RetryAfterUnverifiedWrite_DoesNotOverwriteAmbiguousDeletionOrReorder(string actual)
     {
         await using var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
         scenario.Link("youtube", ["A", "B"]);
@@ -677,15 +1103,139 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         writer.FailAfterRemoving = "B";
         await scenario.SaveAsync();
 
-        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", CancellationToken.None);
-        Assert.Equal(["A"], provider.Items);
-        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
-
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        provider.Items = [.. actual.Split(',')];
         writer.FailAfterRemoving = null;
-        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", CancellationToken.None);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(actual.Split(','), provider.Items);
+        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(1, writer.ReconcileCount);
+        Assert.Contains("reattach", scenario.Mapping("youtube").LastError);
+        Assert.NotNull(scenario.Mapping("youtube").PendingWriteJson);
+    }
+
+    [Fact]
+    public async Task RetryAfterUnverifiedWrite_PreservesConflictWhenAvailabilityChanges()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
+        scenario.Link("youtube", ["A", "B"]);
+        var youtube = scenario.Provider("youtube");
+        var writer = scenario.Writer("youtube");
+        var link = scenario.Mapping("youtube");
+        writer.OnReconcile = () => throw new PlatformApiException("provider_unavailable", "The response was lost.", 503);
+        await scenario.SaveAsync();
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        var pending = link.PendingWriteJson;
+        Assert.False(PlaylistSyncBaseline.Parse(pending)!.TrackWrite!.Completed);
+
+        writer.OnReconcile = null;
+        youtube.Unavailable.Add("B");
+        youtube.UnavailableIdentities["B"] = (scenario.TrackId("C"), null);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
 
         Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
-        Assert.Equal(["A", "B", "C"], provider.Items);
+        Assert.Equal(["A", "B"], youtube.Items);
+        Assert.Equal(pending, link.PendingWriteJson);
+        Assert.Contains("reattach", link.LastError);
+        Assert.Equal(1, writer.ReconcileCount);
+    }
+
+    [Theory]
+    [InlineData("A,C")]
+    [InlineData("C,B,A")]
+    public async Task RetryAfterVerifiedWrite_ImportsDeletionOrReorderWhenRenameFailed(string actual)
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
+        scenario.Link("youtube", ["A", "B"]);
+        var provider = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        link.DesiredName = "Approved name";
+        provider.RenameFailure = new PlatformApiException("provider_unavailable", "Rename unavailable.", 503);
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.True(PlaylistSyncBaseline.Parse(link.PendingWriteJson)!.TrackWrite!.Completed);
+        provider.Items = [.. actual.Split(',')];
+        provider.RenameFailure = null;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(actual.Split(','), await scenario.CanonicalIdsAsync());
+        Assert.Equal(actual.Split(','), provider.Items);
+        Assert.Equal(1, scenario.Writer("youtube").ReconcileCount);
+        Assert.Null(link.PendingWriteJson);
+    }
+
+    [Fact]
+    public async Task FailedTrackVerification_DoesNotTreatMissingTrackAsAnExternalDeletion()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
+        scenario.Link("youtube", ["A", "B"]);
+        var provider = scenario.Provider("youtube");
+        var writer = scenario.Writer("youtube");
+        var link = scenario.Mapping("youtube");
+        provider.AfterRead = count => { if (count == 3) provider.Items = ["A", "C"]; };
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.False(PlaylistSyncBaseline.Parse(link.PendingWriteJson)!.TrackWrite!.Completed);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "C"], provider.Items);
+        Assert.Equal(1, writer.ReconcileCount);
+        Assert.Contains("reattach", link.LastError);
+    }
+
+    [Fact]
+    public async Task WriterSnapshotRejection_ClearsIntentAndAcknowledgesNextReadNormally()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
+        scenario.Link("spotify", ["A", "B"]);
+        var provider = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        writer.OnReconcile = () =>
+        {
+            provider.Items = ["A"];
+            throw new PlatformApiException("remote_changed", "Expected snapshot changed.", 409);
+        };
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        Assert.Null(scenario.Mapping("spotify").PendingWriteJson);
+        Assert.Equal(["A", "B"], writer.Expected!.Tracks.Select(track => track.ExternalId));
+
+        writer.OnReconcile = null;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal(["A", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "C"], provider.Items);
+    }
+
+    [Fact]
+    public async Task InitializeLinkValidatesTheSameReadInsideLeaseBeforeReplacingCantaroTracks()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("spotify", ["B"]);
+        var link = scenario.Mapping("spotify");
+        link.State = "paused";
+        link.InitialMode = "platform";
+        await scenario.SaveAsync();
+        var validated = false;
+
+        await Assert.ThrowsAsync<PlatformApiException>(() => scenario.Coordinator.InitializeLinkAsync(
+            42, scenario.Playlist.Id, link.Id, "platform", default, (playlist, snapshot, _) =>
+            {
+                Assert.NotNull(playlist.SyncLeaseId);
+                Assert.Equal(["B"], snapshot.Tracks.Select(item => item.ExternalId));
+                validated = true;
+                throw new PlatformApiException("stale_preview", "Review the updated playlist.", 409);
+            }));
+
+        Assert.True(validated);
+        Assert.Equal(1, scenario.Provider("spotify").ReadCount);
+        Assert.Equal(["A"], await scenario.CanonicalIdsAsync());
+        Assert.Equal("paused", link.State);
     }
 
     [Fact]
@@ -858,6 +1408,18 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
 
         public Task SaveAsync() => Db.SaveChangesAsync();
 
+        public async Task CheckpointMatchAsync(string service, string externalId)
+        {
+            var link = Mapping(service);
+            var entry = await Db.PlaylistEntries.Include(item => item.Track).ThenInclude(track => track!.ProviderItems)
+                .Include(item => item.TrackObservation).SingleAsync();
+            link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(new()
+            {
+                [entry.Id] = PlaylistMatchingProgress.Create(link, entry, externalId)
+            });
+            await SaveAsync();
+        }
+
         public async Task<string[]> CanonicalIdsAsync()
         {
             var entries = await Db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
@@ -878,9 +1440,12 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
             => Task.FromResult<IReadOnlyList<PlaylistRemoteCatalogItem>>([]);
         public List<string> Items { get; set; } = [];
         public string Name { get; set; } = "Road songs";
+        public string? ExpectedName { get; private set; }
         public int RenameCount { get; private set; }
+        public Exception? RenameFailure { get; set; }
         public Dictionary<string, Guid> Observations { get; } = new(StringComparer.Ordinal);
         public HashSet<string> Unavailable { get; } = [];
+        public Dictionary<string, (Guid? TrackId, Guid? ObservationId)> UnavailableIdentities { get; } = new(StringComparer.Ordinal);
         public bool IsComplete { get; set; } = true;
         public int ReadCount { get; private set; }
         public Action<int>? AfterRead { get; set; }
@@ -895,10 +1460,14 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         {
             ReadCount++;
             AfterRead?.Invoke(ReadCount);
-            var items = Items.Select((id, index) => new PlaylistRemoteTrack(id,
-                trackIds.TryGetValue(id, out var trackId) ? trackId : null,
-                Observations.TryGetValue(id, out var observationId) ? observationId : null,
-                id, index, IsAvailable: !Unavailable.Contains(id))).ToArray();
+            var items = Items.Select((id, index) =>
+            {
+                var available = !Unavailable.Contains(id);
+                var item = SyncItem(id);
+                return !available && UnavailableIdentities.TryGetValue(id, out var identity)
+                    ? new PlaylistRemoteTrack(id, identity.TrackId, identity.ObservationId, id, index, IsAvailable: false)
+                    : new PlaylistRemoteTrack(id, item.TrackId, item.ObservationId, id, index, available);
+            }).ToArray();
             return Task.FromResult(new PlaylistRemoteSnapshot(playlistId, Name, items,
                 $"revision-{ReadCount}", IsComplete));
         }
@@ -916,9 +1485,17 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         }
 
         public Task RenameAsync(PlatformAccountContext account, string playlistId, string name,
+            string expectedName, CancellationToken cancellationToken)
+        {
+            ExpectedName = expectedName;
+            return RenameAsync(account, playlistId, name, cancellationToken);
+        }
+
+        public Task RenameAsync(PlatformAccountContext account, string playlistId, string name,
             CancellationToken cancellationToken)
         {
             RenameCount++;
+            if (RenameFailure is { } failure) throw failure;
             Name = name;
             return Task.CompletedTask;
         }
@@ -934,6 +1511,8 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         public string? FailAfterRemoving { get; set; }
         public Exception? CreationFailure { get; set; }
         public Action? OnReconcile { get; set; }
+        public IReadOnlyList<string>? Requested { get; private set; }
+        public PlaylistRemoteSnapshot? Expected { get; private set; }
         public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken cancellationToken)
             => Task.CompletedTask;
         public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name,
@@ -947,9 +1526,16 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId,
             CancellationToken cancellationToken) => Task.CompletedTask;
         public Task ReconcileAsync(PlatformAccountContext account, string playlistId,
+            IReadOnlyList<string> trackIds, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
+        {
+            Expected = expected;
+            return ReconcileAsync(account, playlistId, trackIds, cancellationToken);
+        }
+        public Task ReconcileAsync(PlatformAccountContext account, string playlistId,
             IReadOnlyList<string> trackIds, CancellationToken cancellationToken)
         {
             ReconcileCount++;
+            Requested = trackIds.ToArray();
             OnReconcile?.Invoke();
             if (FailAfterRemoving is { } removed)
             {

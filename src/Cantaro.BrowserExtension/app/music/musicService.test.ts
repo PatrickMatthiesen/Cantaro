@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SETTINGS_STORAGE_KEY } from '../../platform/settings/settingsRepository';
 import { cantaroApiClient } from '../../platform/api/cantaroApiClient';
 import { openCantaroPage } from '../shell/openCantaroPage';
-import { addSongToPlaylist, loadSongLyrics, removeSongFromPlaylist } from './musicService';
+import { addSongToPlaylist, loadSongLyrics, removePlaylistEntry } from './musicService';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -12,9 +12,9 @@ afterEach(() => {
 it('removes the selected playlist occurrence by entry ID', async () => {
   const request = vi.spyOn(cantaroApiClient, 'request').mockResolvedValue(undefined);
 
-  await removeSongFromPlaylist('track', 'playlist', 'second-entry');
+  await removePlaylistEntry('playlist', 'second-entry');
 
-  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/playlist/songs/track?entryId=second-entry', { method: 'DELETE' });
+  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/playlist/entries/second-entry', { method: 'DELETE' });
 });
 
 describe('openCantaroPage', () => {

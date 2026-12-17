@@ -231,6 +231,51 @@ public sealed class SpotifyArtistEnrichmentTests
     }
 
     [Fact]
+    public async Task LargeSyncReadUsesPlaylistCreditsWithoutCallingArtistEndpoints()
+    {
+        var tracks = Enumerable.Range(0, 51).Select(index => Track($"track{index}",
+            [new { id = $"artist{index}", name = $"Artist {index}" }])).ToArray();
+        var handler = new RoutingHandler((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/v1/playlists/playlist" => Json(Details),
+            "/v1/playlists/playlist/items" => request.RequestUri.Query.Contains("offset=0")
+                ? Page(tracks.Take(50).ToArray(), "next", tracks.Length)
+                : Page(tracks.Skip(50).ToArray(), null, tracks.Length),
+            _ => throw new InvalidOperationException("The sync read sent an optional request.")
+        }));
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
+
+        var snapshot = await CreateApi(http).GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
+
+        Assert.True(snapshot.IsComplete);
+        Assert.Equal(51, snapshot.Items.Count);
+        Assert.Equal("Artist 50", Assert.Single(snapshot.Items[^1].Track!.ArtistIdentities).Name);
+        Assert.Empty(handler.ArtistIds);
+    }
+
+    [Fact]
+    public async Task SyncArtistCacheReusesSuccessfulLookupsUntilExpiryOrTokenChange()
+    {
+        var handler = new RoutingHandler((request, _) => Task.FromResult(
+            RequiredRead(request.RequestUri!) ?? Artist(request.RequestUri!.Segments.Last())));
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
+        var time = new MutableTimeProvider();
+        var api = new SpotifyApiClient(http, Options.Create(new SpotifyOptions()), new NoDelay(),
+            new SpotifyCooldown(TimeProvider.System), timeProvider: time);
+
+        await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
+        await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
+        Assert.Equal(["first", "second"], handler.ArtistIds);
+
+        time.Now = time.Now.AddMinutes(6);
+        await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
+        Assert.Equal(4, handler.ArtistIds.Count());
+
+        await api.GetPlaylistSyncReadSnapshotAsync("reconnected", "playlist", default);
+        Assert.Equal(6, handler.ArtistIds.Count());
+    }
+
+    [Fact]
     public async Task ForbiddenLookup_DoesNotPoisonAnotherUsersOperation()
     {
         var handler = new RoutingHandler((request, _) => Task.FromResult(RequiredRead(request.RequestUri!)
@@ -347,5 +392,11 @@ public sealed class SpotifyArtistEnrichmentTests
     private sealed class NoDelay : ISpotifyRetryDelay
     {
         public Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class MutableTimeProvider : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = new(2026, 9, 24, 12, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 }

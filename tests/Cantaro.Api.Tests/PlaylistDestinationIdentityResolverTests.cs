@@ -12,6 +12,23 @@ namespace Cantaro.Api.Tests;
 public sealed class PlaylistDestinationIdentityResolverTests
 {
     [Fact]
+    public async Task ResolveAsync_DoesNotExportObservationMarkedNotMusic()
+    {
+        await using var db = CreateDb();
+        var entry = await SeedUnresolvedAsync(db);
+        entry.TrackObservation!.MatchStatus = TrackMatchingStatuses.NotMusic;
+        await db.SaveChangesAsync();
+        var account = new PlatformAccountContext(42, 7);
+
+        Assert.Null(await PlaylistDestinationIdentityEvidence.FindAsync(db, account, "youtube", entry, default));
+        Assert.Null(await PlaylistDestinationIdentityResolver.ResolveAsync(db, new TrackMatchingOptions(),
+            (_, _, _) => throw new InvalidOperationException("Rejected observation must not materialize."),
+            (_, _, _) => throw new InvalidOperationException("Rejected observation must not reconcile."),
+            account, "spotify", entry,
+            (_, _) => throw new InvalidOperationException("Rejected observation must not search."), default));
+    }
+
+    [Fact]
     public async Task ResolveAsync_ConcurrentUsersEachValidateSharedDestinationIdentity()
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()

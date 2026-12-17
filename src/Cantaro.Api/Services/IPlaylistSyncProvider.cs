@@ -33,6 +33,9 @@ public interface IPlaylistSyncProvider
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken);
     Task RenameAsync(
         PlatformAccountContext account, string playlistId, string name, CancellationToken cancellationToken);
+    Task RenameAsync(
+        PlatformAccountContext account, string playlistId, string name, string expectedName, CancellationToken cancellationToken)
+        => RenameAsync(account, playlistId, name, cancellationToken);
     Task DeleteAsync(
         PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
 }

@@ -64,7 +64,8 @@ public sealed class PlaylistUnmatchedReviewService(
         var link = await RequireLinkAsync(userId, playlistId, mappingId, ct);
         var entry = await RequireEntryAsync(playlistId, entryId, link, ct);
         if (entry.TrackObservation is { } observation
-            && observation.OwnerUserId != userId) throw StaleChoice();
+            && (observation.OwnerUserId != userId || observation.MatchStatus == TrackMatchingStatuses.NotMusic))
+            throw StaleChoice();
         var searchText = query?.Trim();
         if (query is not null && (string.IsNullOrWhiteSpace(searchText) || searchText.Length > 200))
             throw new PlatformApiException("invalid_match_query", "Enter a search of up to 200 characters.", 400);
@@ -166,7 +167,8 @@ public sealed class PlaylistUnmatchedReviewService(
         var link = await RequireLinkAsync(userId, playlistId, mappingId, ct);
         var entry = await RequireEntryAsync(playlistId, entryId, link, ct, requireUnmatched: false);
         if (entry.TrackObservation is { } ownerObservation
-            && ownerObservation.OwnerUserId != userId) throw StaleChoice();
+            && (ownerObservation.OwnerUserId != userId || ownerObservation.MatchStatus == TrackMatchingStatuses.NotMusic))
+            throw StaleChoice();
         var proof = ReadProof(candidateToken);
         if (proof.UserId != userId || proof.PlaylistId != playlistId || proof.MappingId != mappingId
             || proof.EntryId != entryId || proof.ConnectedServiceAccountId != link.ConnectedServiceAccountId
@@ -178,6 +180,9 @@ public sealed class PlaylistUnmatchedReviewService(
             || proof.Candidate.CandidateSource != link.Service
             || string.IsNullOrWhiteSpace(proof.Candidate.ExternalId)
             || string.IsNullOrWhiteSpace(proof.Candidate.Title))
+            throw StaleChoice();
+        if (await new ProviderRecordingAssociations(db, _options)
+            .IsRejectedByOwnerAsync(userId, link.Service, proof.Candidate.ExternalId, ct))
             throw StaleChoice();
 
         // Keep canonical identity conflicts independent of destination eligibility,
@@ -234,6 +239,7 @@ public sealed class PlaylistUnmatchedReviewService(
                 observation.TrackId = trackId;
                 observation.MatchStatus = TrackMatchingStatuses.Matched;
                 observation.ResolutionNotes = "Linked to an existing recording during playlist review.";
+                ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
                 observation.UpdatedAt = DateTimeOffset.UtcNow;
                 await reconciler.ReconcileObservationAsync(observation.Id, trackId, ct);
             }
@@ -250,6 +256,8 @@ public sealed class PlaylistUnmatchedReviewService(
                     trackId = previousTracks[0];
                     observation.TrackId = trackId;
                     observation.MatchStatus = TrackMatchingStatuses.Matched;
+                    observation.ResolutionNotes = "Linked to an existing recording during playlist review.";
+                    ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
                     observation.UpdatedAt = DateTimeOffset.UtcNow;
                     await reconciler.ReconcileObservationAsync(observation.Id, trackId, ct);
                 }
@@ -361,8 +369,8 @@ public sealed class PlaylistUnmatchedReviewService(
             new PlatformAccountContext(link.UserId, link.ConnectedServiceAccountId, link.ExternalAccountId),
             link.Service, entry, ct, link) is not null;
 
-    // Membership, rather than an observation's processing result, associates input with a recording.
-    // Load all missing recordings together so listing does not issue queries for each entry.
+    // Load supporting input for all missing recordings together. Detached input
+    // must independently validate its recording result before it can guide search.
     private async Task<Dictionary<Guid, ObservationInput>> LoadSupportingInputsAsync(
         int userId, IEnumerable<PlaylistEntry> entries, CancellationToken ct)
     {
@@ -390,6 +398,13 @@ public sealed class PlaylistUnmatchedReviewService(
         var anchors = await OwnedCandidateAnchorInput.LoadAsync(db, userId,
             ids.Where(id => !inputs.ContainsKey(id)), ct, requireArtist: true);
         foreach (var (id, input) in anchors) inputs.TryAdd(id, input);
+        var detached = await OwnedDetachedTrackInput.LoadAsync(db, userId,
+            ids.Where(id => !inputs.ContainsKey(id)).ToArray(), now, ct);
+        foreach (var group in detached)
+        {
+            var input = group.FirstOrDefault(candidate => !string.IsNullOrWhiteSpace(candidate.Artist));
+            if (input is not null) inputs.TryAdd(group.Key, input);
+        }
         return inputs;
     }
 

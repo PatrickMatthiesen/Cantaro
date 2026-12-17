@@ -6,6 +6,7 @@ using Cantaro.Api.Services;
 using Cantaro.Api.Services.Lyrics;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -46,13 +47,21 @@ public sealed class OwnedTrackInputFallbackTests
         var input = PrivateInput(sourcePlaylist.UserId, "source", "Song", "Artist");
         input.SourceType = destination == "spotify" ? "youtube" : "spotify";
         input.TrackId = track.Id;
-        db.AddRange(track, sourcePlaylist, targetPlaylist, input, new PlaylistEntry
+        var sourceEntry = new PlaylistEntry
         {
             Id = Guid.NewGuid(), OwnerUserId = sourcePlaylist.UserId, PlaylistId = sourcePlaylist.Id,
             TrackId = track.Id, TrackObservationId = input.Id, Position = 0
-        });
+        };
+        db.AddRange(track, sourcePlaylist, targetPlaylist, input, sourceEntry);
         await db.SaveChangesAsync();
-        Assert.True(await new MusicLibraryQueryService(db).AddCanonicalSongToPlaylistAsync(track.Id, targetPlaylist.Id, 42, default));
+        var library = new MusicLibraryQueryService(db);
+        Assert.Equal(owned, await library.AddCanonicalSongToPlaylistAsync(track.Id, targetPlaylist.Id, 42, default));
+        if (!owned)
+        {
+            // Exercise the resolver with a canonical-only entry that predates add eligibility.
+            db.PlaylistEntries.Add(new PlaylistEntry { OwnerUserId = 42, PlaylistId = targetPlaylist.Id, TrackId = track.Id });
+            await db.SaveChangesAsync();
+        }
         db.ChangeTracker.Clear();
         var target = await db.PlaylistEntries.SingleAsync(entry => entry.PlaylistId == targetPlaylist.Id);
         Assert.Null(target.TrackObservationId);
@@ -75,6 +84,27 @@ public sealed class OwnedTrackInputFallbackTests
         var stored = await db.PlaylistEntries.AsNoTracking().SingleAsync(entry => entry.Id == target.Id);
         Assert.Equal(track.Id, stored.TrackId);
         Assert.Null(stored.TrackObservationId);
+
+        Assert.Equal(owned ? input.ExternalId : null, await PlaylistDestinationIdentityEvidence.FindAsync(
+            db, new PlatformAccountContext(42, 7), input.SourceType, stored, default));
+        if (owned)
+            Assert.True(await library.RemoveEntryFromPlaylistAsync(sourceEntry.Id, sourcePlaylist.Id, 42, default));
+        db.ChangeTracker.Clear();
+        var detail = Assert.IsType<MusicLibrarySongDto>(await library.GetCanonicalSongAsync(track.Id, 42, default));
+        Assert.Equal(owned ? "Song" : "Unknown song", detail.Title);
+        Assert.Equal(detail.Title, Assert.Single((await library.GetLibraryAsync(42, default)).Songs).Title);
+        Assert.Empty(detail.SourceIdentities);
+        Assert.Empty(detail.PlatformLinks);
+        var lyrics = new CapturingLyricsProvider();
+        await new LyricsService(db, lyrics).GetLyricsAsync(42, track.Id, default);
+        Assert.Equal(owned ? "Song" : null, lyrics.Lookup?.Title);
+        using var cache = new MediaProviderSearchCache();
+        var search = new CantaroSearchService(db, new MediaProviderRegistry([]), cache, null!, NullLogger<CantaroSearchService>.Instance);
+        var resultAfterRemoval = await search.SearchAsync(42, "Song", 10, false, default);
+        Assert.Equal(owned ? 1 : 0, resultAfterRemoval.Groups.Songs.Items.Count);
+        var exportId = await PlaylistDestinationIdentityEvidence.FindAsync(db, new PlatformAccountContext(42, 7),
+            input.SourceType, stored, default);
+        Assert.Null(exportId);
     }
 
     [Theory]

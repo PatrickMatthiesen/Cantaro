@@ -10,6 +10,9 @@ internal interface IYouTubePlaylistClient
     Task ValidateWritablePlaylistAsync(PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
     Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetRawPlaylistItemsAsync(
         PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
+    Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
+        => throw new NotSupportedException();
     Task<string> InsertPlaylistItemAsync(
         PlatformAccountContext account, string playlistId, string videoId, long position, CancellationToken cancellationToken);
     Task MovePlaylistItemAsync(
@@ -40,11 +43,11 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         }
         catch (Google.GoogleApiException ex)
         {
-            throw ClassifyProviderFailure(ex);
+            throw YouTubeApiErrors.Classify(ex);
         }
         catch (HttpRequestException ex)
         {
-            throw ProviderUnavailable(ex);
+            throw YouTubeApiErrors.Unavailable(ex);
         }
         catch (Google.Apis.Auth.OAuth2.Responses.TokenResponseException ex)
         {
@@ -94,16 +97,13 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         {
             throw CreationOutcomeUnknown(ex);
         }
-        catch (Google.GoogleApiException ex) when ((int)ex.HttpStatusCode >= 500
-            || (int)ex.HttpStatusCode < 400 || (int)ex.HttpStatusCode == 408)
-        {
-            throw CreationOutcomeUnknown(ex);
-        }
         catch (Google.GoogleApiException ex)
         {
+            var failure = YouTubeApiErrors.Classify(ex);
+            if (failure.StatusCode >= 500 || (int)ex.HttpStatusCode < 400)
+                throw CreationOutcomeUnknown(failure);
             throw new PlatformApiException("youtube_playlist_creation_rejected",
-                "YouTube rejected the new playlist. Reconnect the account or check its playlist permissions.",
-                (int)ex.HttpStatusCode, innerException: ex);
+                failure.Message, failure.StatusCode, failure.RetryAfter, failure);
         }
         catch (InvalidOperationException ex)
         {
@@ -127,44 +127,74 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         }
         catch (Google.GoogleApiException ex)
         {
-            throw ClassifyProviderFailure(ex);
+            throw YouTubeApiErrors.Classify(ex);
         }
         catch (HttpRequestException ex)
         {
-            throw ProviderUnavailable(ex);
+            throw YouTubeApiErrors.Unavailable(ex);
         }
     }
 
-    public async Task ReconcileAsync(
+    public Task ReconcileAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         CancellationToken cancellationToken)
+        => ReconcileWithProviderErrorsAsync(account, playlistId, trackIds, null, cancellationToken);
+
+    public Task ReconcileAsync(
+        PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
+        PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
+        => ReconcileWithProviderErrorsAsync(account, playlistId, trackIds,
+            expected ?? throw new ArgumentNullException(nameof(expected)), cancellationToken);
+
+    private async Task ReconcileWithProviderErrorsAsync(
+        PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
+        PlaylistRemoteSnapshot? expected, CancellationToken cancellationToken)
     {
         try
         {
-            await ReconcileCoreAsync(account, playlistId, trackIds, cancellationToken);
+            await ReconcileCoreAsync(account, playlistId, trackIds, expected, cancellationToken);
         }
         catch (Google.GoogleApiException ex)
         {
-            throw ClassifyProviderFailure(ex);
+            throw YouTubeApiErrors.Classify(ex);
         }
         catch (HttpRequestException ex)
         {
-            throw ProviderUnavailable(ex);
+            throw YouTubeApiErrors.Unavailable(ex);
         }
     }
 
     private async Task ReconcileCoreAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-        CancellationToken cancellationToken)
+        PlaylistRemoteSnapshot? expected, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
         ArgumentNullException.ThrowIfNull(trackIds);
         if (trackIds.Any(string.IsNullOrWhiteSpace))
             throw new ArgumentException("YouTube video IDs cannot be empty.", nameof(trackIds));
 
-        // Validate ownership and scope before reading or changing any playlist item.
-        await ValidateDestinationAsync(account, playlistId, cancellationToken);
-        var current = (await _client.GetRawPlaylistItemsAsync(account, playlistId, cancellationToken)).ToList();
+        List<YouTubeWritablePlaylistItem> current;
+        if (expected is null)
+        {
+            await ValidateDestinationAsync(account, playlistId, cancellationToken);
+            current = (await _client.GetRawPlaylistItemsAsync(account, playlistId, cancellationToken)).ToList();
+        }
+        else
+        {
+            if (!expected.IsComplete || expected.Id != playlistId)
+                throw PlaylistWritePreflight.RemoteChanged();
+            try
+            {
+                current = (await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, cancellationToken)).ToList();
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
+            }
+            if (!current.Select(item => (ExternalId: item.VideoId ?? $"!unavailable:{item.Id}", item.IsAvailable, item.Position))
+                .SequenceEqual(expected.Tracks.Select(item => (item.ExternalId, item.IsAvailable, (long?)item.Position))))
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
         var protectedItemIds = current.Where(item => !item.IsAvailable).Select(item => item.Id).ToArray();
         var protectedVideoIds = current.Where(item => !item.IsAvailable && item.VideoId is not null)
             .Select(item => item.VideoId!).ToHashSet(StringComparer.Ordinal);
@@ -225,52 +255,22 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
             }
         }
 
-        var expectedProtectedIds = protectedItemIds;
-        var expectedReadableIds = desiredVideoIds;
         // Verify both readable order and the presence/order of protected entries.
         if (!current.Where(item => item.IsAvailable).Select(item => item.VideoId)
-                .SequenceEqual(expectedReadableIds, StringComparer.Ordinal)
+                .SequenceEqual(desiredVideoIds, StringComparer.Ordinal)
             || !current.Where(item => !item.IsAvailable).Select(item => item.Id)
-                .SequenceEqual(expectedProtectedIds, StringComparer.Ordinal))
+                .SequenceEqual(protectedItemIds, StringComparer.Ordinal))
             throw new InvalidOperationException("The YouTube playlist could not be reconciled.");
+        if (expected is not null) return;
+
         var actual = await _client.GetRawPlaylistItemsAsync(account, playlistId, cancellationToken);
         if (!actual.Where(item => item.IsAvailable).Select(item => item.VideoId)
-                .SequenceEqual(expectedReadableIds, StringComparer.Ordinal)
+                .SequenceEqual(desiredVideoIds, StringComparer.Ordinal)
             || !actual.Where(item => !item.IsAvailable).Select(item => item.Id)
-                .SequenceEqual(expectedProtectedIds, StringComparer.Ordinal))
+                .SequenceEqual(protectedItemIds, StringComparer.Ordinal))
             throw new PlatformApiException("youtube_order_changed",
                 "YouTube did not retain the requested playlist order and unavailable entries. Retry synchronization.", 503);
     }
-
-    private static PlatformApiException ClassifyProviderFailure(Google.GoogleApiException ex)
-    {
-        var status = (int)ex.HttpStatusCode;
-        var quotaExceeded = ex.Error?.Errors?.Any(error => error.Reason is
-            "quotaExceeded" or "dailyLimitExceeded" or "userRateLimitExceeded" or "rateLimitExceeded") == true
-            || ex.Message.Contains("quotaExceeded", StringComparison.OrdinalIgnoreCase)
-            || ex.Message.Contains("dailyLimitExceeded", StringComparison.OrdinalIgnoreCase);
-        if (status == 429 || quotaExceeded)
-            return new PlatformApiException("youtube_rate_limited",
-                "YouTube's playlist API quota is exhausted. Retry synchronization later.", 429,
-                innerException: ex);
-        if (status >= 500)
-            return ProviderUnavailable(ex);
-        if (ex.Message.Contains("manualSortRequired", StringComparison.OrdinalIgnoreCase))
-            return new PlatformApiException("youtube_manual_sort_required",
-                "Set the YouTube playlist order to Manual, then retry synchronization.", 422,
-                innerException: ex);
-        if (status is 401 or 403 or 404)
-            return new PlatformApiException("destination_unavailable",
-                "Reconnect YouTube and confirm that the selected playlist is still yours.", 409,
-                innerException: ex);
-        return new PlatformApiException("youtube_playlist_rejected",
-            "YouTube rejected the playlist update. Check that the videos can be added to this playlist.", 422,
-            innerException: ex);
-    }
-
-    private static PlatformApiException ProviderUnavailable(Exception ex) => new(
-        "youtube_unavailable", "YouTube is unavailable. Retry synchronization later.", 503,
-        innerException: ex);
 
     private static PlatformApiException CreationOutcomeUnknown(Exception? ex = null) => new(
         "youtube_playlist_creation_unknown",

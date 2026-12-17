@@ -38,14 +38,6 @@ function mutationErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-function selectedSourceId(value: string): string | undefined {
-  return value || undefined;
-}
-
-function ensureYouTubeVersionSelected(youtubeIds: string[], selectedYouTubeId: string) {
-  if (youtubeIds.length > 1 && !selectedYouTubeId) throw new Error('Choose which YouTube version to sync.');
-}
-
 function getMatchTone(matchStatus?: string): SongDerivedMetadata['matchTone'] {
   const normalizedStatus = matchStatus?.toLowerCase() ?? '';
   if (/ambiguous|candidate|no[_ -]?match|review|unmatched/.test(normalizedStatus)) return 'warning';
@@ -341,34 +333,25 @@ function LyricsSection({ song }: { song: MusicLibrarySong }) {
   );
 }
 
-function PlaylistAppearancesSection({ song, library }: { song: MusicLibrarySong; library: MusicLibraryResponse }) {
-  const [memberships, setMemberships] = useState(song.playlists);
+function PlaylistAppearancesSection({ songId, appearances, library }: { songId: string; appearances: SongPlaylistMembership[]; library: MusicLibraryResponse }) {
+  const [removedEntries, setRemovedEntries] = useState<string[]>([]);
   const [confirming, setConfirming] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [message, setMessage] = useState<string>();
   const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
-  const youtubeIds = song.sourceIdentities.filter((identity) => identity.source === 'youtube').map((identity) => identity.externalId);
-  const [selectedYouTubeId, setSelectedYouTubeId] = useState(youtubeIds.length === 1 ? youtubeIds[0] : '');
-  const available = library.playlists.filter((playlist) => canAddSongToPlaylist(playlist, memberships));
-
-  useEffect(() => {
-    setMemberships(song.playlists);
-    setConfirming(undefined);
-    setSelectedPlaylistId('');
-    setMessage(undefined);
-  }, [song]);
+  const memberships = removedEntries.reduce(withoutPlaylistEntry, appearances);
+  const available = songId.startsWith('track:')
+    ? library.playlists.filter((playlist) => canAddSongToPlaylist(playlist, memberships))
+    : [];
 
   const add = async (playlistId: string) => {
-    const playlist = library.playlists.find((item) => item.id === playlistId);
+    const playlist = available.find((item) => item.id === playlistId);
     if (!playlist) return;
     setBusy(playlistId);
     setMessage(undefined);
     try {
-      ensureYouTubeVersionSelected(youtubeIds, selectedYouTubeId);
-      await musicLibraryApi.addSongToPlaylist(song.id, playlistId, selectedSourceId(selectedYouTubeId));
-      const refreshedSong = await musicLibraryApi.getCanonicalSong(song.id).catch(() => null);
-      if (refreshedSong) setMemberships(refreshedSong.playlists);
-      setMessage(refreshedSong ? `Added to ${playlist.name}.` : `Added to ${playlist.name}. Refresh to see the updated list.`);
+      await musicLibraryApi.addSongToPlaylist(songId, playlistId);
+      setMessage(`Added to ${playlist.name}.`);
       requestPlaylistSyncDataRefresh();
       setSelectedPlaylistId('');
     } catch (error) {
@@ -382,8 +365,8 @@ function PlaylistAppearancesSection({ song, library }: { song: MusicLibrarySong;
     setBusy(membershipKey(playlist));
     setMessage(undefined);
     try {
-      await musicLibraryApi.removeSongFromPlaylist(song.id, playlist.playlistId, selectedSourceId(selectedYouTubeId), playlist.entryId);
-      setMemberships((current) => withoutPlaylistEntry(current, playlist.entryId));
+      await musicLibraryApi.removePlaylistEntry(playlist.playlistId, playlist.entryId);
+      setRemovedEntries((current) => [...current, playlist.entryId]);
       setMessage(`Removed from ${playlist.playlistName}.`);
       requestPlaylistSyncDataRefresh();
       setConfirming(undefined);
@@ -408,12 +391,6 @@ function PlaylistAppearancesSection({ song, library }: { song: MusicLibrarySong;
             <option value="">Choose a playlist…</option>
             {available.map((playlist) => <option key={playlist.id} value={playlist.id}>{playlist.name}</option>)}
           </SelectField>
-          {youtubeIds.length > 1 ? (
-            <SelectField label="YouTube version" value={selectedYouTubeId} onChange={(event) => setSelectedYouTubeId(event.target.value)} containerClassName="min-w-[15rem] flex-1 sm:max-w-sm">
-              <option value="">Choose a version…</option>
-              {youtubeIds.map((id) => <option key={id} value={id}>{id}</option>)}
-            </SelectField>
-          ) : null}
           <ActionButton tone="personal" type="submit" disabled={!selectedPlaylistId || Boolean(busy)} aria-busy={Boolean(busy)} busyLabel="Adding…">Add to playlist</ActionButton>
         </form>
       ) : null}
@@ -507,11 +484,10 @@ function MissingSongPage({ library, detail = 'Cantaro could not find this song i
 export function MusicSongDetailPage({ library, songId }: { library: MusicLibraryResponse; songId: string }) {
   const [canonicalSong, setCanonicalSong] = useState<MusicLibrarySong | undefined>();
   const [canonicalState, setCanonicalState] = useState<'idle' | 'loading' | 'error'>('idle');
-  const librarySong = library.songs.find((candidate) => candidate.id === songId);
+  const librarySong = library.songs.find((candidate) => candidate.id === songId || candidate.id === `track:${songId}`);
 
   useEffect(() => {
-    setCanonicalSong(undefined);
-    if (librarySong?.id.startsWith('observation:')) {
+    if (songId.startsWith('observation:')) {
       setCanonicalState('idle');
       return;
     }
@@ -519,7 +495,7 @@ export function MusicSongDetailPage({ library, songId }: { library: MusicLibrary
     setCanonicalState('loading');
     void musicLibraryApi.getCanonicalSong(songId)
       .then((song) => { if (active) { setCanonicalSong(song); setCanonicalState('idle'); } })
-      .catch(() => { if (active) setCanonicalState('error'); });
+      .catch(() => { if (active) { setCanonicalSong(undefined); setCanonicalState('error'); } });
     return () => { active = false; };
   }, [librarySong, songId]);
 
@@ -543,7 +519,7 @@ export function MusicSongDetailPage({ library, songId }: { library: MusicLibrary
             <main className="min-w-0">
               <LyricsSection song={song} />
               <PlatformAvailabilitySection song={song} />
-              <PlaylistAppearancesSection song={song} library={library} />
+              <PlaylistAppearancesSection key={song.id} songId={song.id} appearances={librarySong?.playlists ?? []} library={library} />
             </main>
             <aside className="min-w-0">
               <SongCreditsSection song={song} />

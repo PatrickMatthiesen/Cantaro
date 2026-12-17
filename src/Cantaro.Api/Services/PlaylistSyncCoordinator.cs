@@ -12,6 +12,8 @@ public sealed partial class PlaylistSyncCoordinator(
     ILogger<PlaylistSyncCoordinator> logger)
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> Gates = new();
+    private const string InterruptedWriteMessage =
+        "Cantaro could not verify an interrupted write. Review the platform playlist, then unlink and reattach it to resume sync.";
 
     public async Task QueueAsync(int userId, Guid playlistId, string? service, CancellationToken ct)
     {
@@ -34,8 +36,11 @@ public sealed partial class PlaylistSyncCoordinator(
                 if (IsProviderCooldown(link.LastSyncStatus) && link.NextAttemptAt > now) continue;
                 link.NextAttemptAt = now;
                 link.AttemptCount = 0;
-                link.LastSyncStatus = "pending";
-                link.LastError = null;
+                if (link.LastSyncStatus != "order_conflict")
+                {
+                    link.LastSyncStatus = "pending";
+                    link.LastError = null;
+                }
             }
         }
         await db.SaveChangesAsync(ct);
@@ -58,84 +63,97 @@ public sealed partial class PlaylistSyncCoordinator(
     public Task WithPlaylistLeaseAsync(int userId, Guid playlistId, Func<CancellationToken, Task> operation, CancellationToken ct)
         => WithLeaseAsync(userId, playlistId, (_, token) => operation(token), ct);
 
-    public Task InitializeLinkAsync(int userId, Guid playlistId, Guid mappingId, string initialMode, CancellationToken ct)
-        => WithLeaseAsync(userId, playlistId, async (playlist, token) =>
-        {
-            if (initialMode is not ("combine" or "platform" or "cantaro"))
-                throw new PlatformApiException("invalid_initial_mode", "Choose how to initialize this playlist link.", 400);
-            var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount)
-                .SingleAsync(item => item.Id == mappingId && item.PlaylistId == playlistId, token);
-            var account = await RequireAccountAsync(playlist, link, token);
-            var remote = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, token);
-            RequireComplete(remote);
-            var confirmedEntries = new HashSet<Guid>();
-            var incoming = await NormalizeIdentitiesAsync(KnownTracks(remote).Select(item => PlaylistSyncItem.From(item, link.Service)), token);
-            incoming = await BindDestinationChoicesAsync(link, account, incoming, token, confirmedEntries);
-            var current = await ReadItemsAsync(playlistId, token);
-            var target = initialMode switch
-            {
-                "platform" => PlaylistSyncMerge.Normalize(incoming, playlist.AllowDuplicateTracks),
-                "combine" => PlaylistSyncMerge.Merge(current, null, incoming, playlist.AllowDuplicateTracks).Items,
-                _ => current
-            };
-            await PersistAtomicallyAsync(async () =>
-            {
-                await SaveItemsAsync(playlist, target, token, confirmedEntries);
-                link.PendingWriteJson = null;
-                link.BaselineName = remote.Name;
-                link.InitialMode = null;
-                link.NextAttemptAt = clock.GetUtcNow();
-                link.State = "active";
-                link.UserId = userId;
-                link.ExternalAccountId = account.ExpectedExternalAccountId!;
-                // SaveItems may have created entries for a moved remote copy.
-                // Acknowledge only freshly validated membership in this mapping.
-                link.BaselineJson = new PlaylistSyncBaseline(
-                    await BindDestinationChoicesAsync(link, account, incoming, token), remote.Revision).Serialize();
-                playlist.SyncEnabled = true;
-                playlist.NextSyncAt ??= clock.GetUtcNow().AddDays(1);
-                await db.SaveChangesAsync(token);
-            }, token);
-        }, ct);
+    public Task InitializeLinkAsync(int userId, Guid playlistId, Guid mappingId, string initialMode, CancellationToken ct,
+        Func<Playlist, PlaylistRemoteSnapshot, CancellationToken, Task>? validatePreview = null)
+        => WithLeaseAsync(userId, playlistId,
+            (playlist, token) => InitializeLinkUnderLeaseAsync(playlist, mappingId, initialMode, token, validatePreview), ct);
 
-    private async Task RunCoreAsync(Playlist playlist, string? service, bool readOnly, CancellationToken ct)
+    internal async Task InitializeLinkUnderLeaseAsync(Playlist playlist, Guid mappingId, string initialMode, CancellationToken ct,
+        Func<Playlist, PlaylistRemoteSnapshot, CancellationToken, Task>? validatePreview = null)
+    {
+        if (initialMode is not ("combine" or "platform" or "cantaro"))
+            throw new PlatformApiException("invalid_initial_mode", "Choose how to initialize this playlist link.", 400);
+        var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount)
+            .SingleAsync(item => item.Id == mappingId && item.PlaylistId == playlist.Id, ct);
+        var account = await RequireAccountAsync(playlist, link, ct, bind: false);
+        var remote = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, ct);
+        RequireComplete(remote);
+        if (validatePreview is not null) await validatePreview(playlist, remote, ct);
+        link.UserId = playlist.UserId;
+        link.ExternalAccountId = account.ExpectedExternalAccountId!;
+        var confirmedEntries = new HashSet<Guid>();
+        var incoming = await ReadKnownTracksAsync(remote, link.Service, ct);
+        incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries);
+        var current = await ReadItemsAsync(playlist.Id, ct);
+        var previous = PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items;
+        var acknowledged = DeferUnavailableMembership(link, remote, previous, incoming).Acknowledged;
+        var target = initialMode switch
+        {
+            "platform" => PlaylistSyncMerge.Normalize(acknowledged, playlist.AllowDuplicateTracks),
+            "combine" => PlaylistSyncMerge.Merge(current, null, incoming, playlist.AllowDuplicateTracks).Items,
+            _ => current
+        };
+        await PersistAtomicallyAsync(async () =>
+        {
+            await SaveItemsAsync(playlist, target, ct, confirmedEntries);
+            link.PendingWriteJson = null;
+            link.BaselineName = remote.Name;
+            link.InitialMode = null;
+            link.NextAttemptAt = clock.GetUtcNow();
+            link.State = "active";
+            link.LastSyncStatus = "pending";
+            link.LastError = null;
+            link.AttemptCount = 0;
+            // SaveItems may have created entries for a moved remote copy.
+            // Acknowledge only freshly validated membership in this mapping.
+            var bound = await BindDestinationChoicesAsync(link, account, incoming, ct);
+            link.BaselineJson = new PlaylistSyncBaseline(
+                DeferUnavailableMembership(link, remote, previous, bound).Acknowledged, remote.Revision).Serialize();
+            playlist.SyncEnabled = true;
+            playlist.NextSyncAt ??= clock.GetUtcNow().AddDays(1);
+            await db.SaveChangesAsync(ct);
+        }, ct);
+    }
+
+    private async Task RunCoreAsync(Playlist playlist, string? service, bool readOnly, CancellationToken ct,
+        bool createMissingLinks = true)
     {
         var links = await db.ServicePlaylistMappings.Include(link => link.ConnectedServiceAccount).Where(link => link.PlaylistId == playlist.Id
             && link.State == "active" && (service == null || link.Service == service)).OrderBy(link => link.Service).ToListAsync(ct);
-        if (links.Any(link => IsProviderCooldown(link.LastSyncStatus) && link.NextAttemptAt > clock.GetUtcNow()))
+        var now = clock.GetUtcNow();
+        var cooldownUntil = links.Where(link => IsProviderCooldown(link.LastSyncStatus) && link.NextAttemptAt > now)
+            .Max(link => link.NextAttemptAt);
+        if (cooldownUntil is { } cooldown)
+        {
+            if (service is null && !readOnly && playlist.NextSyncAt <= now)
+            {
+                playlist.NextSyncAt = cooldown;
+                await db.SaveChangesAsync(ct);
+            }
             return;
+        }
         var reads = new List<LinkRead>();
         var confirmedEntries = new HashSet<Guid>();
+        var previousStatuses = links.ToDictionary(link => link.Id, link => link.LastSyncStatus);
+        foreach (var link in links) link.LastSyncStatus = "running";
+        await db.SaveChangesAsync(ct);
         foreach (var link in links)
         {
-            var previousStatus = link.LastSyncStatus;
             try
             {
-                link.LastSyncStatus = "running";
-                await db.SaveChangesAsync(ct);
-                var account = await RequireAccountAsync(playlist, link, ct);
-                var snapshot = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, ct);
-                RequireComplete(snapshot);
-                var incoming = await NormalizeIdentitiesAsync(KnownTracks(snapshot).Select(item => PlaylistSyncItem.From(item, link.Service)), ct);
-                incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries);
-                var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
-                var previous = baseline is null ? null : await NormalizeIdentitiesAsync(baseline.Items, ct);
-                if (PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { } interruptedWrite)
-                {
-                    // A provider mutation can stop halfway through a reorder. Its temporary
-                    // omissions are our unfinished work, not evidence of a user's deletion.
-                    var attempted = await NormalizeIdentitiesAsync(interruptedWrite.Items, ct);
-                    var known = (previous ?? []).Concat(attempted).Select(item => item.Identity).ToHashSet();
-                    previous = incoming.Where(item => known.Contains(item.Identity)).ToList();
-                }
-                reads.Add(new(link, account, snapshot, incoming, previous, previousStatus));
+                reads.Add(await ReadLinkAsync(playlist, link, previousStatuses[link.Id], confirmedEntries, ct));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 RecordFailure(link, ex);
-                await db.SaveChangesAsync(ct);
-                if (readOnly || service is not null && ex is PlatformReconnectRequiredException) throw;
+                if (readOnly || service is not null && ex is PlatformReconnectRequiredException)
+                {
+                    foreach (var other in links.Where(other => other.Id != link.Id))
+                        other.LastSyncStatus = previousStatuses[other.Id];
+                    await db.SaveChangesAsync(ct);
+                    throw;
+                }
             }
         }
 
@@ -143,7 +161,12 @@ public sealed partial class PlaylistSyncCoordinator(
         {
             // A daily fan-out must not write while one of the selected sources is unreadable.
             foreach (var read in reads) read.Link.LastSyncStatus = read.PreviousStatus;
-            if (service is null) playlist.NextSyncAt = clock.GetUtcNow().AddDays(1);
+            if (service is null)
+            {
+                now = clock.GetUtcNow();
+                var retryAt = links.Where(link => link.State == "active" && link.NextAttemptAt > now).Max(link => link.NextAttemptAt);
+                playlist.NextSyncAt = retryAt ?? now.AddDays(1);
+            }
             await db.SaveChangesAsync(ct);
             return;
         }
@@ -153,21 +176,14 @@ public sealed partial class PlaylistSyncCoordinator(
         foreach (var read in reads)
         {
             var link = read.Link;
-            if (link.SyncMode != "from_cantaro")
+            if (!read.AmbiguousWrite && link.SyncMode != "from_cantaro")
             {
-                var merged = PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks);
+                var merged = PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
+                    read.Acknowledged, read.OrderConflict, read.Positioned);
                 current = merged.Items;
                 read.OrderConflict = merged.OrderConflict;
             }
-            if (link.BaselineName is null) link.BaselineName = read.Snapshot.Name;
-            if (read.Snapshot.Name != link.BaselineName && read.Snapshot.Name != playlist.Name
-                && read.Snapshot.Name != link.RejectedName)
-            {
-                link.PendingName = read.Snapshot.Name;
-                // Approval covered the earlier observed name, not a subsequent external edit.
-                link.DesiredName = null;
-            }
-            else link.PendingName = null;
+            ObserveRemoteName(playlist, link, read.Snapshot.Name);
         }
         await PersistAtomicallyAsync(async () =>
         {
@@ -175,28 +191,37 @@ public sealed partial class PlaylistSyncCoordinator(
             foreach (var read in reads)
             {
                 // Persist accepted reads with canonical changes. An interrupted write restarts from this exact observed subset.
-                if (!read.OrderConflict)
-                    read.Link.BaselineJson = new PlaylistSyncBaseline(read.Items, read.Snapshot.Revision).Serialize();
-                if (read.OrderConflict) read.Link.LastSyncStatus = "order_conflict";
+                if (!read.AmbiguousWrite)
+                {
+                    read.Link.BaselineJson = read.CreateBaseline().Serialize();
+                    read.Link.PendingWriteJson = null;
+                }
+                if (read.AmbiguousWrite)
+                {
+                    read.Link.LastSyncStatus = "error";
+                    read.Link.LastError = InterruptedWriteMessage;
+                    read.Link.NextAttemptAt = null;
+                }
+                else if (read.OrderConflict)
+                {
+                    read.Link.LastSyncStatus = "order_conflict";
+                    read.Link.LastError = "Playlist order changed differently on linked platforms. Choose an order before syncing this copy.";
+                    read.Link.NextAttemptAt = null;
+                }
                 else read.Link.LastSyncStatus = readOnly ? read.PreviousStatus : "running";
             }
             await db.SaveChangesAsync(ct);
         }, ct);
 
         if (readOnly) return;
-        if (service is null && playlist.SyncEnabled)
+        if (service is null && playlist.SyncEnabled && createMissingLinks)
             await CreateMissingLinksAsync(playlist, reads, ct);
 
         foreach (var read in reads)
         {
             try
             {
-                if (read.OrderConflict)
-                {
-                    read.Link.LastError = "Playlist order changed differently on linked platforms. Choose an order before syncing this copy.";
-                    read.Link.NextAttemptAt = null;
-                    continue;
-                }
+                if (read.OrderConflict || read.AmbiguousWrite) continue;
                 if (read.Link.SyncMode != "import_only") await WriteLinkAsync(playlist, read, ct);
                 else
                 {
@@ -220,7 +245,8 @@ public sealed partial class PlaylistSyncCoordinator(
         => await db.Playlists.SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct)
             ?? throw new PlatformApiException("playlist_not_found", "Playlist not found.", 404);
 
-    private async Task<PlatformAccountContext> RequireAccountAsync(Playlist playlist, ServicePlaylistMapping link, CancellationToken ct)
+    private async Task<PlatformAccountContext> RequireAccountAsync(Playlist playlist, ServicePlaylistMapping link,
+        CancellationToken ct, bool bind = true)
     {
         var account = await db.ConnectedServiceAccounts.AsNoTracking().SingleOrDefaultAsync(item => item.Id == link.ConnectedServiceAccountId
             && item.UserId == playlist.UserId && item.Service == link.Service, ct);
@@ -228,18 +254,26 @@ public sealed partial class PlaylistSyncCoordinator(
             || (!string.IsNullOrEmpty(link.ExternalAccountId) && account.ExternalAccountId != link.ExternalAccountId))
             throw new PlatformApiException("account_changed", "Reconnect the linked platform account before syncing.", 409);
         ProviderReconnectState.RequireUsable(account);
-        link.UserId = playlist.UserId;
-        link.ExternalAccountId = account.ExternalAccountId;
+        if (bind)
+        {
+            link.UserId = playlist.UserId;
+            link.ExternalAccountId = account.ExternalAccountId;
+        }
         return new(playlist.UserId, account.Id, account.ExternalAccountId);
     }
 
     private IPlaylistSyncProvider Provider(string service) => providers.Single(provider => provider.PlatformId == service);
     private IPlaylistWriter Writer(string service) => writers.Single(writer => writer.PlatformId == service);
     private static bool IsProviderCooldown(string? status) => status is "rate_limited" or "quota_limited";
-    // Unavailable remote slots have no new metadata to import. Known identities still
-    // participate in reconciliation so loss of access never looks like a deletion.
-    private static IEnumerable<PlaylistRemoteTrack> KnownTracks(PlaylistRemoteSnapshot snapshot)
-        => snapshot.Tracks.Where(item => item.TrackId is not null || item.ObservationId is not null);
+    private static IEnumerable<PlaylistRemoteTrack> KnownTracks(PlaylistRemoteSnapshot snapshot, string service)
+        => snapshot.Tracks.Where(item => (item.IsAvailable || service != "youtube")
+            && (item.TrackId is not null || item.ObservationId is not null));
+
+    private Task<List<PlaylistSyncItem>> ReadKnownTracksAsync(PlaylistRemoteSnapshot snapshot, string service, CancellationToken ct)
+    {
+        var items = KnownTracks(snapshot, service).Select(item => PlaylistSyncItem.From(item, service));
+        return service == "youtube" ? Task.FromResult(items.ToList()) : NormalizeIdentitiesAsync(items, ct);
+    }
 
     private static void RequireComplete(PlaylistRemoteSnapshot snapshot)
     {
@@ -247,10 +281,174 @@ public sealed partial class PlaylistSyncCoordinator(
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
     }
 
+    private async Task<LinkRead> ReadLinkAsync(Playlist playlist, ServicePlaylistMapping link, string? previousStatus,
+        HashSet<Guid> confirmedEntries, CancellationToken ct)
+    {
+        var account = await RequireAccountAsync(playlist, link, ct);
+        var snapshot = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, ct);
+        RequireComplete(snapshot);
+        var incoming = await ReadKnownTracksAsync(snapshot, link.Service, ct);
+        incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries);
+        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
+        var previous = baseline?.Items;
+        if (previous is not null && link.Service != "youtube")
+            previous = await NormalizeIdentitiesAsync(previous, ct);
+        var ambiguousWrite = false;
+        if (PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { } pending)
+        {
+            var actual = ReadableTrackIds(snapshot);
+            var unavailable = UnavailableTrackIds(snapshot);
+            var write = pending.TrackWrite;
+            var target = write?.Target ?? pending.Items.Select(item => item.ExternalId)
+                .OfType<string>().Where(id => !unavailable.Contains(id)).ToArray();
+            var before = write?.Before ?? previous?.Select(item => item.ExternalId)
+                .OfType<string>().Where(id => !unavailable.Contains(id)).ToArray() ?? [];
+            var sameUnavailable = write is null || unavailable.SequenceEqual(write.Unavailable);
+            if (write?.Completed == true)
+            {
+                var attempted = link.Service == "youtube"
+                    ? pending.Items.Where(item => !write.Unavailable.Contains(item.ExternalId)).ToList()
+                    : await NormalizeIdentitiesAsync(pending.Items, ct);
+                // The post-write read verified the requested order. Compare
+                // subsequent removals and reorders against that verified order.
+                var protectedItems = previous?.Where(item => !before.Contains(item.ExternalId)).ToList();
+                previous = link.Service == "youtube"
+                    ? PlaylistSyncMerge.DeferMissing(protectedItems, attempted, true, _ => true, RemoteOccurrenceIdentity).Acknowledged
+                    : PlaylistSyncMerge.DeferMissing(protectedItems, attempted, playlist.AllowDuplicateTracks, _ => true).Acknowledged;
+            }
+            else if (sameUnavailable && (actual.SequenceEqual(target)
+                || link.Service == "youtube" && IsCompatiblePartialWrite(before, target, actual)))
+            {
+                previous = DeferUnavailableMembership(link, snapshot, previous, incoming).Acknowledged;
+            }
+            else if (!sameUnavailable || !actual.SequenceEqual(before)
+                || link.Service == "spotify" && (pending.ProviderRevision ?? baseline?.ProviderRevision) is { } revision
+                    && snapshot.Revision != revision)
+            {
+                ambiguousWrite = true;
+            }
+        }
+        if (link.Service == "youtube")
+            previous = PlaylistDestinationReadBindings.RebaseYouTubeMembership(previous, incoming)?.ToList();
+        var (acknowledged, deferred, positioned) = DeferUnavailableMembership(link, snapshot, previous, incoming);
+        return new(link, account, snapshot, incoming, previous, previousStatus)
+        {
+            Acknowledged = acknowledged,
+            Deferred = deferred,
+            Positioned = positioned,
+            AmbiguousWrite = ambiguousWrite,
+            OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
+        };
+    }
+
+    private static bool IsCompatiblePartialWrite(IReadOnlyList<string> before, IReadOnlyList<string> target,
+        IReadOnlyList<string> actual)
+    {
+        // A deletion phase can leave a subset of the original sequence. Resume
+        // only if all retained occurrences are present in compatible order,
+        // and there is evidence of both an applied and an outstanding deletion.
+        // A missing retained track or an intermediate reorder could be an edit
+        // after the write completed. Leave that state for review.
+        if (actual.Count >= before.Count) return false;
+        var desired = target.ToLookup(id => id, StringComparer.Ordinal);
+        var observed = actual.ToLookup(id => id, StringComparer.Ordinal);
+        var original = before.ToLookup(id => id, StringComparer.Ordinal);
+        if (observed.Any(group => group.Count() > original[group.Key].Count())
+            || original.Any(group => observed[group.Key].Count() < Math.Min(group.Count(), desired[group.Key].Count()))
+            || !observed.Any(group => group.Count() > desired[group.Key].Count()))
+            return false;
+        return actual.SequenceEqual(KeepOccurrences(before, observed))
+            && KeepOccurrences(actual, desired).SequenceEqual(KeepOccurrences(target, observed));
+
+        static IEnumerable<string> KeepOccurrences(IEnumerable<string> source, ILookup<string, string> included)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var id in source)
+            {
+                var count = counts.GetValueOrDefault(id);
+                if (count >= included[id].Count()) continue;
+                counts[id] = count + 1;
+                yield return id;
+            }
+        }
+    }
+
+    private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred, List<PlaylistSyncItem>? Positioned) DeferUnavailableMembership(
+        ServicePlaylistMapping link, PlaylistRemoteSnapshot snapshot,
+        IReadOnlyList<PlaylistSyncItem>? previous, List<PlaylistSyncItem> incoming)
+    {
+        if (link.Service != "youtube" || previous is null) return (incoming, [], null);
+        var unavailable = UnavailableTrackIds(snapshot);
+        if (unavailable.Length == 0) return (incoming, [], null);
+        var hasOpaqueId = unavailable.Any(IsOpaqueUnavailableId);
+        var unavailableIds = unavailable.ToHashSet(StringComparer.Ordinal);
+        var readableById = incoming.ToLookup(RemoteOccurrenceIdentity, StringComparer.Ordinal);
+        var byId = previous.Where(item => item.ExternalId is { } id && unavailableIds.Contains(id))
+            .GroupBy(RemoteOccurrenceIdentity, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistSyncItem>(group.Skip(readableById[group.Key].Count())),
+                StringComparer.Ordinal);
+        // A raw slot can carry a different track or observation today. Its video ID
+        // still identifies the previously acknowledged occurrence.
+        var positioned = new List<PlaylistSyncItem>();
+        var deferred = new List<PlaylistSyncItem>();
+        var readableIndex = 0;
+        foreach (var slot in snapshot.Tracks)
+        {
+            if (slot.IsAvailable)
+                positioned.Add(incoming[readableIndex++]);
+            else if (byId.TryGetValue(RemoteOccurrenceIdentity(slot.ExternalId), out var occurrences)
+                && occurrences.TryDequeue(out var item))
+            {
+                positioned.Add(item);
+                deferred.Add(item);
+            }
+        }
+        var knownPositions = deferred.Count > 0 ? positioned : null;
+        var acknowledged = positioned;
+        if (hasOpaqueId)
+        {
+            var opaque = PlaylistSyncMerge.DeferMissing(previous, positioned, true, _ => true, RemoteOccurrenceIdentity);
+            acknowledged = opaque.Acknowledged;
+            deferred.AddRange(opaque.Deferred);
+        }
+        return (acknowledged, deferred, knownPositions);
+    }
+
+    private static string RemoteOccurrenceIdentity(PlaylistSyncItem item)
+        => item.ExternalId is { Length: > 0 } id ? RemoteOccurrenceIdentity(id) : item.Identity;
+
+    private static string RemoteOccurrenceIdentity(string externalId) => $"remote:{externalId}";
+
+    private static bool IsOpaqueUnavailableId(string externalId)
+        => string.IsNullOrWhiteSpace(externalId) || externalId.StartsWith("!unavailable:", StringComparison.Ordinal);
+
+    private static string[] ReadableTrackIds(PlaylistRemoteSnapshot snapshot)
+        => snapshot.Tracks.Where(item => item.IsAvailable).Select(item => item.ExternalId).ToArray();
+
+    private static string[] UnavailableTrackIds(PlaylistRemoteSnapshot snapshot)
+        => snapshot.Tracks.Where(item => !item.IsAvailable).Select(item => item.ExternalId).ToArray();
+
+    private static void ObserveRemoteName(Playlist playlist, ServicePlaylistMapping link, string name)
+    {
+        link.BaselineName ??= name;
+        var matchesApproval = name == link.DesiredName;
+        if (name != link.BaselineName && !matchesApproval)
+            link.DesiredName = null;
+        link.PendingName = name != link.BaselineName && name != playlist.Name && name != link.RejectedName && !matchesApproval
+            ? name : null;
+    }
+
     private sealed record LinkRead(ServicePlaylistMapping Link, PlatformAccountContext Account,
         PlaylistRemoteSnapshot Snapshot, List<PlaylistSyncItem> Items, List<PlaylistSyncItem>? Previous,
         string? PreviousStatus = null)
     {
         public bool OrderConflict { get; set; }
+        public bool AmbiguousWrite { get; init; }
+        public List<PlaylistSyncItem>? Acknowledged { get; init; }
+        public List<PlaylistSyncItem> Deferred { get; init; } = [];
+        public List<PlaylistSyncItem>? Positioned { get; init; }
+
+        public PlaylistSyncBaseline CreateBaseline()
+            => new(Acknowledged ?? Items, Snapshot.Revision) { OrderConflict = OrderConflict };
     }
 }

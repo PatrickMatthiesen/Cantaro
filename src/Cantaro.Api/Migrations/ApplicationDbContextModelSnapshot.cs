@@ -2253,7 +2253,11 @@ namespace Cantaro.Api.Migrations
                     b.Property<int>("MatchAttemptCount")
                         .HasColumnType("integer");
 
+                    b.Property<string>("MatchProvenanceJson")
+                        .HasColumnType("text");
+
                     b.Property<string>("MatchStatus")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasColumnType("text");
 

@@ -95,11 +95,12 @@ public sealed class LyricsService(ApplicationDbContext dbContext, ILyricsProvide
 
     private async Task<LyricsResult> GetTrackLyricsAsync(Track track, int userId, CancellationToken cancellationToken)
     {
-        var facts = ProviderCatalogPolicy.SharedFacts(track, DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        var facts = ProviderCatalogPolicy.SharedFacts(track, now);
         if (facts is not null)
             return await GetPublicLyricsAsync(track.Id, facts, cancellationToken);
 
-        var usableIds = ObservationInput.Eligible(dbContext.TrackObservations.AsNoTracking(), DateTimeOffset.UtcNow)
+        var usableIds = ObservationInput.Eligible(dbContext.TrackObservations.AsNoTracking(), now)
             .Where(input => input.OwnerUserId == userId).Select(input => input.Id);
         var observation = await dbContext.PlaylistEntries.AsNoTracking()
             .Where(entry => entry.TrackId == track.Id && entry.Playlist != null && entry.Playlist.UserId == userId
@@ -109,8 +110,10 @@ public sealed class LyricsService(ApplicationDbContext dbContext, ILyricsProvide
             .Include(entry => entry.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem)
             .Select(entry => entry.TrackObservation)
             .FirstOrDefaultAsync(cancellationToken);
-        var input = ObservationInput.Read(observation, userId, DateTimeOffset.UtcNow)
-            ?? (await OwnedCandidateAnchorInput.LoadAsync(dbContext, userId, [track.Id], cancellationToken)).GetValueOrDefault(track.Id);
+        var input = ObservationInput.Read(observation, userId, now)
+            ?? (await OwnedCandidateAnchorInput.LoadAsync(dbContext, userId, [track.Id], cancellationToken)).GetValueOrDefault(track.Id)
+            ?? (await OwnedDetachedTrackInput.LoadAsync(dbContext, userId, track.Id, now, cancellationToken))
+                .FirstOrDefault(candidate => !string.IsNullOrWhiteSpace(candidate.Artist));
         return input is null
             ? Unavailable("The track has no current public facts or owned observation for a lyrics lookup.")
             : await GetInputLyricsAsync(track.Id, input, cancellationToken);

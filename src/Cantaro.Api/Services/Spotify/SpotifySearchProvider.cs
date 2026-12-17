@@ -15,8 +15,19 @@ public sealed class SpotifySearchProvider(
     private const int ResultLimit = 10;
     private readonly TrackMatchingOptions _matchingOptions = matchingOptions?.Value ?? new();
 
-    public async Task<IReadOnlyList<TrackMatchSearchCandidate>> SearchAsync(
+    public Task<IReadOnlyList<TrackMatchSearchCandidate>> SearchAsync(
         ObservationInput observation,
+        CancellationToken cancellationToken) =>
+        SearchCoreAsync(observation, enrichArtists: true, cancellationToken);
+
+    public Task<IReadOnlyList<TrackMatchSearchCandidate>> SearchForPlaylistAsync(
+        ObservationInput observation,
+        CancellationToken cancellationToken) =>
+        SearchCoreAsync(observation, enrichArtists: false, cancellationToken);
+
+    private async Task<IReadOnlyList<TrackMatchSearchCandidate>> SearchCoreAsync(
+        ObservationInput observation,
+        bool enrichArtists,
         CancellationToken cancellationToken)
     {
         var hypotheses = TrackObservationParser.ParseSearchHypotheses(observation);
@@ -37,7 +48,7 @@ public sealed class SpotifySearchProvider(
                 .ToArray();
             if (isrcMatches.Length > 0)
             {
-                return await ToEnrichedCandidatesAsync(isrcMatches, cancellationToken);
+                return await CreateCandidatesAsync(isrcMatches);
             }
         }
 
@@ -64,7 +75,7 @@ public sealed class SpotifySearchProvider(
             if (accepted is not null && CanStopBeforeRemainingQueries(
                 observation, metadata, isrc, searchHypotheses, index, accepted))
             {
-                return await ToEnrichedCandidatesAsync(tracks.DistinctBy(track => track.Id).ToArray(), cancellationToken);
+                return await CreateCandidatesAsync(tracks.DistinctBy(track => track.Id).ToArray());
             }
         }
 
@@ -77,7 +88,19 @@ public sealed class SpotifySearchProvider(
             }
         }
 
-        return await ToEnrichedCandidatesAsync(tracks.DistinctBy(track => track.Id).ToArray(), cancellationToken);
+        return await CreateCandidatesAsync(tracks.DistinctBy(track => track.Id).ToArray());
+
+        Task<IReadOnlyList<TrackMatchSearchCandidate>> CreateCandidatesAsync(
+            IReadOnlyList<SpotifyTrackSnapshot> matches)
+        {
+            if (enrichArtists)
+            {
+                return ToEnrichedCandidatesAsync(matches, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(ToCandidates(matches));
+        }
     }
 
     private static bool CanStopBeforeRemainingQueries(

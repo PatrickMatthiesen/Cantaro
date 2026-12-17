@@ -5,12 +5,102 @@ using Cantaro.Api.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
 
 public sealed class MusicSyncJobProcessorTests
 {
+    [PostgresFact]
+    public async Task ProcessNextAsync_ClaimsJobsAcrossContextsAndSkipsTheClaimedJob()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (oldest, next) = await SeedClaimJobsAsync(db);
+        var blocking = new BlockingProgressPlatformService();
+        var firstWorker = CreateProcessor(db, blocking);
+
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var firstRun = firstWorker.ProcessNextAsync(cancellation.Token);
+        try
+        {
+            await blocking.ProgressPersisted.Task.WaitAsync(cancellation.Token);
+            await using var secondDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseNpgsql(db.Database.GetConnectionString()).Options);
+            var otherPlatform = new StubPlatformService();
+            var secondWorker = CreateProcessor(secondDb, otherPlatform);
+            Assert.True(await secondWorker.ProcessNextAsync(cancellation.Token));
+            Assert.False(await secondWorker.ProcessNextAsync(cancellation.Token));
+            Assert.Equal(["second"], otherPlatform.SyncedPlaylistIds);
+            Assert.Equal(MusicSyncJobStatuses.Running, (await secondDb.MusicSyncJobs.FindAsync(oldest))!.Status);
+            Assert.Equal(MusicSyncJobStatuses.Completed, (await secondDb.MusicSyncJobs.FindAsync(next))!.Status);
+        }
+        finally
+        {
+            blocking.AllowCompletion.TrySetResult();
+            await firstRun;
+        }
+        Assert.True(await firstRun);
+        Assert.Equal(MusicSyncJobStatuses.Completed, (await db.MusicSyncJobs.FindAsync(oldest))!.Status);
+    }
+
+    [PostgresFact]
+    public async Task ProcessNextAsync_RecoversRunningJobAfterClaimSessionEnds()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (oldest, _) = await SeedClaimJobsAsync(db);
+        var settings = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Pooling = false };
+        await using var stoppedWorker = new NpgsqlConnection(settings.ConnectionString);
+        await stoppedWorker.OpenAsync();
+        await using var command = stoppedWorker.CreateCommand();
+        command.CommandText = "SELECT pg_try_advisory_lock(hashtextextended('cantaro:music-job:' || CAST(@id AS text), 0))";
+        command.Parameters.AddWithValue("id", oldest);
+        Assert.Equal(true, await command.ExecuteScalarAsync());
+        var platform = new StubPlatformService();
+        var processor = CreateProcessor(db, platform);
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.False(await processor.ProcessNextAsync(default));
+        Assert.Equal(["second"], platform.SyncedPlaylistIds);
+
+        await stoppedWorker.CloseAsync();
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal(["second", "first"], platform.SyncedPlaylistIds);
+        Assert.Equal(MusicSyncJobStatuses.Completed, (await db.MusicSyncJobs.FindAsync(oldest))!.Status);
+    }
+
+    private static async Task<(Guid Oldest, Guid Next)> SeedClaimJobsAsync(ApplicationDbContext db)
+    {
+        db.Users.AddRange(TestUserFactory.Create(741, "claim-first@example.test"),
+            TestUserFactory.Create(742, "claim-second@example.test"));
+        var firstAccount = new ConnectedServiceAccount { UserId = 741, Service = "test", ExternalAccountId = "first" };
+        var secondAccount = new ConnectedServiceAccount { UserId = 742, Service = "test", ExternalAccountId = "second" };
+        db.ConnectedServiceAccounts.AddRange(firstAccount, secondAccount);
+        await db.SaveChangesAsync();
+        var now = DateTimeOffset.UtcNow;
+        static MusicSyncJob CreateJob(ConnectedServiceAccount account, string status, DateTimeOffset createdAt) => new()
+        {
+            Id = Guid.NewGuid(), UserId = account.UserId, ConnectedServiceAccountId = account.Id, Service = account.Service,
+            Status = status, PlaylistCount = 1, SongCount = 3,
+            PlaylistsJson = JsonSerializer.Serialize(new[]
+            {
+                new MusicSyncJobPlaylist(account.ExternalAccountId, account.ExternalAccountId, 3)
+            }),
+            CreatedAt = createdAt, UpdatedAt = createdAt
+        };
+        var oldest = CreateJob(firstAccount, MusicSyncJobStatuses.Running, now.AddMinutes(-1));
+        var next = CreateJob(secondAccount, MusicSyncJobStatuses.Queued, now);
+        db.MusicSyncJobs.AddRange(oldest, next);
+        await db.SaveChangesAsync();
+        return (oldest.Id, next.Id);
+    }
+
+    private static MusicSyncJobProcessor CreateProcessor(ApplicationDbContext db, IPlatformService platform)
+        => new(db, new PlatformRegistry([platform]), new MusicSyncThrottleService(),
+            NullLogger<MusicSyncJobProcessor>.Instance, new OutboundPlaylistSyncService(db, []));
+
     [PostgresTheory]
     [InlineData("spotify", MusicSyncJobStatuses.Queued)]
     [InlineData("youtube", MusicSyncJobStatuses.Running)]

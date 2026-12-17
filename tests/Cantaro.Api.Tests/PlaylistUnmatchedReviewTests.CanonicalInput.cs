@@ -94,6 +94,27 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.Null(entry.TrackObservationId);
     }
 
+    [Fact]
+    public async Task CanonicalReview_UsesDetachedInputOnlyWhileTheOwnerMatchIsValid()
+    {
+        await using var scope = await Scope.CreateAsync("spotify", relational: true);
+        var (entry, _) = await AddCanonicalReviewEntryAsync(scope, anchor: false);
+        var observation = scope.Entry.TrackObservation!;
+        observation.TrackId = entry.TrackId;
+        observation.MatchStatus = TrackMatchingStatuses.Matched;
+        await scope.Db.SaveChangesAsync();
+        var library = new MusicLibraryQueryService(scope.Db);
+        Assert.True(await library.RemoveEntryFromPlaylistAsync(scope.Entry.Id, scope.Entry.PlaylistId, scope.UserId, default));
+
+        var listed = Assert.Single(await scope.Review.ListAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, default));
+        Assert.Equal("Everything Goes On", listed.Title);
+        Assert.Equal("Porter Robinson", listed.Artist);
+        observation.MatchStatus = TrackMatchingStatuses.NoMatch;
+        await scope.Db.SaveChangesAsync();
+        var invalidated = Assert.Single(await scope.Review.ListAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, default));
+        Assert.Equal("Unknown track", invalidated.Title);
+    }
+
     [Theory]
     [InlineData("other-owner", false)]
     [InlineData("expired", false)]

@@ -11,6 +11,8 @@ public sealed class OutboundPlaylistSyncService(
 {
     private const string PendingDestinationPrefix = "pending:";
 
+    internal bool UsesCoordinator => coordinator is not null;
+
     public async Task<string?> ValidateAsync(
         PlatformAccountContext account, string service, Guid playlistId, string? requestedDestinationId,
         CancellationToken cancellationToken)
@@ -44,30 +46,17 @@ public sealed class OutboundPlaylistSyncService(
     {
         if (coordinator is not null)
         {
-            var linked = await PrepareCoordinatorAsync(account, service, playlistId,
-                requestedDestinationId, cancellationToken);
+            var linked = await PrepareJobExportAsync(account, service, playlistId, requestedDestinationId, cancellationToken);
             ThrowIfCooldown(linked, service);
-            if (linked is null)
-                await coordinator.CreateLinkAsync(account, playlistId, service, cancellationToken);
-            await coordinator.QueueAsync(account.UserId, playlistId, service, cancellationToken);
-            await coordinator.RunAsync(account.UserId, playlistId, service, cancellationToken);
-            linked = await dbContext.ServicePlaylistMappings.AsNoTracking().SingleOrDefaultAsync(item =>
-                item.PlaylistId == playlistId && item.UserId == account.UserId
-                && item.Service == service && item.ConnectedServiceAccountId == account.ConnectedServiceAccountId
-                && item.ExternalAccountId == account.ExpectedExternalAccountId && item.State == "active",
-                cancellationToken);
-            if (linked is null)
-                throw new PlatformApiException("playlist_sync_failed",
-                    "The linked playlist is unavailable. Review its connection before retrying.", 409);
-            ThrowIfCooldown(linked, service);
-            if (linked.LastSyncStatus == "reconnect_required")
-                throw new PlatformReconnectRequiredException(linked.LastError ?? "Reconnect the provider to resume.");
-            if (linked.LastSyncStatus == "partial")
-                throw new PlatformApiException("unmatched_tracks",
-                    $"{linked.UnresolvedCount} tracks remain unmatched. Matched tracks were synced; resolve the remaining matches.", 422);
-            if (linked.LastSyncStatus != "success")
-                throw new PlatformApiException("playlist_sync_failed",
-                    linked.LastError ?? "The linked playlist did not finish syncing. Review its status before retrying.", 409);
+            await StartLinkedJobAsync(linked, null, cancellationToken);
+            var outcome = await FindJobLinkAsync(account, service, linked.Id, playlistId, linked.ServicePlaylistId, cancellationToken);
+            ThrowIfCooldown(outcome, service);
+            if (outcome?.LastSyncStatus == "reconnect_required")
+                throw new PlatformReconnectRequiredException(outcome.LastError ?? "Reconnect the provider to resume.");
+            if (IsAwaitingSync(outcome))
+                throw new PlatformApiException("sync_in_progress", "The linked playlist is still syncing.", 409,
+                    TimeSpan.FromSeconds(1));
+            RequireSyncSuccess(outcome);
             return playlistId;
         }
         var prepared = await PrepareAsync(account, service, playlistId, requestedDestinationId, cancellationToken);
@@ -168,6 +157,75 @@ public sealed class OutboundPlaylistSyncService(
         }
 
         return playlistId;
+    }
+
+    internal Task<ServicePlaylistMapping?> FindJobLinkAsync(
+        PlatformAccountContext account, string service, Guid? mappingId, Guid? playlistId,
+        string? remoteId, CancellationToken ct)
+        => dbContext.ServicePlaylistMappings.AsNoTracking().SingleOrDefaultAsync(link =>
+            link.UserId == account.UserId && link.ConnectedServiceAccountId == account.ConnectedServiceAccountId
+            && link.ExternalAccountId == account.ExpectedExternalAccountId && link.Service == service
+            && (mappingId == null || link.Id == mappingId)
+            && (playlistId == null || link.PlaylistId == playlistId)
+            && (remoteId == null || link.ServicePlaylistId == remoteId)
+            && (mappingId != null || link.State == "active"), ct);
+
+    internal async Task<ServicePlaylistMapping> PrepareJobExportAsync(
+        PlatformAccountContext account, string service, Guid playlistId, string? destinationId, CancellationToken ct)
+    {
+        var link = await PrepareCoordinatorAsync(account, service, playlistId, destinationId, ct);
+        if (link is not null) return link;
+
+        await coordinator!.CreateLinkAsync(account, playlistId, service, ct);
+        return await PrepareCoordinatorAsync(account, service, playlistId, destinationId, ct)
+            ?? throw new PlatformApiException("playlist_sync_failed", "The linked playlist is unavailable.", 409);
+    }
+
+    internal async Task StartLinkedJobAsync(
+        ServicePlaylistMapping link, Action? recordLink, CancellationToken ct)
+    {
+        await coordinator!.WithPlaylistLeaseAsync(link.UserId, link.PlaylistId, async token =>
+        {
+            var account = new PlatformAccountContext(link.UserId, link.ConnectedServiceAccountId, link.ExternalAccountId);
+            var current = await FindJobLinkAsync(account, link.Service, link.Id, link.PlaylistId, link.ServicePlaylistId, token);
+            if (current is not { State: "active" } || current.SyncMode != link.SyncMode)
+                throw new PlatformApiException("playlist_link_unavailable", "Review this platform link before syncing it.", 409);
+
+            // Save the job checkpoint with the queued link so a restarted worker can
+            // observe the result without resetting attempts or matching progress.
+            recordLink?.Invoke();
+            if (IsAwaitingSync(current))
+                await dbContext.SaveChangesAsync(token);
+            else
+                await coordinator.QueueAsync(link.UserId, link.PlaylistId, link.Service, token);
+        }, ct);
+
+        // The scheduled entry point rechecks the due time under its lease. It also
+        // avoids a second provider read if the background scheduler finished first.
+        dbContext.ChangeTracker.Clear();
+        try { await coordinator.RunScheduledLinkAsync(link.UserId, link.PlaylistId, link.Id, automaticEnabled: false, ct); }
+        catch (PlatformApiException ex) when (ex.Code == "sync_in_progress") { }
+    }
+
+    internal static bool IsAwaitingSync(ServicePlaylistMapping? link)
+        => link is { State: "active", NextAttemptAt: not null, LastSyncStatus:
+            "pending" or "running" or "rate_limited" or "quota_limited" or "reconnect_required" or "error" };
+
+    internal static ServicePlaylistMapping RequireSyncSuccess(ServicePlaylistMapping? link)
+    {
+        if (link is not { State: "active" })
+            throw new PlatformApiException("playlist_sync_failed",
+                link?.LastError ?? "The linked playlist is unavailable. Review its connection before retrying.", 409);
+        if (link.LastSyncStatus == "partial")
+            throw new PlatformApiException("unmatched_tracks",
+                $"{link.UnresolvedCount} tracks remain unmatched. Matched tracks were synced; resolve the remaining matches.", 422);
+        if (link.LastSyncStatus == "order_conflict")
+            throw new PlatformApiException("order_conflict",
+                link.LastError ?? "Choose a playlist order before syncing this copy.", 409);
+        if (link.LastSyncStatus != "success")
+            throw new PlatformApiException("playlist_sync_failed",
+                link.LastError ?? "The linked playlist did not finish syncing. Review its status before retrying.", 409);
+        return link;
     }
 
     private async Task<PreparedExport> PrepareAsync(

@@ -12,24 +12,25 @@ public sealed partial class PlaylistSyncCoordinator
             var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount).SingleOrDefaultAsync(item => item.Id == mappingId
                 && item.PlaylistId == playlistId && item.UserId == userId && item.State == "active", token)
                 ?? throw new PlatformApiException("link_not_found", "Playlist link not found.", 404);
-            if (link.LastSyncStatus != "order_conflict")
+            if (link.LastSyncStatus != "order_conflict" && PlaylistSyncBaseline.Parse(link.BaselineJson)?.OrderConflict != true)
                 throw new PlatformApiException("order_already_resolved", "This playlist no longer has an order conflict.", 409);
-            var account = await RequireAccountAsync(playlist, link, token);
-            var remote = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, token);
-            RequireComplete(remote);
             var confirmedEntries = new HashSet<Guid>();
-            var incoming = await NormalizeIdentitiesAsync(KnownTracks(remote).Select(item => PlaylistSyncItem.From(item, link.Service)), token);
-            incoming = await BindDestinationChoicesAsync(link, account, incoming, token, confirmedEntries);
-            var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
-            var previous = baseline is null ? null : await NormalizeIdentitiesAsync(baseline.Items, token);
+            var read = await ReadLinkAsync(playlist, link, link.LastSyncStatus, confirmedEntries, token);
+            if (read.AmbiguousWrite)
+                throw new PlatformApiException("interrupted_playlist_write",
+                    InterruptedWriteMessage, 409);
             var current = await ReadItemsAsync(playlistId, token);
             var merged = link.SyncMode == "from_cantaro" ? current
-                : PlaylistSyncMerge.Merge(current, previous, incoming, playlist.AllowDuplicateTracks).Items;
-            if (use == "platform") merged = UseRemoteOrder(merged, incoming);
+                : PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
+                    read.Acknowledged, orderConflict: true, positioned: read.Positioned).Items;
+            if (use == "platform") merged = UseRemoteOrder(merged, read.Items);
             await PersistAtomicallyAsync(async () =>
             {
                 await SaveItemsAsync(playlist, merged, token, confirmedEntries);
-                link.BaselineJson = new PlaylistSyncBaseline(incoming, remote.Revision).Serialize();
+                read.OrderConflict = false;
+                link.BaselineJson = read.CreateBaseline().Serialize();
+                link.PendingWriteJson = null;
+                ObserveRemoteName(playlist, link, read.Snapshot.Name);
                 link.LastSyncStatus = "pending";
                 link.LastError = null;
                 link.NextAttemptAt = clock.GetUtcNow();

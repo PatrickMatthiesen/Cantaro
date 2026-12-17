@@ -177,7 +177,8 @@ builder.Services.AddHostedService<PlaylistSyncScheduler>();
 builder.Services.AddScoped<IPlaylistWriter, YouTubePlaylistWriter>();
 builder.Services.AddScoped<IPlaylistWriter, SpotifyPlaylistWriter>();
 builder.Services.AddHostedService<MusicSyncJobWorker>();
-builder.Services.AddHostedService<TrackMatchingWorker>();
+if (builder.Configuration.GetValue("TrackMatching:WorkerEnabled", true))
+    builder.Services.AddHostedService<TrackMatchingWorker>();
 builder.Services.AddHostedService<MediaProviderOperationWorker>();
 builder.Services.AddHostedService<MediaObservationRetentionWorker>();
 builder.Services.AddHostedService<MediaLibraryImportWorker>();

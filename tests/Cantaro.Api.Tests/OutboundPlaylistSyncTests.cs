@@ -549,6 +549,142 @@ public sealed class OutboundPlaylistSyncTests
             TimeSpan.FromHours(2), TimeSpan.FromHours(3));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LinkedImport_UsesPersistedRefreshResult(bool rejectRead)
+    {
+        await using var db = CreateDb();
+        var (playlist, link, job) = await SeedLinkedJobAsync(db, export: false);
+        var provider = new CoordinatorPlatform
+        {
+            ReadFailure = rejectRead ? new PlatformApiException("provider_rejected", "Refresh rejected.", 403) : null
+        };
+        var processor = CreateProcessor(db, provider, new RecordingWriter());
+
+        Assert.True(await processor.ProcessNextAsync(default));
+
+        var persisted = await db.MusicSyncJobs.FindAsync(job.Id);
+        var result = Assert.Single(SyncJobsController.ToResponse(persisted!).Results);
+        Assert.Equal(!rejectRead, result.Success);
+        Assert.Equal(playlist.Id.ToString(), result.CantaroPlaylistId);
+        Assert.Equal(link.ServicePlaylistId, result.ServicePlaylistId);
+        Assert.Equal(1, provider.Reads);
+        Assert.Equal(rejectRead ? "playlist_sync_failed" : null, result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task ExportJob_WaitsForMatchingBatchesAndRecordsOnlyTheFinalResult()
+    {
+        await using var db = CreateDb();
+        var (playlist, link, job) = await SeedLinkedJobAsync(db, export: true, trackCount: 26);
+        var provider = new CoordinatorPlatform();
+        var writer = new RecordingWriter();
+        var coordinator = new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var processor = CreateProcessor(db, provider, writer, coordinator);
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        var pendingJob = await db.MusicSyncJobs.AsNoTracking().SingleAsync();
+        var pendingLink = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.Equal(job.Id, pendingJob.Id);
+        Assert.Equal(MusicSyncJobStatuses.Queued, pendingJob.Status);
+        Assert.Equal(0, pendingJob.ProcessedPlaylistCount);
+        Assert.Null(pendingJob.ResultsJson);
+        Assert.Equal("pending", pendingLink.LastSyncStatus);
+        Assert.NotNull(pendingLink.NextAttemptAt);
+        Assert.Equal(25, provider.Resolutions);
+
+        Assert.False(await CreateProcessor(db, provider, writer, coordinator).ProcessNextAsync(default));
+        Assert.Equal(25, provider.Resolutions);
+        Assert.Empty(writer.Writes);
+
+        // The scheduler invokes RunAsync for due links.
+        await coordinator.RunAsync(playlist.UserId, playlist.Id, link.Service, default);
+        Assert.Equal(26, provider.Resolutions);
+        Assert.True(await CreateProcessor(db, provider, writer, coordinator).ProcessNextAsync(default));
+        var completed = await db.MusicSyncJobs.AsNoTracking().SingleAsync();
+        Assert.Equal(MusicSyncJobStatuses.Failed, completed.Status);
+        Assert.Equal(1, completed.ProcessedPlaylistCount);
+        Assert.Equal("unmatched_tracks", Assert.Single(SyncJobsController.ToResponse(completed).Results).ErrorCode);
+        Assert.Equal(26, provider.Resolutions);
+    }
+
+    [Fact]
+    public async Task LinkedJob_CooldownDoesNotBlockAnotherJobOrRestartProviderWork()
+    {
+        await using var db = CreateDb();
+        var (_, link, job) = await SeedLinkedJobAsync(db, export: true);
+        var retryAt = DateTimeOffset.UtcNow.AddHours(1);
+        link.LastSyncStatus = "rate_limited";
+        link.NextAttemptAt = retryAt;
+        var healthy = new MusicSyncJob
+        {
+            Id = Guid.NewGuid(), UserId = 43, ConnectedServiceAccountId = 100, Service = "test",
+            Status = MusicSyncJobStatuses.Queued, PlaylistCount = 1,
+            PlaylistsJson = JsonSerializer.Serialize(new[] { new MusicSyncJobPlaylist("healthy", "Healthy", 0) }),
+            CreatedAt = job.CreatedAt.AddSeconds(1), UpdatedAt = job.CreatedAt.AddSeconds(1)
+        };
+        db.MusicSyncJobs.Add(healthy);
+        await db.SaveChangesAsync();
+        var provider = new CoordinatorPlatform();
+        var writer = new RecordingWriter();
+        var processor = CreateProcessor(db, provider, writer);
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.False(await processor.ProcessNextAsync(default));
+
+        Assert.Equal(0, provider.Reads);
+        Assert.Equal(retryAt, (await db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).NextAttemptAt);
+        var jobs = await db.MusicSyncJobs.AsNoTracking().ToDictionaryAsync(item => item.Id);
+        Assert.Equal(MusicSyncJobStatuses.Queued, jobs[job.Id].Status);
+        Assert.Equal(MusicSyncJobStatuses.Completed, jobs[healthy.Id].Status);
+    }
+
+    private static async Task<(Playlist Playlist, ServicePlaylistMapping Link, MusicSyncJob Job)> SeedLinkedJobAsync(
+        ApplicationDbContext db, bool export, int trackCount = 0)
+    {
+        var playlist = await SeedAsync(db);
+        for (var index = 0; index < trackCount; index++)
+            AddTrack(db, playlist, index, $"track-{index}", "spotify");
+
+        var link = new ServicePlaylistMapping
+        {
+            Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = playlist.UserId,
+            ConnectedServiceAccountId = 99, ExternalAccountId = "original-account",
+            Service = "youtube", ServicePlaylistId = "linked",
+            SyncMode = export ? "from_cantaro" : "import_only",
+            LastSyncStatus = "success", LastSyncedAt = DateTimeOffset.UtcNow.AddDays(-1),
+            BaselineJson = new PlaylistSyncBaseline([]).Serialize()
+        };
+        var job = new MusicSyncJob
+        {
+            Id = Guid.NewGuid(), UserId = playlist.UserId, ConnectedServiceAccountId = 99, Service = "youtube",
+            Status = MusicSyncJobStatuses.Queued, PlaylistCount = 1, SongCount = trackCount,
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+            PlaylistsJson = JsonSerializer.Serialize(new[]
+            {
+                new MusicSyncJobPlaylist("linked", playlist.Name, trackCount, export ? playlist.Id : null, "original-account")
+            })
+        };
+        db.ServicePlaylistMappings.Add(link);
+        db.MusicSyncJobs.Add(job);
+        await db.SaveChangesAsync();
+        return (playlist, link, job);
+    }
+
+    private static MusicSyncJobProcessor CreateProcessor(ApplicationDbContext db, CoordinatorPlatform provider,
+        RecordingWriter writer, PlaylistSyncCoordinator? coordinator = null)
+    {
+        coordinator ??= new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        return new MusicSyncJobProcessor(db,
+            new PlatformRegistry([new NoImportPlatform(), new MusicSyncJobProcessorTests.StubPlatformService()]),
+            new MusicSyncThrottleService(), NullLogger<MusicSyncJobProcessor>.Instance,
+            new OutboundPlaylistSyncService(db, [writer], coordinator));
+    }
+
     private static ApplicationDbContext CreateDb() => new(new DbContextOptionsBuilder<ApplicationDbContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
@@ -625,14 +761,24 @@ public sealed class OutboundPlaylistSyncTests
             => Task.FromResult<IReadOnlyList<PlaylistRemoteCatalogItem>>([]);
         public List<string> RemoteIds { get; set; } = [];
         public Dictionary<string, Guid> KnownTrackIds { get; } = [];
+        public PlatformApiException? ReadFailure { get; init; }
+        public int Reads { get; private set; }
+        public int Resolutions { get; private set; }
         public Task<PlaylistRemoteSnapshot> ReadAsync(PlatformAccountContext account, string playlistId,
             CancellationToken cancellationToken)
-            => Task.FromResult(new PlaylistRemoteSnapshot(playlistId, "Local songs",
+        {
+            Reads++;
+            if (ReadFailure is not null) throw ReadFailure;
+            return Task.FromResult(new PlaylistRemoteSnapshot(playlistId, "Local songs",
                 RemoteIds.Select((id, index) => new PlaylistRemoteTrack(id,
                     KnownTrackIds.TryGetValue(id, out var trackId) ? trackId : null, null, id, index)).ToList()));
+        }
         public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry,
             CancellationToken cancellationToken)
-            => Task.FromResult(entry.Track?.ProviderItems.FirstOrDefault(source => source.SourceType == Service)?.ExternalId);
+        {
+            Resolutions++;
+            return Task.FromResult(entry.Track?.ProviderItems.FirstOrDefault(source => source.SourceType == Service)?.ExternalId);
+        }
         public Task RenameAsync(PlatformAccountContext account, string playlistId, string name,
             CancellationToken cancellationToken) => Task.CompletedTask;
         public Task DeleteAsync(PlatformAccountContext account, string playlistId,

@@ -461,6 +461,8 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
                 .HasForeignKey(e => e.TrackId)
                 .OnDelete(DeleteBehavior.SetNull);
 
+            entity.Property(e => e.MatchStatus).IsConcurrencyToken();
+
             entity.HasMany(e => e.Candidates)
                 .WithOne(c => c.TrackObservation)
                 .HasForeignKey(c => c.TrackObservationId)

@@ -37,6 +37,7 @@ function ConfiguredMusicPage({ musicLyricsAllowed }: { musicLyricsAllowed: boole
         librarySongs={page.library.songs}
         onSelectSong={(song) => page.setRoute({ kind: 'song', songId: song.id })}
         onUpdateSong={page.updateSong}
+        onRefreshLibrary={page.refreshLibrary}
         playlists={page.library.playlists}
         onBack={() => page.setRoute({ kind: 'home' })}
       />

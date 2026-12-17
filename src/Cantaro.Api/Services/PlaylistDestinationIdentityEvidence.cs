@@ -54,15 +54,25 @@ internal static class PlaylistDestinationIdentityEvidence
         // Restrict reassignment checks to keys from eligible proofs, never the
         // whole catalog. Keep all assignments so any conflicting track rejects it.
         var assignments = new Dictionary<string, List<Guid>>(StringComparer.Ordinal);
+        var rejected = new HashSet<string>(StringComparer.Ordinal);
+        var rejectedKeys = db.TrackObservations.AsNoTracking().Where(observation =>
+            observation.OwnerUserId == account.UserId && observation.SourceType == service
+            && observation.MatchStatus == TrackMatchingStatuses.NotMusic).Select(observation => observation.ExternalId);
         foreach (var keys in savedByEntry.Values.SelectMany(items => items)
             .Select(saved => saved.ExternalId!).Distinct(StringComparer.Ordinal).Chunk(BatchSize))
         {
-            var sources = await db.ProviderCatalogItems.AsNoTracking()
+            var sources = await ProviderCatalogPolicy.CurrentSources(db.ProviderCatalogItems.AsNoTracking(), DateTimeOffset.UtcNow)
                 .Where(source => source.SourceType == service && keys.Contains(source.ExternalId))
+                .Select(source => new { source.ExternalId, source.TrackId })
+                .Concat(rejectedKeys.Where(id => keys.Contains(id)).Select(id => new { ExternalId = id, TrackId = (Guid?)null }))
                 .ToListAsync(ct);
             foreach (var source in sources)
             {
-                if (!ProviderCatalogPolicy.IsVerified(source, DateTimeOffset.UtcNow)) continue;
+                if (source.TrackId is null)
+                {
+                    rejected.Add(source.ExternalId);
+                    continue;
+                }
                 if (!assignments.TryGetValue(source.ExternalId, out var tracks))
                     assignments[source.ExternalId] = tracks = [];
                 tracks.Add(source.TrackId!.Value);
@@ -73,26 +83,28 @@ internal static class PlaylistDestinationIdentityEvidence
         {
             if (!savedByEntry.TryGetValue(entry.Id, out var savedResults)) return null;
             var trackId = entry.TrackId;
-            return savedResults.FirstOrDefault(saved => saved.ManualConfirmation == manualConfirmation
+            return savedResults.FirstOrDefault(saved => saved.ManualConfirmation == manualConfirmation && !rejected.Contains(saved.ExternalId!)
                 && (!assignments.TryGetValue(saved.ExternalId!, out var tracks)
                     || tracks.All(id => id == trackId)))?.ExternalId;
         }
 
         var identities = new Dictionary<Guid, string>();
         var remaining = new List<PlaylistEntry>();
+        var associations = new ProviderRecordingAssociations(db);
         foreach (var entry in entries)
         {
             ct.ThrowIfCancellationRequested();
             if (entry.TrackObservation is { } attached
-                && attached.OwnerUserId != account.UserId)
-            {
-                remaining.Add(entry);
+                && (attached.OwnerUserId != account.UserId || attached.MatchStatus == TrackMatchingStatuses.NotMusic))
                 continue;
-            }
             var confirmed = FindSaved(entry, manualConfirmation: true);
             var observation = entry.TrackObservation;
             var trackId = entry.TrackId;
             if (confirmed is not null) identities[entry.Id] = confirmed;
+            else if (trackId is not null && observation is not null
+                && (observation.TrackId != trackId || (!ProviderRecordingAssociations.IsLegacyPrivateResult(observation)
+                    && !await associations.CanReuseObservationResultAsync(observation, account.UserId, ct))))
+                continue;
             else if (observation?.SourceType == service
                 && ProviderCatalogPolicy.HasOwnedInput(observation, account.UserId)
                 && (trackId is null || observation.TrackId == trackId))
@@ -112,7 +124,8 @@ internal static class PlaylistDestinationIdentityEvidence
                     && item.TrackObservation.OwnerUserId == account.UserId)
                 .OrderBy(item => item.TrackObservation!.ExternalId).ToListAsync(ct);
             foreach (var member in owned)
-                if (ObservationInput.Read(member.TrackObservation, account.UserId, DateTimeOffset.UtcNow) is not null)
+                if (!ownedByTrack.ContainsKey(member.TrackId!.Value)
+                    && await associations.CanReuseObservationResultAsync(member.TrackObservation!, account.UserId, ct))
                     ownedByTrack.TryAdd(member.TrackId!.Value, member.TrackObservation!.ExternalId);
         }
         var publicByTrack = new Dictionary<Guid, string>();
@@ -121,7 +134,7 @@ internal static class PlaylistDestinationIdentityEvidence
         {
             var sources = await db.ProviderCatalogItems.AsNoTracking()
                 .Where(source => source.TrackId != null && trackIds.Contains(source.TrackId.Value) && source.SourceType == service
-                    && source.AssociationState == RecordingAssociationState.Verified)
+                    && source.AssociationState == RecordingAssociationState.Verified && !rejectedKeys.Contains(source.ExternalId))
                 .OrderBy(source => source.ExternalId).ToListAsync(ct);
             foreach (var source in sources)
                 if (ProviderCatalogPolicy.IsVerified(source, DateTimeOffset.UtcNow))

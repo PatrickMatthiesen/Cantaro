@@ -31,17 +31,32 @@ public class MusicLibraryController(
     }
 
     [HttpPost("playlists/{playlistId:guid}/songs/{trackId:guid}")]
-    public async Task<ActionResult> AddSong(Guid playlistId, Guid trackId, [FromQuery] string? youtubeVideoId, CancellationToken cancellationToken)
-        => await _musicLibraryQueryService.AddCanonicalSongToPlaylistAsync(
-            trackId, playlistId, await GetCurrentUserIdAsync(), cancellationToken)
-            ? NoContent() : NotFound();
+    public async Task<ActionResult> AddSong(Guid playlistId, Guid trackId, CancellationToken cancellationToken)
+        => await EditPlaylistAsync(userId => _musicLibraryQueryService.AddCanonicalSongToPlaylistAsync(
+            trackId, playlistId, userId, cancellationToken));
 
     [HttpDelete("playlists/{playlistId:guid}/songs/{trackId:guid}")]
     public async Task<ActionResult> RemoveSong(Guid playlistId, Guid trackId,
-        [FromQuery] string? youtubeVideoId, CancellationToken cancellationToken, [FromQuery] Guid? entryId = null)
-        => await _musicLibraryQueryService.RemoveCanonicalSongFromPlaylistAsync(
-            trackId, playlistId, await GetCurrentUserIdAsync(), cancellationToken, entryId)
-            ? NoContent() : NotFound();
+        CancellationToken cancellationToken, [FromQuery] Guid? entryId = null)
+        => await EditPlaylistAsync(userId => _musicLibraryQueryService.RemoveCanonicalSongFromPlaylistAsync(
+            trackId, playlistId, userId, cancellationToken, entryId));
+
+    [HttpDelete("playlists/{playlistId:guid}/entries/{entryId:guid}")]
+    public async Task<ActionResult> RemoveEntry(Guid playlistId, Guid entryId, CancellationToken cancellationToken)
+        => await EditPlaylistAsync(userId => _musicLibraryQueryService.RemoveEntryFromPlaylistAsync(
+            entryId, playlistId, userId, cancellationToken));
+
+    private async Task<ActionResult> EditPlaylistAsync(Func<int, Task<bool>> edit)
+    {
+        try
+        {
+            return await edit(await GetCurrentUserIdAsync()) ? NoContent() : NotFound();
+        }
+        catch (PlatformApiException exception) when (exception.Code == "sync_in_progress")
+        {
+            return Conflict(new { exception.Code, exception.Message });
+        }
+    }
 
     private async Task<int> GetCurrentUserIdAsync()
     {

@@ -125,8 +125,9 @@ public sealed partial class PlaylistSyncCoordinator
     {
         var items = source.ToList();
         var ids = items.Where(item => item.ObservationId.HasValue).Select(item => item.ObservationId!.Value).Distinct().ToList();
+        if (ids.Count == 0) return items;
         var observations = await db.TrackObservations.AsNoTracking().Where(item => ids.Contains(item.Id))
-            .Select(item => new { item.Id, item.TrackId, item.SourceType, item.ExternalId }).ToDictionaryAsync(item => item.Id, ct);
+            .Select(item => new { item.Id, item.SourceType, item.ExternalId }).ToDictionaryAsync(item => item.Id, ct);
         return items.Select(item => item.DestinationBinding is null && item.ReadScope is null
             && item.ObservationId is { } id && observations.TryGetValue(id, out var observation)
             ? item with { ExternalId = observation.ExternalId, Service = observation.SourceType }
@@ -137,9 +138,9 @@ public sealed partial class PlaylistSyncCoordinator
         IReadOnlySet<Guid>? confirmedEntries = null)
     {
         var normalized = PlaylistSyncMerge.Normalize(target, playlist.AllowDuplicateTracks);
-        var previous = await ReadItemsAsync(playlist.Id, ct);
-        var entries = await db.PlaylistEntries.Where(item => item.PlaylistId == playlist.Id).OrderBy(item => item.Position).ToListAsync(ct);
-        var available = entries.Select((entry, index) => (Entry: entry, Item: previous[index])).ToList();
+        var entries = await db.PlaylistEntries.Include(item => item.TrackObservation)
+            .Where(item => item.PlaylistId == playlist.Id).OrderBy(item => item.Position).ToListAsync(ct);
+        var available = entries.Select(entry => (Entry: entry, Item: PlaylistSyncItem.From(entry))).ToList();
         var retained = new PlaylistEntry?[normalized.Count];
         for (var index = 0; index < normalized.Count; index++)
         {

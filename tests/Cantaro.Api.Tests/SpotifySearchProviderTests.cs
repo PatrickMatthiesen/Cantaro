@@ -44,6 +44,64 @@ public sealed class SpotifySearchProviderTests
         Assert.Contains("artist%3A%22Zedd%22", handler.Requests[1].PathAndQuery, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData(null, "q=track%3A%22Song%22%20artist%3A%22First%20Artist%22")]
+    [InlineData("us-um7-15-04549", "q=isrc%3AUSUM71504549")]
+    public async Task SearchForPlaylistAsync_ReturnsArtistCreditsWithoutFetchingArtistDetails(
+        string? isrc, string expectedQuery)
+    {
+        const string searchResponse = """
+            {
+                "tracks": { "items": [{
+                    "type": "track", "id": "track-1", "name": "Song", "duration_ms": 180000,
+                    "artists": [
+                        { "id": "first", "name": "First Artist" },
+                        { "id": "second", "name": "Second Artist" }
+                    ],
+                    "external_ids": { "isrc": "USUM71504549" }
+                }] }
+            }
+            """;
+        var handler = new QueueHandler(
+        [
+            Json("""{ "access_token": "app-token", "expires_in": 3600, "token_type": "Bearer" }"""),
+            Json(searchResponse),
+            Json(searchResponse),
+            Json("""{ "id": "first", "images": [{ "url": "https://images/first" }] }"""),
+            Json("""{ "id": "second", "images": [{ "url": "https://images/second" }] }""")
+        ]);
+        var provider = CreateProvider(handler);
+        var observation = new ObservationInput
+        {
+            SourceType = "youtube", ExternalId = "video-1",
+            Title = "Song", Artist = "First Artist, Second Artist", DurationSeconds = 180,
+            Metadata = new TrackObservationMetadata { Isrc = isrc }
+        };
+
+        var candidate = Assert.Single(await provider.SearchForPlaylistAsync(observation, CancellationToken.None));
+
+        Assert.Equal("track-1", candidate.ExternalId);
+        Assert.Equal("USUM71504549", candidate.Isrc);
+        Assert.Equal(["First Artist", "Second Artist"], candidate.ArtistCredits);
+        Assert.Equal(["first", "second"], candidate.ArtistIdentities.Select(credit => credit.ExternalId));
+        Assert.Equal(candidate.ArtistCredits, candidate.ArtistIdentities.Select(credit => credit.Name));
+        Assert.All(candidate.ArtistIdentities, credit =>
+        {
+            Assert.Equal("spotify", credit.Provider);
+            Assert.Null(credit.ArtworkUrl);
+        });
+        Assert.Equal(["/api/token", "/v1/search"], handler.Requests.Select(request => request.AbsolutePath));
+        Assert.Contains(expectedQuery, handler.Requests[1].Query, StringComparison.OrdinalIgnoreCase);
+
+        var enriched = Assert.Single(await provider.SearchAsync(observation, CancellationToken.None));
+
+        Assert.Equal(candidate.ArtistCredits, enriched.ArtistCredits);
+        Assert.Equal(["https://images/first", "https://images/second"],
+            enriched.ArtistIdentities.Select(credit => credit.ArtworkUrl));
+        Assert.Equal(["/v1/search", "/v1/artists/first", "/v1/artists/second"],
+            handler.Requests.Skip(2).Select(request => request.AbsolutePath));
+    }
+
     [Fact]
     public async Task SearchAsync_WhenSpotifyIsUnconfigured_DoesNotCallSpotify()
     {

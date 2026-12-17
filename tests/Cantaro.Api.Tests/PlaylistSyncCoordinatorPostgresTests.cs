@@ -178,18 +178,21 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         if (phase == "validation") remote.BeforeCreateValidation = Reconnect;
         if (phase == "after_create") remote.BeforeRead = Reconnect;
         if (phase == "uncertain_post") remote.BeforeCreate = Reconnect;
-        var saves = 0;
+        var accountChanged = false;
         scenario.Db.SavedChanges += (_, _) =>
         {
-            if (phase == "account_recheck" && ++saves == 3)
-                scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
-                    .ExecuteUpdate(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
+            if (phase != "account_recheck" || accountChanged || !scenario.Db.MusicSyncJobs.Local.Any(item =>
+                item.Id == job.Id && item.CurrentPlaylistName == playlist.Name)) return;
+            accountChanged = true;
+            scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
+                .ExecuteUpdate(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
         };
         var processor = new MusicSyncJobProcessor(scenario.Db,
             new PlatformRegistry([new MusicSyncJobProcessorTests.StubPlatformService("youtube")]), new MusicSyncThrottleService(),
             NullLogger<MusicSyncJobProcessor>.Instance,
             new OutboundPlaylistSyncService(scenario.Db, [new FakeWriter(remote)], scenario.Coordinator));
         Assert.True(await processor.ProcessNextAsync(default));
+        if (phase == "account_recheck") Assert.True(accountChanged);
         var paused = await scenario.Db.MusicSyncJobs.AsNoTracking().SingleAsync();
         if (phase == "uncertain_post")
         {
@@ -269,6 +272,15 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
             .ExecuteUpdateAsync(set => set.SetProperty(item => item.ConnectionState, "connected"));
         remote.BeforeRead = null;
+        if (reconnectAfterSave != 2)
+        {
+            Assert.False(await processor.ProcessNextAsync(default));
+            var due = DateTimeOffset.UtcNow.AddSeconds(-1);
+            await scenario.Db.ServicePlaylistMappings.Where(item => item.Id == link.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(item => item.NextAttemptAt, due));
+            scenario.Db.ChangeTracker.Clear();
+            await scenario.Coordinator.RunScheduledLinkAsync(UserId, playlist.Id, link.Id, automaticEnabled: false, default);
+        }
         Assert.True(await processor.ProcessNextAsync(default));
         var resumed = await scenario.Db.MusicSyncJobs.AsNoTracking().SingleAsync();
         Assert.Equal(MusicSyncJobStatuses.Completed, resumed.Status);
@@ -276,7 +288,7 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
     }
 
     [PostgresFact]
-    public async Task PausedInitialization_RateLimitThenReconnectRemainsDueAfterRecovery()
+    public async Task PausedInitialization_RateLimitThenReconnectRequiresReviewAfterRecovery()
     {
         await using var scenario = await Scenario.CreateAsync();
         var a = scenario.AddTrack("A");
@@ -285,11 +297,13 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         link.InitialMode = "combine";
         link.LastSyncStatus = "rate_limited";
         link.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(-1);
-        scenario.Provider("youtube").BeforeRead = async () =>
+        scenario.Db.ConnectedServiceAccounts.Local.Single(account => account.Id == 7)
+            .ConnectionState = "reconnect_required";
+        var reads = 0;
+        scenario.Provider("youtube").BeforeRead = () =>
         {
-            await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
-                .ExecuteUpdateAsync(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
-            throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.");
+            reads++;
+            return Task.CompletedTask;
         };
         await scenario.SaveAsync();
         var services = new ServiceCollection();
@@ -300,14 +314,18 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
             new Microsoft.Extensions.Configuration.ConfigurationBuilder().AddInMemoryCollection(
                 new Dictionary<string, string?> { ["MusicPlaylistSync:AutomaticEnabled"] = "false" }).Build(), TimeProvider.System,
             NullLogger<PlaylistSyncScheduler>.Instance);
-        Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal("reconnect_required", (await scenario.ReloadLinkAsync(link.Id)).LastSyncStatus);
         Assert.False(await scheduler.ProcessNextAsync(default));
         await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
             .ExecuteUpdateAsync(set => set.SetProperty(item => item.ConnectionState, "connected"));
-        scenario.Provider("youtube").BeforeRead = null;
         Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal("active", (await scenario.ReloadLinkAsync(link.Id)).State);
+        Assert.False(await scheduler.ProcessNextAsync(default));
+        var saved = await scenario.ReloadLinkAsync(link.Id);
+        Assert.Equal("paused", saved.State);
+        Assert.Equal("initialization_pending", saved.LastSyncStatus);
+        Assert.Equal("combine", saved.InitialMode);
+        Assert.Equal(link.BaselineJson, saved.BaselineJson);
+        Assert.Null(saved.NextAttemptAt);
+        Assert.Equal(0, reads);
     }
 
     [PostgresFact]

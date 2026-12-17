@@ -20,22 +20,34 @@ public sealed class SpotifyTrackResolver
 
     public async Task<Track> ResolveAsync(SpotifyTrackSnapshot snapshot, DateTimeOffset now,
         CancellationToken cancellationToken, int? ownerUserId = null)
+        => (await ResolveWithEvidenceAsync(snapshot, now, cancellationToken, ownerUserId)).Track;
+
+    internal async Task<(Track Track, TrackIdentityMatch? Identity)> ResolveWithEvidenceAsync(
+        SpotifyTrackSnapshot snapshot, DateTimeOffset now, CancellationToken cancellationToken, int? ownerUserId)
     {
         var associations = new ProviderRecordingAssociations(_dbContext);
         var verified = await associations.FindUsableAsync(SpotifyService.ServiceName, snapshot.Id, cancellationToken);
         if (verified is not null)
-            return await LoadTrackAsync(verified.TrackId!.Value, cancellationToken);
+        {
+            var verifiedTrack = await LoadTrackAsync(verified.TrackId!.Value, cancellationToken);
+            return (verifiedTrack, ExactMatch(verifiedTrack, verified));
+        }
 
         var candidate = new TrackMatchSearchCandidate { CandidateSource = SpotifyService.ServiceName,
             ExternalId = snapshot.Id, Title = snapshot.Name, ProviderCatalogItemId = snapshot.ProviderCatalogItemId,
             ProviderCatalogRevision = snapshot.ProviderCatalogRevision };
         var publicItem = await associations.LoadCandidateAsync(candidate, cancellationToken);
         if (publicItem is not null && await associations.RevalidateExactAsync(publicItem, cancellationToken) is { } revalidated)
-            return revalidated;
+            return (revalidated, ExactMatch(revalidated, publicItem));
 
+        var facts = ProviderCatalogPolicy.ReadFacts(publicItem, now);
         var existing = await _identityResolver.ResolveExistingAsync(new TrackIdentityQuery(
-            SpotifyService.ServiceName, snapshot.Id, snapshot.Name, snapshot.Artist,
-            snapshot.DurationSeconds, snapshot.Isrc, ArtistCredits: snapshot.ArtistNames,
+            SpotifyService.ServiceName, snapshot.Id, facts?.Title ?? snapshot.Name,
+            facts is null ? snapshot.Artist : facts.Artist,
+            facts is null ? snapshot.DurationSeconds : facts.DurationSeconds,
+            facts is null ? snapshot.Isrc : facts.Isrc,
+            MusicBrainzRecordingId: facts?.MusicBrainzRecordingId,
+            ArtistCredits: facts is null ? snapshot.ArtistNames : facts.ArtistCredits.Select(credit => credit.Name).ToArray(),
             OwnerUserId: ownerUserId), cancellationToken);
         var track = existing?.Track;
         if (track is null)
@@ -53,11 +65,15 @@ public sealed class SpotifyTrackResolver
             var independent = ProviderCatalogPolicy.SharedFacts(track, now);
             // The public provider response establishes the origin recording,
             // rather than copying the importing account's fields or credits.
-            await associations.TryAssociateAsync(track, publicItem, independent,
-                providerOrigin: existing is null, cancellationToken);
+            if (await associations.TryAssociateAsync(track, publicItem, independent,
+                providerOrigin: existing is null, cancellationToken))
+                return (track, ExactMatch(track, publicItem));
         }
-        return track;
+        return (track, existing);
     }
+
+    private static TrackIdentityMatch ExactMatch(Track track, ProviderCatalogItem item) =>
+        new(track, TrackIdentityMatchKind.ExactSource, "Matched a current verified public provider association.", item);
 
     private async Task<Track> LoadTrackAsync(Guid id, CancellationToken ct) =>
         _dbContext.Tracks.Local.FirstOrDefault(track => track.Id == id)

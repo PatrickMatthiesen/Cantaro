@@ -70,8 +70,16 @@ public sealed partial class PlaylistUnmatchedReviewTests
             {
                 var reads = 0;
                 fixture.BeforeRead = () => { if (++reads == 2) throw new HttpRequestException("Initialization interrupted after its preview"); };
-                await Assert.ThrowsAsync<HttpRequestException>(() => lifecycle.AttachAsync(scope.UserId, target, service,
+                var failure = await Record.ExceptionAsync(() => lifecycle.AttachAsync(scope.UserId, target, service,
                     "playlist", "bidirectional", "combine", preview.PreviewToken, default));
+                if (service == "youtube")
+                {
+                    var unavailable = Assert.IsType<PlatformApiException>(failure);
+                    Assert.Equal("youtube_unavailable", unavailable.Code);
+                    failure = unavailable.InnerException;
+                }
+                Assert.Equal("Initialization interrupted after its preview",
+                    Assert.IsType<HttpRequestException>(failure).Message);
                 fixture.BeforeRead = null;
             }
             else await lifecycle.AttachAsync(scope.UserId, target, service, "playlist", "bidirectional", "combine", preview.PreviewToken, default);

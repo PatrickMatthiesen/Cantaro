@@ -405,8 +405,15 @@ public class MatchingController(
             return NotFound(new { error = "Track observation not found." });
         }
 
-        var observation = await _trackMatchingService.AcceptCandidateAsync(observationId, request.CandidateId, cancellationToken);
-        return Ok(await LoadQueueItemAsync(observation.Id, cancellationToken));
+        try
+        {
+            var observation = await _trackMatchingService.AcceptCandidateAsync(observationId, request.CandidateId, cancellationToken);
+            return Ok(await LoadQueueItemAsync(observation.Id, cancellationToken));
+        }
+        catch (InvalidOperationException exception)
+        {
+            return Conflict(new { error = exception.Message });
+        }
     }
 
     [HttpPost("queue/{observationId:guid}/select-candidate-as-version")]
@@ -475,8 +482,15 @@ public class MatchingController(
             return NotFound(new { error = "Track observation not found." });
         }
 
-        var observation = await _trackMatchingService.CreateTrackFromObservationAsync(observationId, cancellationToken);
-        return Ok(await LoadQueueItemAsync(observation.Id, cancellationToken));
+        try
+        {
+            var observation = await _trackMatchingService.CreateTrackFromObservationAsync(observationId, cancellationToken);
+            return Ok(await LoadQueueItemAsync(observation.Id, cancellationToken));
+        }
+        catch (InvalidOperationException exception)
+        {
+            return Conflict(new { error = exception.Message });
+        }
     }
 
     private async Task<MatchingQueueItemResponse> LoadQueueItemAsync(Guid observationId, CancellationToken cancellationToken)
@@ -909,6 +923,7 @@ public class MatchingController(
         if (eligibleIds.Count == 0) return;
 
         var now = DateTimeOffset.UtcNow;
+        var retryProvenance = JsonSerializer.Serialize(new ObservationMatchProvenance(ObservationMatchKind.Invalidated));
         await ObservationInput.Eligible(_dbContext.TrackObservations, DateTimeOffset.UtcNow)
             .Where(observation => eligibleIds.Contains(observation.Id)
                 && observation.OwnerUserId == userId
@@ -917,6 +932,9 @@ public class MatchingController(
             .ExecuteUpdateAsync(
                 updates => updates
                     .SetProperty(observation => observation.MatchStatus, TrackMatchingStatuses.Pending)
+                    .SetProperty(observation => observation.AcceptedCandidateId, (Guid?)null)
+                    .SetProperty(observation => observation.MatchProvenanceJson, retryProvenance)
+                    .SetProperty(observation => observation.LastMatchError, (string?)null)
                     .SetProperty(observation => observation.ResolutionNotes, "Queued for manual retry.")
                     .SetProperty(observation => observation.UpdatedAt, now),
                 cancellationToken);

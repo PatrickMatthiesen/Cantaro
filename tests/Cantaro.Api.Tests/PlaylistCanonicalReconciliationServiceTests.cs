@@ -151,6 +151,17 @@ public sealed class PlaylistCanonicalReconciliationServiceTests
         var positions = await fixture.DbContext.PlaylistEntries.OrderBy(entry => entry.Position).Select(entry => entry.Position).ToArrayAsync();
         Assert.Equal(new[] { 0, 1 }, positions);
         Assert.Equal("manual-destination", PlaylistMatchingProgress.Read(link.MatchingProgressJson)[manual.Id].ExternalId);
+
+        var revision = fixture.Playlist.SyncRevision;
+        await fixture.Service.ReconcileObservationAsync(observation.Id, null, default);
+        await fixture.DbContext.SaveChangesAsync();
+        Assert.Equal(manualTrack.Id, manual.TrackId);
+        Assert.Null(automatic.TrackId);
+        Assert.Equal(revision + 1, fixture.Playlist.SyncRevision);
+
+        await fixture.Service.ReconcileObservationAsync(observation.Id, null, default);
+        await fixture.DbContext.SaveChangesAsync();
+        Assert.Equal(revision + 1, fixture.Playlist.SyncRevision);
     }
 
     private sealed class ReconciliationFixture : IAsyncDisposable

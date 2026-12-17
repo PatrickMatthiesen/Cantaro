@@ -3,8 +3,23 @@ import type { MusicLibraryResponse } from '@cantaro/client-shared/music';
 import { useMusicLibraryContext } from './MusicLibraryStateContext';
 import { MusicPageShell } from './MusicPageShell';
 
+function LibraryLoadError({ error, reload }: { error: string; reload: () => Promise<void> }) {
+  return (
+    <section className="border-y border-danger-border bg-danger-surface p-5 text-sm text-danger-content" role="alert">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span>{error}</span>
+        <button type="button" className="font-semibold underline" onClick={() => void reload()}>
+          Retry
+        </button>
+      </div>
+    </section>
+  );
+}
+
 export function MusicLibraryPanel({ children }: { children: (library: MusicLibraryResponse) => ReactNode }) {
   const { library, error, isLoading, reload } = useMusicLibraryContext();
+
+  if (library) return <>{error ? <LibraryLoadError error={error} reload={reload} /> : null}{children(library)}</>;
 
   if (isLoading) {
     return (
@@ -22,17 +37,10 @@ export function MusicLibraryPanel({ children }: { children: (library: MusicLibra
   if (error) {
     return (
       <MusicPageShell>
-        <section className="border-y border-danger-border bg-danger-surface p-5 text-sm text-danger-content">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span>{error}</span>
-            <button type="button" className="font-semibold underline" onClick={() => void reload()}>
-              Retry
-            </button>
-          </div>
-        </section>
+        <LibraryLoadError error={error} reload={reload} />
       </MusicPageShell>
     );
   }
 
-  return <>{library ? children(library) : null}</>;
+  return null;
 }

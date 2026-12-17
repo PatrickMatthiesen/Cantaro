@@ -1,9 +1,50 @@
 import { playlistSyncApi, type PlaylistSyncDetails } from '@cantaro/client-shared/music';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
+import { hasCompletedPlaylistLinkSync, isPlaylistLinkSyncPending, requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
+
+type SyncOperation = () => Promise<PlaylistSyncDetails | void>;
+type SyncStatusResult = { details: PlaylistSyncDetails | null; error: string | null };
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : 'Playlist sync failed.';
+}
+
+function readStatus(playlistId: string): Promise<SyncStatusResult> {
+  return playlistSyncApi.get(playlistId).then(
+    (details) => ({ details, error: null }),
+    (error: unknown) => ({ details: null, error: message(error) }),
+  );
+}
+
+async function loadFailedOperation(playlistId: string, operationError: unknown) {
+  const failureMessage = message(operationError);
+  // The mutation can persist its failure on a link before returning an error.
+  const { details } = await readStatus(playlistId);
+  const error = details?.links.some((link) => link.lastError === failureMessage) ? null : failureMessage;
+  return { details, error };
+}
+
+async function runOperation(playlistId: string, operation: SyncOperation) {
+  try {
+    const updated = await operation();
+    if (updated) return { details: updated, error: null, succeeded: true };
+  } catch (error) {
+    return { ...await loadFailedOperation(playlistId, error), succeeded: false };
+  }
+
+  // Operations with no response body still succeeded if the status reload fails.
+  return { ...await readStatus(playlistId), succeeded: true };
+}
+
+function usePendingSyncPolling(details: PlaylistSyncDetails | null, busy: boolean, reload: () => Promise<void>) {
+  const enabled = !busy && details?.links.some(isPlaylistLinkSyncPending);
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void reload();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [enabled, reload]);
 }
 
 export function usePlaylistSyncDetails(playlistId: string) {
@@ -13,65 +54,55 @@ export function usePlaylistSyncDetails(playlistId: string) {
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
   const locked = useRef(false);
+  const latestDetails = useRef<PlaylistSyncDetails | null>(null);
+
+  const applyStatus = useCallback((current: number, result: SyncStatusResult, checkForCompletion: boolean) => {
+    if (current !== generation.current) return false;
+    setError(result.error);
+    setIsLoading(false);
+    if (!result.details) return true;
+
+    const previous = latestDetails.current;
+    latestDetails.current = result.details;
+    setDetails(result.details);
+    if (checkForCompletion && hasCompletedPlaylistLinkSync(previous, result.details)) requestPlaylistSyncDataRefresh();
+    return true;
+  }, []);
 
   const reload = useCallback(async () => {
+    if (locked.current) return;
     const current = ++generation.current;
     setIsLoading(true);
-    try {
-      const response = await playlistSyncApi.get(playlistId);
-      if (current !== generation.current) return;
-      setDetails(response);
-      setError(null);
-    } catch (loadError) {
-      if (current === generation.current) setError(message(loadError));
-    } finally {
-      if (current === generation.current) setIsLoading(false);
-    }
-  }, [playlistId]);
+    applyStatus(current, await readStatus(playlistId), true);
+  }, [applyStatus, playlistId]);
 
   useEffect(() => {
     void reload();
     const generationRef = generation;
-    return () => { generationRef.current++; };
+    const lockedRef = locked;
+    return () => {
+      generationRef.current++;
+      lockedRef.current = false;
+    };
   }, [reload]);
 
-  const isPending = details?.links.some((link) => link.state === 'creating' || ['pending', 'running', 'rate_limited', 'quota_limited'].includes(link.lastSyncStatus ?? '')) ?? false;
-  useEffect(() => {
-    if (!isPending) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void reload();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [isPending, reload]);
+  usePendingSyncPolling(details, isLoading || busy !== null, reload);
 
-  const perform = useCallback(async (label: string, operation: () => Promise<PlaylistSyncDetails | void>) => {
+  const perform = useCallback(async (label: string, operation: SyncOperation) => {
     if (locked.current) return false;
     locked.current = true;
+    const current = ++generation.current;
+    setIsLoading(false);
     setBusy(label);
     setError(null);
-    try {
-      const updated = await operation();
-      if (updated) setDetails(updated);
-      else await reload();
-      requestPlaylistSyncDataRefresh();
-      return true;
-    } catch (operationError) {
-      const failureMessage = message(operationError);
-      try {
-        // Mutations can persist a per-link failure before returning an error.
-        // Refresh that state and report it once, beside its recovery action.
-        const refreshed = await playlistSyncApi.get(playlistId);
-        setDetails(refreshed);
-        setError(refreshed.links.some((link) => link.lastError === failureMessage) ? null : failureMessage);
-      } catch {
-        setError(failureMessage);
-      }
-      return false;
-    } finally {
-      locked.current = false;
-      setBusy(null);
-    }
-  }, [playlistId, reload]);
+    const result = await runOperation(playlistId, operation);
+    if (result.succeeded) requestPlaylistSyncDataRefresh();
+    if (!applyStatus(current, result, !result.succeeded)) return false;
 
-  return { details: details?.playlistId === playlistId ? details : null, isLoading, busy, error, setError, reload, perform };
+    locked.current = false;
+    setBusy(null);
+    return result.succeeded;
+  }, [applyStatus, playlistId]);
+
+  return { details, isLoading, busy, error, setError, reload, perform };
 }

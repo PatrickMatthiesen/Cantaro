@@ -85,4 +85,27 @@ public class PlaylistSyncMergeTests
     {
         Assert.Equal("AC", Ids(PlaylistSyncMerge.Merge(Items("AC"), Items("ABC"), Items("ABC"), false).Items));
     }
+
+    [Fact]
+    public void AmbiguousOccurrenceIsRetainedWithoutTreatingItAsObservedOrder()
+    {
+        var baseline = Items("AABC");
+        var remote = Items("BACD");
+        var (acknowledged, deferred) = PlaylistSyncMerge.DeferMissing(baseline, remote, true, item => item.ExternalId == "A");
+        var result = PlaylistSyncMerge.Merge(Items("AABC"), baseline, remote, true, acknowledged);
+
+        Assert.Equal("A", Ids(deferred));
+        Assert.Equal("ABACD", Ids(acknowledged));
+        Assert.Equal("BAACD", Ids(result.Items));
+        Assert.False(result.OrderConflict);
+    }
+
+    [Fact]
+    public void RevisionWithSameOrderKeepsUnresolvedConflictAndAcceptsMembershipChanges()
+    {
+        var result = PlaylistSyncMerge.Merge(Items("ACB"), Items("BAC"), Items("BCD"), false, orderConflict: true);
+
+        Assert.True(result.OrderConflict);
+        Assert.Equal("CDB", Ids(result.Items));
+    }
 }

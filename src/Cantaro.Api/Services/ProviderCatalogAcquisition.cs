@@ -1,6 +1,8 @@
 using System.Text.Json;
+using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services.Spotify;
+using Microsoft.EntityFrameworkCore;
 
 namespace Cantaro.Api.Services;
 
@@ -41,6 +43,17 @@ public sealed class ProviderCatalogAcquisition(
             // A failed check does not extend the prior verification lease.
             return null;
         }
+    }
+
+    internal async Task<Dictionary<string, ProviderCatalogItem>> FindCurrentSpotifyItemsAsync(
+        ApplicationDbContext db, string[] externalIds, CancellationToken ct)
+    {
+        if (externalIds.Length == 0) return new(StringComparer.Ordinal);
+        var items = await db.ProviderCatalogItems.Where(item => item.SourceType == SpotifyService.ServiceName
+            && externalIds.Contains(item.ExternalId)).ToListAsync(ct);
+        var now = clock.GetUtcNow();
+        return items.Where(item => ProviderCatalogPolicy.ReadFacts(item, now) is not null)
+            .ToDictionary(item => item.ExternalId, StringComparer.Ordinal);
     }
 
     internal async Task<SpotifyTrackSnapshot> RecordSpotifyApplicationResponseAsync(SpotifyTrackSnapshot snapshot, CancellationToken ct)

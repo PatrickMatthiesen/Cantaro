@@ -47,10 +47,13 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
         Guid? trackId,
         CancellationToken cancellationToken)
     {
-        var observation = await _dbContext.TrackObservations.AsNoTracking().Include(o => o.ProviderCatalogItem)
-            .SingleOrDefaultAsync(o => o.Id == observationId, cancellationToken);
-        if (ObservationInput.Read(observation, observation?.OwnerUserId, DateTimeOffset.UtcNow) is null) return;
-        var ownerId = observation!.OwnerUserId;
+        var observation = _dbContext.TrackObservations.Local.FirstOrDefault(o => o.Id == observationId)
+            ?? await _dbContext.TrackObservations.AsNoTracking().Include(o => o.ProviderCatalogItem)
+                .SingleOrDefaultAsync(o => o.Id == observationId, cancellationToken);
+        if (observation is null || observation.OwnerUserId <= 0
+            || (trackId is not null && ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow) is null))
+            return;
+        var ownerId = observation.OwnerUserId;
         var entries = await _dbContext.PlaylistEntries.Include(entry => entry.TrackObservation)
             .ThenInclude(o => o!.ProviderCatalogItem)
             .Include(entry => entry.Track).ThenInclude(track => track!.ProviderItems)
@@ -74,10 +77,15 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
 
         if (trackId == null)
         {
-            foreach (var entry in entries)
+            var affected = entries.Where(entry => entry.TrackId is not null).ToArray();
+            var affectedPlaylists = affected.Select(entry => entry.PlaylistId).Distinct().ToArray();
+            foreach (var entry in affected)
             {
                 entry.TrackId = null;
             }
+            foreach (var playlist in await _dbContext.Playlists
+                .Where(item => affectedPlaylists.Contains(item.Id)).ToListAsync(cancellationToken))
+                RecordIdentityChange(playlist);
 
             return;
         }
@@ -97,8 +105,7 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
         {
             var observationEntries = entries.Where(entry => entry.PlaylistId == playlistId);
             var playlist = await _dbContext.Playlists.SingleAsync(item => item.Id == playlistId, cancellationToken);
-            playlist.SyncRevision++;
-            if (playlist.SyncEnabled) playlist.NextSyncAt ??= DateTimeOffset.UtcNow.AddDays(1);
+            RecordIdentityChange(playlist);
             if (playlist.AllowDuplicateTracks)
             {
                 foreach (var entry in observationEntries) entry.TrackId = trackId;
@@ -115,5 +122,11 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
 
             _dbContext.PlaylistEntries.RemoveRange(candidates.Where(entry => entry.Id != retainedEntry.Id));
         }
+    }
+
+    private static void RecordIdentityChange(Playlist playlist)
+    {
+        playlist.SyncRevision++;
+        if (playlist.SyncEnabled) playlist.NextSyncAt ??= DateTimeOffset.UtcNow.AddDays(1);
     }
 }

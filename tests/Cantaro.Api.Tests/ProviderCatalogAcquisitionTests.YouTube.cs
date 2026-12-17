@@ -113,6 +113,85 @@ public sealed partial class ProviderCatalogAcquisitionTests
         Assert.Null((await db.ProviderCatalogItems.SingleAsync()).TrackId);
     }
 
+    [Fact]
+    public async Task YouTubeRead_StaleLocalMetadataMatchIsInvalidatedOnlyOnce()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var account = await fixture.AddYouTubeAccountAsync();
+        using var scope = fixture.OpenScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var handler = new YouTubeCatalogHandler();
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        var observationId = await db.TrackObservations.Select(item => item.Id).SingleAsync();
+        var track = new Track { Id = Guid.NewGuid() };
+        var now = DateTimeOffset.UtcNow;
+        var catalog = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "spotify", ExternalId = "local-metadata",
+            FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts
+            { Title = "Song", Artist = "Artist", DurationSeconds = 180 }),
+            NormalizedTitle = "song", NormalizedArtist = "artist", Revision = 1,
+            VisibilityState = CatalogVisibility.Public, VerificationMethod = CatalogVerificationMethods.SpotifyApplication,
+            VerifiedAt = now.AddMinutes(-1), RevalidateAfter = now.AddHours(1)
+        };
+        db.AddRange(track, CatalogFixture.Associate(catalog, track.Id));
+        await db.SaveChangesAsync();
+        var matching = new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance);
+        var result = await matching.ProcessObservationAsync(observationId, default);
+        Assert.Equal(track.Id, result.TrackId);
+        Assert.Null(result.AcceptedCandidateId);
+        Assert.Equal(ObservationMatchKind.LocalMetadata, ObservationInput.ReadMatchProvenance(result)!.Kind);
+        await db.TrackMatchQueueItems.ExecuteDeleteAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+        Assert.Equal(track.Id, (await db.TrackObservations.SingleAsync()).TrackId);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
+        (await db.ProviderCatalogItems.SingleAsync(item => item.Id == catalog.Id)).RevalidateAfter = now.AddMinutes(-1);
+        await db.SaveChangesAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+        var invalidated = await db.TrackObservations.SingleAsync();
+        Assert.Null(invalidated.TrackId);
+        Assert.Equal(TrackMatchingStatuses.Pending, invalidated.MatchStatus);
+        Assert.Null(await matching.ReevaluateStoredCandidatesAsync(observationId, default));
+        Assert.Single(await db.TrackMatchQueueItems.ToListAsync());
+        await matching.ProcessObservationAsync(observationId, default);
+        await db.TrackMatchQueueItems.ExecuteDeleteAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+        Assert.Equal(TrackMatchingStatuses.NoMatch, (await db.TrackObservations.SingleAsync()).MatchStatus);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
+    }
+
+    [Fact]
+    public async Task YouTubeRead_DoesNotReplaceNotMusicWithVerifiedProviderRecording()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var account = await fixture.AddYouTubeAccountAsync();
+        using var scope = fixture.OpenScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var handler = new YouTubeCatalogHandler();
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        var observation = await db.TrackObservations.Include(item => item.ProviderCatalogItem).SingleAsync();
+        var matching = new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance);
+        await matching.MarkNotMusicAsync(observation.Id, default);
+        var track = new Track { Id = Guid.NewGuid() };
+        db.Add(track);
+        CatalogFixture.Associate(observation.ProviderCatalogItem!, track.Id);
+        await db.SaveChangesAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+
+        var retained = await db.TrackObservations.SingleAsync();
+        Assert.Equal(TrackMatchingStatuses.NotMusic, retained.MatchStatus);
+        Assert.Null(retained.TrackId);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

@@ -73,6 +73,20 @@ public sealed class MusicRecognitionProvenanceTests
         Assert.Equal("https://img.example/public.jpg", song.ThumbnailUrl);
         Assert.Contains(song.SourceIdentities, identity => identity.Source == "youtube" && identity.ExternalId == item.ExternalId);
         Assert.Contains(song.PlatformLinks, link => link.ExternalId == item.ExternalId);
+
+        var rejected = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = requester.Id, SourceType = "youtube", ExternalId = item.ExternalId,
+            MatchStatus = TrackMatchingStatuses.NotMusic
+        };
+        ObservationInput.SetPublic(rejected, item);
+        db.TrackObservations.Add(rejected);
+        await db.SaveChangesAsync();
+        var rejectedResponse = await RecognizeAsync(db, requester, item.ExternalId);
+        Assert.Equal("not_music", rejectedResponse.Classification);
+        Assert.Equal(TrackMatchingStatuses.NotMusic, rejectedResponse.Status);
+        Assert.Null(rejectedResponse.TrackId);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
     }
 
     [Fact]
@@ -265,9 +279,9 @@ public sealed class MusicRecognitionProvenanceTests
         {
             Id = Guid.NewGuid(), OwnerUserId = owner.Id, SourceType = item.SourceType, ExternalId = item.ExternalId,
             TrackId = track.Id, MatchStatus = TrackMatchingStatuses.Matched,
-            ResolutionNotes = resolution == "version" ? "Created a live version Track after explicit review." : resolution == "create" ? "Created canonical track from observation during manual review."
-                : resolution == "playlist-review" ? "Confirmed recording during playlist review." : "Resolved by manual candidate selection."
+            ResolutionNotes = "Reviewer wording can change without altering the decision."
         };
+        ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
         ObservationInput.SetPublic(observation, item);
         var candidate = new TrackResolutionCandidate
         {

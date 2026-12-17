@@ -77,7 +77,7 @@ export function MusicPlaylistsPage() {
 export function MusicPlaylistPage({ playlistId }: { playlistId: string }) {
   return (
     <MusicLibraryPanel>
-      {(library) => <MusicPlaylistDetailPage library={library} playlistId={playlistId} />}
+      {(library) => <MusicPlaylistDetailPage key={playlistId} library={library} playlistId={playlistId} />}
     </MusicLibraryPanel>
   );
 }

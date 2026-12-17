@@ -125,13 +125,6 @@ internal sealed class SpotifyOwnerResponse
     public string? DisplayName { get; init; }
 }
 
-internal sealed record SpotifyPlaylistWriteSnapshot(
-    string Id,
-    string? OwnerId,
-    bool? IsPublic,
-    bool IsCollaborative,
-    IReadOnlyList<string> TrackIds);
-
 internal sealed record SpotifyCreatedPlaylist(string? Id, string? OwnerId, bool? IsPublic);
 
 internal sealed record SpotifySyncReadItem(int Position, SpotifyTrackSnapshot? Track);

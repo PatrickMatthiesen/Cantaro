@@ -69,7 +69,7 @@ internal static class PlaylistExportAttemptStore
         string playlistId, IReadOnlyList<PlaylistRemoteTrack> bound, CancellationToken ct)
     {
         var uncorroborated = new List<string>();
-        foreach (var ids in bound.Where(item => item.ReadScope is null).Select(item => item.ExternalId)
+        foreach (var ids in bound.Where(item => item.IsAvailable && item.ReadScope is null).Select(item => item.ExternalId)
             .Distinct(StringComparer.Ordinal).Chunk(256))
         {
             var sources = await db.ProviderCatalogItems.AsNoTracking()
