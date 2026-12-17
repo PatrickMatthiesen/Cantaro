@@ -11,7 +11,7 @@ import type { MediaLibraryListItemDto } from '../services/mediaApi';
 import { MediaProviderIcon } from './MediaProviderIcon';
 import { mediaProviderIconId } from '../services/mediaProviders';
 
-export interface LibraryEntryCardProps {
+interface LibraryEntryCardProps {
     entry: MediaLibraryListItemDto;
     onClick: () => void;
     density?: MediaLibraryDensity;

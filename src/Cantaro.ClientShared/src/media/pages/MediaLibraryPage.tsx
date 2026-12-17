@@ -33,7 +33,6 @@ export function MediaLibraryPage({
   onNavigateEntry,
   onHeadingChange,
   density = 'comfortable',
-  embedded = false,
   searchQuery,
   filterDefaults,
   onFiltersChange,
@@ -51,10 +50,8 @@ export function MediaLibraryPage({
     onHeadingChange?.({ eyebrow: '', title: '', hidden: true });
   }, [onHeadingChange]);
 
-  const contentClassName = `space-y-6 ${embedded ? '' : 'relative z-10 mx-auto max-w-384 px-4 pt-6 pb-16 sm:px-6 sm:pt-8'}`;
-
-  const content = (
-    <div className={contentClassName}>
+  return (
+    <div className="space-y-6">
       <MediaLibraryRefreshErrorNotice error={library.refreshError} />
       <LibraryFiltersPanel
         searchQuery={search.searchQuery}
@@ -88,14 +85,6 @@ export function MediaLibraryPage({
         onNextPage={library.goToNextPage}
         density={density}
       />
-    </div>
-  );
-
-  if (embedded) return content;
-
-  return (
-    <div className="relative min-h-screen overflow-hidden bg-canvas text-content">
-      {content}
     </div>
   );
 }

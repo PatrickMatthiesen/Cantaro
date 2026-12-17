@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { DETAIL_TABS, type DetailTabId } from '@cantaro/client-shared/media';
-import { MediaTitleRoutePage } from '../pages/MediaPage';
+import { MediaTitleRoutePage } from '../media/MediaTitleRoutePage';
 
 export const Route = createFileRoute('/media/$mediaTitleId')({
   validateSearch: (search: Record<string, unknown>): { tab?: DetailTabId; franchise?: string } => ({

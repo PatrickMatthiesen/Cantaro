@@ -25,7 +25,10 @@ function createContext(): ContentScriptContext {
   return {
     isInvalid: false,
     setTimeout: (callback: () => void) => window.setTimeout(callback, 0),
-    addEventListener: () => undefined,
+    addEventListener: (target: EventTarget, type: string, listener: EventListener, capture?: boolean) => {
+      target.addEventListener(type, listener, capture);
+      invalidationCallbacks.push(() => target.removeEventListener(type, listener, capture));
+    },
     onInvalidated: (callback: () => void) => invalidationCallbacks.push(callback),
     abort: () => invalidationCallbacks.forEach(callback => callback()),
   } as unknown as ContentScriptContext;
@@ -118,6 +121,52 @@ describe('Crunchyroll series controller', () => {
     controller.requestScan();
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(submissions).toHaveLength(1);
+    controller.dispose();
+  });
+
+  it('attaches its MutationObserver only on series routes and disconnects on navigation away', async () => {
+    const page = parseHTML(`<html><body>${seriesMarkup('GE00374382JAJP')}</body></html>`);
+    vi.stubGlobal('window', page.window);
+    vi.stubGlobal('document', page.document);
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/watch/GE00374382JAJP/episode-one'));
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    class SpyMutationObserver {
+      observe = observe;
+      disconnect = disconnect;
+    }
+    vi.stubGlobal('MutationObserver', SpyMutationObserver);
+
+    const submissions: SeriesCatalogObservation[] = [];
+    const controller = createCrunchyrollSeriesController(createContext(), {
+      readVerboseLogging: async () => false,
+      watchVerboseLogging: () => () => undefined,
+      readCollectionConsent: async () => true,
+      watchCollectionConsent: () => () => undefined,
+      submitCatalog: async (observation, correlationId) => {
+        submissions.push(observation);
+        return {
+          ok: true,
+          correlationId,
+          value: { status: 'accepted', acceptedEpisodeCount: observation.episodes.length },
+        };
+      },
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(observe).not.toHaveBeenCalled();
+    expect(submissions).toHaveLength(0);
+
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/series/GEXAMPLE/my-show'));
+    page.window.dispatchEvent(new page.window.Event('wxt:locationchange'));
+    expect(observe).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(submissions).toHaveLength(1));
+
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/'));
+    page.window.dispatchEvent(new page.window.Event('wxt:locationchange'));
+    expect(disconnect).toHaveBeenCalledTimes(1);
     controller.dispose();
   });
 });

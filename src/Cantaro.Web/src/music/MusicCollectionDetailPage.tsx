@@ -1,10 +1,11 @@
 import { Link } from '@tanstack/react-router';
-import { type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { MusicPlatformIcon, type PlatformId } from '@cantaro/client-shared/music';
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { MusicRelativeTime } from './MusicRelativeTime';
 import { MusicArtwork } from './MusicArtwork';
 import { formatDuration, platformName } from './musicPresentation';
+import { sliceTrackPage } from './trackTablePagination';
 
 export interface MusicCollectionTrack {
   id: string;
@@ -36,7 +37,6 @@ export interface MusicCollectionSuggestion {
 }
 
 interface MusicCollectionDetailPageProps {
-  eyebrow?: string;
   title: string;
   description?: string;
   artworkUrl?: string;
@@ -50,7 +50,6 @@ interface MusicCollectionDetailPageProps {
   updatedAt?: string;
   songsLabel: string;
   durationLabel?: string;
-  chips?: string[];
   tracks: MusicCollectionTrack[];
   isLoadingTracks?: boolean;
   emptyTrackLabel: string;
@@ -356,7 +355,7 @@ function TrackAlbums({ track, albums }: { track: MusicCollectionTrack; albums: s
   ));
 }
 
-function TrackRow({
+const TrackRow = memo(function TrackRow({
   track,
   index,
   showAlbums,
@@ -390,6 +389,53 @@ function TrackRow({
       <MoreTrackActions title={track.title} track={track} onQueueTrack={onQueueTrack} />
     </li>
   );
+});
+
+function TrackTablePagination({
+  page,
+  totalPages,
+  startIndex,
+  endIndex,
+  totalCount,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+}) {
+  if (totalPages <= 1) return null;
+
+  return (
+    <nav className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle px-3 py-3 sm:px-5" aria-label="Track pages">
+      <p className="text-sm font-medium text-content-muted">
+        {(startIndex + 1).toLocaleString()}–{endIndex.toLocaleString()} of {totalCount.toLocaleString()}
+      </p>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+          className="min-h-10 border border-border-strong bg-surface px-3 text-sm font-semibold text-content transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Previous
+        </button>
+        <span className="min-w-24 text-center text-sm text-content-muted">
+          Page {page} of {totalPages}
+        </span>
+        <button
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+          className="min-h-10 bg-personal-accent px-3 text-sm font-semibold text-personal-accent-content transition-colors hover:bg-personal-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Next
+        </button>
+      </div>
+    </nav>
+  );
 }
 
 export function MusicTrackTable({
@@ -407,6 +453,10 @@ export function MusicTrackTable({
   onPlayTrack?: (track: MusicCollectionTrack) => void;
   onQueueTrack?: (track: MusicCollectionTrack) => void;
 }) {
+  const [requestedPage, setRequestedPage] = useState(1);
+  const showAlbums = useMemo(() => tracks.some((track) => (track.albums?.length ?? 0) > 0), [tracks]);
+  const slice = useMemo(() => sliceTrackPage(tracks, requestedPage), [requestedPage, tracks]);
+
   if (isLoadingTracks) {
     return (
       <section className="border-y border-border-subtle bg-surface py-6 text-sm font-semibold text-content-muted">
@@ -424,8 +474,6 @@ export function MusicTrackTable({
     );
   }
 
-  const showAlbums = tracks.some((track) => (track.albums?.length ?? 0) > 0);
-
   return (
     <section className="overflow-hidden border-y border-border-subtle bg-surface">
       <div className={`grid grid-cols-[2rem_minmax(0,1fr)_3.25rem_2rem] gap-2 border-b border-border-subtle px-3 py-3 text-[0.68rem] font-bold tracking-[0.12em] text-content-muted uppercase sm:grid-cols-[56px_minmax(0,1fr)_72px_40px] sm:gap-3 sm:px-5 ${trackGridClassName(showAlbums)}`}>
@@ -438,10 +486,25 @@ export function MusicTrackTable({
         <span />
       </div>
       <ol className="divide-y divide-border-subtle">
-        {tracks.map((track, index) => (
-          <TrackRow key={track.entryId ?? track.id} track={track} index={index} showAlbums={showAlbums} onPlayTrack={onPlayTrack} onQueueTrack={onQueueTrack} />
+        {slice.items.map((track, rowIndex) => (
+          <TrackRow
+            key={track.entryId ?? track.id}
+            track={track}
+            index={slice.startIndex + rowIndex}
+            showAlbums={showAlbums}
+            onPlayTrack={onPlayTrack}
+            onQueueTrack={onQueueTrack}
+          />
         ))}
       </ol>
+      <TrackTablePagination
+        page={slice.page}
+        totalPages={slice.totalPages}
+        startIndex={slice.startIndex}
+        endIndex={slice.endIndex}
+        totalCount={tracks.length}
+        onPageChange={setRequestedPage}
+      />
     </section>
   );
 }
@@ -687,7 +750,6 @@ export function MusicCollectionDetailPage(props: MusicCollectionDetailPageProps)
       <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_330px]">
         <div className="min-w-0 space-y-5">
           <CollectionHero
-            eyebrow={props.eyebrow}
             title={props.title}
             description={props.description}
             artworkUrl={props.artworkUrl}
@@ -698,7 +760,6 @@ export function MusicCollectionDetailPage(props: MusicCollectionDetailPageProps)
             updatedAt={props.updatedAt}
             songsLabel={props.songsLabel}
             durationLabel={props.durationLabel}
-            chips={props.chips}
             tracks={props.tracks}
             actionSlot={props.actionSlot}
             onPlayAll={props.onPlayAll}

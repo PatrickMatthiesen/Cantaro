@@ -128,9 +128,12 @@ class MusicLibraryApiClient {
     return response.json();
   }
 
-  async getCanonicalSong(songId: string): Promise<MusicLibrarySong> {
+  async getCanonicalSong(songId: string, signal?: AbortSignal): Promise<MusicLibrarySong> {
     const trackId = canonicalTrackId(songId);
-    const response = await fetch(`/api/music/library/songs/${encodeURIComponent(trackId)}`, { credentials: 'include' });
+    const response = await fetch(`/api/music/library/songs/${encodeURIComponent(trackId)}`, {
+      credentials: 'include',
+      signal,
+    });
     if (!response.ok) throw new Error('Failed to load song details');
     return response.json() as Promise<MusicLibrarySong>;
   }

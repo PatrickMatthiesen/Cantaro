@@ -1,6 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import {
-  Bell,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -76,18 +75,6 @@ function handleDrawerKeyboard(
   if (event.key === "Tab") {
     trapDrawerFocus(event, drawer);
   }
-}
-
-function NotificationButton() {
-  return (
-    <button
-      type="button"
-      className="flex h-11 w-11 items-center justify-center text-content-muted transition-colors hover:bg-surface-hover hover:text-content focus-visible:outline-2 focus-visible:outline-focus"
-      aria-label="Notifications"
-    >
-      <Bell className="h-5 w-5" aria-hidden />
-    </button>
-  );
 }
 
 function MobileMenuButton({
@@ -242,7 +229,6 @@ function PageTopBar({
           >
             <Search className="h-5 w-5" aria-hidden />
           </Link>
-          <NotificationButton />
           <AccountMenu
             displayName={displayName}
             avatarUrl={avatarUrl}

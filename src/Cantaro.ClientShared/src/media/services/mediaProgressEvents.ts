@@ -35,6 +35,7 @@ function connect(): () => void {
   let retryDelay = 1_000;
 
   const run = async () => {
+    retryTimer = undefined;
     controller = new AbortController();
     const activeController = controller;
     try {
@@ -48,22 +49,28 @@ function connect(): () => void {
       await readLibraryEvents(response.body!, (notification) => {
         retryDelay = 1_000;
         notifyListeners(notification, activeController.signal);
-      });
+      }, activeController.signal);
     } catch {
       // Reconnect with fresh runtime credentials after network/server interruptions.
     } finally {
       activeController.abort();
-      if (!stopped && controller === activeController) {
-        retryTimer = setTimeout(() => { void run(); }, retryDelay);
-        retryDelay = Math.min(retryDelay * 2, 30_000);
+      if (controller === activeController) {
+        controller = undefined;
+        if (!stopped) {
+          retryTimer = setTimeout(() => { void run(); }, retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 30_000);
+        }
       }
     }
   };
 
   const resume = () => {
-    if (document.visibilityState === 'hidden') return;
-    clearTimeout(retryTimer);
-    controller?.abort();
+    if (stopped || document.visibilityState === 'hidden') return;
+    if (controller && !controller.signal.aborted) return;
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     void run();
   };
   window.addEventListener('online', resume);
@@ -73,7 +80,9 @@ function connect(): () => void {
   return () => {
     stopped = true;
     clearTimeout(retryTimer);
+    retryTimer = undefined;
     controller?.abort();
+    controller = undefined;
     window.removeEventListener('online', resume);
     document.removeEventListener('visibilitychange', resume);
   };

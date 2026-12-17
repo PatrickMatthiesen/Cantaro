@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { matchingApi, type TrackMatchWorkItemResponse, type TrackMatchWorkPageResponse } from '@cantaro/client-shared/music';
+import { useMatchingPageLoader } from './useMatchingPageLoader';
 
 function formatCountdown(target: string, now: string) {
   const remainingSeconds = Math.max(0, Math.ceil((new Date(target).getTime() - new Date(now).getTime()) / 1000));
@@ -92,22 +93,29 @@ function useTrackMatchingQueueData() {
   const [page, setPage] = useState(1);
   const [data, setData] = useState<TrackMatchWorkPageResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const load = useCallback(async () => {
+  const readQueue = useCallback(async (signal: AbortSignal) => {
     try {
-      const response = await matchingApi.getWorkQueue(page);
+      const response = await matchingApi.getWorkQueue(page, 20, signal);
+      if (signal.aborted) return;
       setData(response);
       setError(null);
       if (response.page !== page) setPage(response.page);
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : 'Failed to load matching queue');
+      if (!signal.aborted) setError(loadError instanceof Error ? loadError.message : 'Failed to load matching queue');
     }
   }, [page]);
 
+  const load = useMatchingPageLoader(readQueue);
+  const hasWork = Boolean(data?.totalCount);
   useEffect(() => {
-    void load();
-    const interval = window.setInterval(() => { if (!document.hidden) void load(); }, 2000);
-    return () => window.clearInterval(interval);
-  }, [load]);
+    const refreshVisibleQueue = () => { if (!document.hidden) void load(true); };
+    const interval = window.setInterval(refreshVisibleQueue, hasWork ? 2000 : 30000);
+    document.addEventListener('visibilitychange', refreshVisibleQueue);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', refreshVisibleQueue);
+    };
+  }, [hasWork, load]);
 
   const [markingObservationId, setMarkingObservationId] = useState<string | null>(null);
   const markNotMusic = useCallback(async (item: TrackMatchWorkItemResponse) => {

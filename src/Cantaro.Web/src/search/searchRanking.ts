@@ -4,7 +4,7 @@ import type {
   SearchResultItem,
 } from './searchApi';
 
-export interface RankedSearchResult {
+interface RankedSearchResult {
   groupId: SearchResultGroupId;
   item: SearchResultItem;
 }

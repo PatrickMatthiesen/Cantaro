@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { MusicPlatformPage } from '../pages/MusicPage';
+import { MusicPlatformSurface } from '../music/MusicPlatformPage';
 
 export const Route = createFileRoute('/music/platforms/$platformId/')({
   component: RouteComponent,
@@ -7,5 +7,5 @@ export const Route = createFileRoute('/music/platforms/$platformId/')({
 
 function RouteComponent() {
   const { platformId } = Route.useParams();
-  return <MusicPlatformPage platformId={platformId} />;
+  return <MusicPlatformSurface platformId={platformId} />;
 }

@@ -1,5 +1,6 @@
-import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
-import { createCantaroApiClient, type CantaroApiClient } from '../../../platform/api/cantaroApiClient';
+import type { MusicLibrarySong } from '@cantaro/client-shared/music';
+import { ApiError } from '../../../platform/api/apiError';
+import { createCantaroApiClient } from '../../../platform/api/cantaroApiClient';
 import { browserAuthService } from '../../../platform/auth/authService';
 import { browserConsentService } from '../../../platform/consent/consentService';
 import { browserSettingsRepository } from '../../../platform/settings/settingsRepository';
@@ -18,46 +19,98 @@ async function requireMusicConsent(): Promise<string> {
 }
 
 const lyricsApi = createCantaroApiClient(browserSettingsRepository, browserAuthService);
-const libraryTtlMs = 600_000;
+const lookupTtlMs = 600_000;
+const maxLookupCacheEntries = 200;
+const youtubeOrigins = new Set(['https://www.youtube.com', 'https://music.youtube.com']);
 
-function indexLibrary({ songs }: MusicLibraryResponse): Map<string, MusicLibrarySong | null> {
-  const index = new Map<string, MusicLibrarySong | null>();
-  for (const song of songs) {
-    if (!song.id.startsWith('track:')) continue;
-    const ids = new Set(song.sourceIdentities
-      .filter(identity => identity.source === 'youtube').map(identity => identity.externalId));
-    for (const id of ids) index.set(id, index.has(id) ? null : song);
-  }
-  return index;
+interface LookupCacheEntry {
+  expiresAt: number;
+  song: Promise<MusicLibrarySong | null>;
+}
+
+function lookupPath(videoId: string): string {
+  return `/api/music/library/lookup?source=youtube&externalId=${encodeURIComponent(videoId)}`;
 }
 
 export function createYouTubeLyricsHandler(
-  api: Pick<CantaroApiClient, 'request'>,
+  api: { request(path: string, init: RequestInit | undefined, expectedBaseUrl: string): Promise<MusicLibrarySong> },
   requireConsent: () => Promise<string>,
   fetchLyrics: typeof getLocalLyrics = getLocalLyrics,
   getTab: (id: number) => Promise<{ url?: string }> = id => browser.tabs.get(id),
 ) {
   let cacheRevision = 0;
-  let library: {
-    baseUrl: string;
-    expiresAt: number;
-    index: Promise<ReturnType<typeof indexLibrary>>;
-  } | undefined;
+  let cacheBaseUrl: string | undefined;
+  const lookupCache = new Map<string, LookupCacheEntry>();
 
-  function getLibrary(baseUrl: string) {
-    if (library?.baseUrl === baseUrl && Date.now() < library.expiresAt) return library;
-    if (library?.baseUrl !== baseUrl) cacheRevision++;
-    const entry = {
-      baseUrl,
-      expiresAt: Infinity,
-      index: api.request<MusicLibraryResponse>('/api/music/library', undefined, baseUrl).then(indexLibrary),
-    };
-    library = entry;
-    void entry.index.then(
-      () => { entry.expiresAt = Date.now() + libraryTtlMs; },
-      () => { if (library === entry) library = undefined; },
+  function resetCache(nextBaseUrl?: string) {
+    cacheRevision++;
+    cacheBaseUrl = nextBaseUrl;
+    lookupCache.clear();
+  }
+
+  function evictOldestLookupIfFull() {
+    if (lookupCache.size < maxLookupCacheEntries) return;
+    const oldestKey = lookupCache.keys().next().value;
+    if (oldestKey !== undefined) lookupCache.delete(oldestKey);
+  }
+
+  function lookupSong(baseUrl: string, videoId: string): LookupCacheEntry {
+    const cached = lookupCache.get(videoId);
+    if (cached && Date.now() < cached.expiresAt) return cached;
+
+    lookupCache.delete(videoId);
+    evictOldestLookupIfFull();
+    const song = api.request(lookupPath(videoId), undefined, baseUrl)
+      .catch(error => {
+        if (error instanceof ApiError && error.status === 404) return null;
+        throw error;
+      });
+    const entry: LookupCacheEntry = { expiresAt: Infinity, song };
+    lookupCache.set(videoId, entry);
+    void song.then(
+      () => {
+        if (lookupCache.get(videoId) === entry) entry.expiresAt = Date.now() + lookupTtlMs;
+      },
+      () => {
+        if (lookupCache.get(videoId) === entry) lookupCache.delete(videoId);
+      },
     );
     return entry;
+  }
+
+  async function handleManualSearch(
+    request: YouTubeLyricsRequest,
+    baseUrl: string,
+    search: NonNullable<YouTubeLyricsRequest['payload']['search']>,
+  ) {
+    const title = search.title.trim();
+    const artist = search.artist.trim();
+    const manualSong: MusicLibrarySong = {
+      id: 'manual', title, artist, artistCredits: [], albums: [], sourcePlatforms: [],
+      sourceIdentities: [], platformLinks: [], playlists: [],
+    };
+    const revision = cacheRevision;
+    const lyrics = await fetchLyrics(manualSong);
+    if (await requireConsent() !== baseUrl || cacheRevision !== revision) {
+      throw new Error('Cantaro session changed. Try again.');
+    }
+    return messageSuccess<YouTubeLyricsResponse>({ song: { id: 'manual', title, artist }, lyrics }, request.correlationId);
+  }
+
+  async function handleLibraryLookup(request: YouTubeLyricsRequest, baseUrl: string) {
+    const entry = lookupSong(baseUrl, request.payload.videoId);
+    const loading = entry.expiresAt === Infinity;
+    const revision = cacheRevision;
+    const song = await entry.song;
+    if ((loading && await requireConsent() !== baseUrl) || cacheRevision !== revision) {
+      throw new Error('Cantaro session changed. Try again.');
+    }
+    if (!song) return messageSuccess<YouTubeLyricsResponse>({ song: null, lyrics: null }, request.correlationId);
+    const lyrics = await fetchLyrics(song);
+    if (await requireConsent() !== baseUrl || cacheRevision !== revision) {
+      throw new Error('Cantaro session changed. Try again.');
+    }
+    return messageSuccess<YouTubeLyricsResponse>({ song: { id: song.id, title: song.title, artist: song.artist }, lyrics }, request.correlationId);
   }
 
   async function handle(request: YouTubeLyricsRequest, sender: Browser.runtime.MessageSender) {
@@ -66,30 +119,10 @@ export function createYouTubeLyricsHandler(
     }
     try {
       const baseUrl = await requireConsent();
+      if (cacheBaseUrl !== baseUrl) resetCache(baseUrl);
       const search = request.payload.search;
-      if (search) {
-        const title = search.title.trim();
-        const artist = search.artist.trim();
-        const manualSong: MusicLibrarySong = {
-          id: 'manual', title, artist, artistCredits: [], albums: [], sourcePlatforms: [],
-          sourceIdentities: [], platformLinks: [], playlists: [],
-        };
-        const lyrics = await fetchLyrics(manualSong);
-        if (await requireConsent() !== baseUrl) throw new Error('Cantaro server changed. Try again.');
-        return messageSuccess<YouTubeLyricsResponse>({ song: { id: 'manual', title, artist }, lyrics }, request.correlationId);
-      }
-      const entry = getLibrary(baseUrl);
-      const loading = entry.expiresAt === Infinity;
-      const revision = cacheRevision;
-      const index = await entry.index;
-      if ((loading && await requireConsent() !== baseUrl) || cacheRevision !== revision) {
-        throw new Error('Cantaro session changed. Try again.');
-      }
-      const song = index.get(request.payload.videoId);
-      if (!song) return messageSuccess<YouTubeLyricsResponse>({ song: null, lyrics: null }, request.correlationId);
-      const lyrics = await fetchLyrics(song);
-      if (await requireConsent() !== baseUrl || cacheRevision !== revision) throw new Error('Cantaro session changed. Try again.');
-      return messageSuccess<YouTubeLyricsResponse>({ song: { id: song.id, title: song.title, artist: song.artist }, lyrics }, request.correlationId);
+      if (search) return await handleManualSearch(request, baseUrl, search);
+      return await handleLibraryLookup(request, baseUrl);
     } catch {
       // Do not return backend diagnostics or account details to a website.
       return messageFailure(request.correlationId, 'delivery_failed', 'Could not load lyrics. Check your Cantaro connection and YouTube lyrics setting, then retry.', true);
@@ -97,10 +130,23 @@ export function createYouTubeLyricsHandler(
   }
   return Object.assign(handle, {
     clearLibraryCache() {
-      cacheRevision++;
-      library = undefined;
+      resetCache(undefined);
     },
   });
+}
+
+function isTrustedExtensionSender(sender: Browser.runtime.MessageSender): boolean {
+  if (!sender.tab) return true; // Requests from the extension popup.
+  const extensionRoot = typeof browser !== 'undefined' ? browser.runtime?.getURL?.('') : undefined;
+  return Boolean(extensionRoot && typeof sender.url === 'string' && sender.url.startsWith(extensionRoot));
+}
+
+function hasYouTubeOrigin(url: string | undefined): boolean {
+  try {
+    return youtubeOrigins.has(new URL(url ?? '').origin);
+  } catch {
+    return false;
+  }
 }
 
 async function matchesCurrentPage(
@@ -108,13 +154,9 @@ async function matchesCurrentPage(
   videoId: string,
   getTab: (id: number) => Promise<{ url?: string }>,
 ): Promise<boolean> {
-  if (!sender.tab) return true; // Requests from the extension popup.
-  const extensionRoot = typeof browser !== 'undefined' ? browser.runtime?.getURL?.('') : undefined;
-  if (extensionRoot && typeof sender.url === 'string' && sender.url.startsWith(extensionRoot)) return true;
-  if (sender.frameId !== 0 || sender.tab.id === undefined) return false;
+  if (isTrustedExtensionSender(sender)) return true;
+  if (sender.frameId !== 0 || sender.tab?.id === undefined || !hasYouTubeOrigin(sender.url)) return false;
   try {
-    const origin = new URL(sender.url ?? '').origin;
-    if (origin !== 'https://www.youtube.com' && origin !== 'https://music.youtube.com') return false;
     // The sender document URL can predate YouTube's same-document navigation.
     // Read the current URL from the browser, never from the message payload.
     const tab = await getTab(sender.tab.id);

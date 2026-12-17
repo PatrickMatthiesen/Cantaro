@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { MediaCatalogRoutePage } from '../pages/MediaPage';
+import { MediaCatalogRoutePage } from '../media/MediaCatalogRoutePage';
 
 export const Route = createFileRoute('/media/catalog/$providerId/$providerMediaId')({
   component: RouteComponent,

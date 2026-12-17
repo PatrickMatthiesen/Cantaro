@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { GlassCard, GradientButton, GradientPageShell, PageLoadingState } from '@cantaro/client-shared/ui';
+import { useCallback, useRef, useState } from 'react';
+import { GlassCard, GradientButton } from '@cantaro/client-shared/ui';
 import { matchingApi } from '@cantaro/client-shared/music';
 import type { KeyboardEvent, ReactNode } from 'react';
 import type {
@@ -18,10 +18,7 @@ import { formatDuration, formatPercent, formatSource, formatStatus, statusClasse
 import { MarkerList } from './matching/MarkerList';
 import { MatchingQueueFiltersPanel } from './matching/MatchingQueueFiltersPanel';
 import { TrackMatchingQueuePanel } from './matching/TrackMatchingQueue';
-
-interface MatchingReviewPageProps {
-  embedded?: boolean;
-}
+import { useMatchingPageLoader } from './matching/useMatchingPageLoader';
 
 type MatchingActionHandler = (observationId: string, action: () => Promise<void>) => Promise<void>;
 type MatchingReviewTab = 'musicbrainz' | 'work-queue' | 'track-groupings';
@@ -150,11 +147,13 @@ function useMatchingQueueData(
   const [queue, setQueue] = useState<MatchingQueueItemResponse[]>([]);
   const [pageData, setPageData] = useState<MatchingQueuePageResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const loadQueue = useCallback(async () => {
+  const readQueue = useCallback(async (signal: AbortSignal) => {
     try {
       const [summaryResponse, queueResponse] = await Promise.all([
-        matchingApi.getSummary(), matchingApi.getQueue(page, 5, filters),
+        matchingApi.getSummary(signal),
+        matchingApi.getQueue(page, 5, filters, signal),
       ]);
+      if (signal.aborted) return null;
       setSummary(summaryResponse);
       setQueue(queueResponse.items);
       setPageData(queueResponse);
@@ -162,13 +161,16 @@ function useMatchingQueueData(
       setError(null);
       return queueResponse;
     } catch (loadError) {
-      setError(getErrorMessage(loadError, 'Failed to load matching queue'));
+      if (!signal.aborted) setError(getErrorMessage(loadError, 'Failed to load matching queue'));
       return null;
     } finally {
-      setIsLoading(false);
+      if (!signal.aborted) setIsLoading(false);
     }
   }, [filters, page, setError, setPage]);
-  useEffect(() => { void loadQueue(); }, [loadQueue]);
+
+  const load = useMatchingPageLoader(readQueue);
+  const loadQueue = useCallback(async () => (await load()) ?? null, [load]);
+
   return { isLoading, loadQueue, pageData, queue, summary };
 }
 
@@ -219,25 +221,15 @@ function useMatchingReviewQueue(): MatchingReviewState {
   return { activeObservationId, error, filters, isLoading: data.isLoading, isRetryingFiltered: filteredRetry.isRetrying, loadQueue: data.loadQueue, page, pageData: data.pageData, queue: data.queue, retryFiltered: filteredRetry.retry, retryMessage: filteredRetry.message, runObservationAction, setFilters: updateFilters, setPage, summary: data.summary };
 }
 
-function MatchingReviewLoading({ embedded }: { embedded: boolean }) {
-  return embedded ? (
+function MatchingReviewLoading() {
+  return (
     <GlassCard className="p-6">
       <p className="text-sm text-content-muted">Loading matching review queue...</p>
     </GlassCard>
-  ) : (
-    <PageLoadingState message="Loading matching review queue..." />
   );
 }
 
-function MatchingReviewLayout({ children, embedded }: { children: ReactNode; embedded: boolean }) {
-  return embedded ? (
-    <div className="space-y-5">{children}</div>
-  ) : (
-    <GradientPageShell className="text-content">{children}</GradientPageShell>
-  );
-}
-
-function MatchingReviewHeader({ onRefresh }: { onRefresh: () => void }) {
+function MatchingReviewHeader({ onRefresh }: { onRefresh?: () => void }) {
   return (
     <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border-subtle pb-6">
       <div>
@@ -246,9 +238,9 @@ function MatchingReviewHeader({ onRefresh }: { onRefresh: () => void }) {
           Review completed searches that need a decision before they become canonical Cantaro tracks.
         </p>
       </div>
-      <GradientButton tone="soft" onClick={onRefresh}>
+      {onRefresh ? <GradientButton tone="soft" onClick={onRefresh}>
         Refresh queue
-      </GradientButton>
+      </GradientButton> : null}
     </header>
   );
 }
@@ -411,21 +403,26 @@ function MatchingReviewTabs({
 }
 
 function MatchingReviewContent({
+  activeTab,
   groupingReview,
+  onTabChange,
   review,
 }: {
+  activeTab: MatchingReviewTab;
   groupingReview: SongGroupingReviewState;
+  onTabChange: (tab: MatchingReviewTab) => void;
   review: MatchingReviewState;
 }) {
-  const [activeTab, setActiveTab] = useState<MatchingReviewTab>('musicbrainz');
-
   return (
     <>
-      <MatchingReviewHeader onRefresh={() => {
-        void review.loadQueue();
-        void groupingReview.loadSuggestions();
+      <MatchingReviewHeader onRefresh={activeTab === 'work-queue' ? undefined : () => {
+        if (activeTab === 'track-groupings') {
+          void groupingReview.loadSuggestions();
+        } else if (activeTab === 'musicbrainz') {
+          void review.loadQueue();
+        }
       }} />
-      <MatchingReviewTabs activeTab={activeTab} onTabChange={setActiveTab} />
+      <MatchingReviewTabs activeTab={activeTab} onTabChange={onTabChange} />
       {activeTab === 'musicbrainz' ? (
         <section id="musicbrainz-panel" role="tabpanel" aria-labelledby="musicbrainz-tab" className="space-y-5">
           <MatchingSummaryStats summary={review.summary} />
@@ -461,18 +458,24 @@ function MatchingReviewContent({
   );
 }
 
-export function MatchingReviewPage({ embedded = false }: MatchingReviewPageProps) {
+export function MatchingReviewPage() {
+  const [activeTab, setActiveTab] = useState<MatchingReviewTab>('musicbrainz');
   const review = useMatchingReviewQueue();
-  const groupingReview = useSongGroupingReview();
+  const groupingReview = useSongGroupingReview(activeTab === 'track-groupings');
 
   if (review.isLoading) {
-    return <MatchingReviewLoading embedded={embedded} />;
+    return <MatchingReviewLoading />;
   }
 
   return (
-    <MatchingReviewLayout embedded={embedded}>
-      <MatchingReviewContent groupingReview={groupingReview} review={review} />
-    </MatchingReviewLayout>
+    <div className="space-y-5">
+      <MatchingReviewContent
+        activeTab={activeTab}
+        groupingReview={groupingReview}
+        onTabChange={setActiveTab}
+        review={review}
+      />
+    </div>
   );
 }
 

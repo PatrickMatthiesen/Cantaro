@@ -1,61 +1,84 @@
-import { playlistSyncApi, type PlatformDisconnectPreview, type PlaylistSyncService } from '@cantaro/client-shared/music';
+import { platformManager, playlistSyncApi, type PlatformDisconnectPreview, type PlaylistSyncService } from '@cantaro/client-shared/music';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { platformName } from './musicPresentation';
-import { requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
+import { musicPlatformConnectionChangeEventName, requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
 
 type LinkChoice = { mappingId: string; deleteRemote: boolean; deleteCanonicalIfLast: boolean };
 type DisconnectLink = PlatformDisconnectPreview['links'][number];
 
-function useDisconnectReview(service: PlaylistSyncService, open: boolean, onDisconnected: () => void) {
+function disconnectErrorMessage(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback;
+}
+
+async function disconnectPlatform(service: PlaylistSyncService, choices: LinkChoice[]): Promise<string | null> {
+  try {
+    await playlistSyncApi.disconnect(service, choices);
+    platformManager.clearPlatformCache(service);
+    window.dispatchEvent(new Event(musicPlatformConnectionChangeEventName));
+    requestPlaylistSyncDataRefresh();
+    return null;
+  } catch (error) {
+    return disconnectErrorMessage(error, `Could not disconnect ${platformName(service)}.`);
+  }
+}
+
+function useDisconnectReview(service: PlaylistSyncService, onDisconnected: () => void) {
   const [preview, setPreview] = useState<PlatformDisconnectPreview | null>(null);
   const [choices, setChoices] = useState<LinkChoice[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const generation = useRef(0);
+  const previewRequest = useRef<AbortController | null>(null);
+  const submitting = useRef(false);
 
   const load = useCallback(async () => {
-    const current = ++generation.current;
+    if (submitting.current) return;
+    previewRequest.current?.abort();
+    const request = new AbortController();
+    previewRequest.current = request;
+    setPreview(null);
     setLoading(true);
     setError(null);
     try {
-      const loaded = await playlistSyncApi.previewDisconnect(service);
-      if (current !== generation.current) return;
+      const loaded = await playlistSyncApi.previewDisconnect(service, request.signal);
+      request.signal.throwIfAborted();
       setPreview(loaded);
       setChoices(loaded.links.map(({ mappingId }) => ({ mappingId, deleteRemote: false, deleteCanonicalIfLast: false })));
     } catch (loadError) {
-      if (current === generation.current) setError(loadError instanceof Error ? loadError.message : 'Could not review linked playlists.');
+      if (!request.signal.aborted) setError(disconnectErrorMessage(loadError, 'Could not review linked playlists.'));
     } finally {
-      if (current === generation.current) setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
   }, [service]);
 
   useEffect(() => {
-    if (open) void load();
-    else { setPreview(null); setChoices([]); setError(null); }
-    const generationRef = generation;
-    return () => { generationRef.current++; };
-  }, [open, load]);
+    void load();
+    return () => {
+      previewRequest.current?.abort();
+      previewRequest.current = null;
+    };
+  }, [load]);
+
+  const canConfirm = preview !== null && !loading;
 
   async function confirm() {
-    if (!preview || loading) return;
+    const request = previewRequest.current;
+    if (!canConfirm || submitting.current || !request) return;
+    submitting.current = true;
     setLoading(true);
     setError(null);
-    try {
-      await playlistSyncApi.disconnect(service, choices);
-      requestPlaylistSyncDataRefresh();
-      onDisconnected();
-    } catch (disconnectError) {
-      setError(disconnectError instanceof Error ? disconnectError.message : `Could not disconnect ${platformName(service)}.`);
-    } finally {
-      setLoading(false);
-    }
+    const failure = await disconnectPlatform(service, choices);
+    submitting.current = false;
+    if (request.signal.aborted) return;
+    setLoading(false);
+    if (failure === null) onDisconnected();
+    else setError(failure);
   }
 
   function update(mappingId: string, key: 'deleteRemote' | 'deleteCanonicalIfLast', value: boolean) {
     setChoices((current) => current.map((choice) => choice.mappingId === mappingId ? { ...choice, [key]: value } : choice));
   }
 
-  return { preview, choices, loading, error, load, confirm, update };
+  return { preview, choices, loading, error, load, canConfirm, confirm, update };
 }
 
 function DisconnectChoiceRow({ service, link, choice, disabled, onChange }: {
@@ -93,7 +116,7 @@ function DisconnectReviewContent({ service, state, onClose }: {
     {state.preview?.links.map((link) => <DisconnectChoiceRow key={link.mappingId} service={service} link={link} choice={state.choices.find((item) => item.mappingId === link.mappingId)} disabled={state.loading} onChange={state.update} />)}
     {state.error ? <p role="alert" className="text-danger-content">{state.error} <button type="button" onClick={() => void state.load()} className="font-bold underline">Retry review</button></p> : null}
     <div className="flex flex-wrap gap-2">
-      <button type="button" disabled={!state.preview || state.loading} onClick={() => void state.confirm()} className="min-h-11 bg-danger-action px-4 font-bold text-danger-action-content disabled:opacity-50">Disconnect account</button>
+      <button type="button" disabled={!state.canConfirm} onClick={() => void state.confirm()} className="min-h-11 bg-danger-action px-4 font-bold text-danger-action-content disabled:opacity-50">Disconnect account</button>
       <button type="button" disabled={state.loading} onClick={onClose} className="min-h-11 px-3 font-semibold underline">Cancel</button>
     </div>
   </section>;
@@ -105,6 +128,14 @@ export function MusicPlatformDisconnectReview({ service, open, onClose, onDiscon
   onClose: () => void;
   onDisconnected: () => void;
 }) {
-  const state = useDisconnectReview(service, open, onDisconnected);
-  return open ? <DisconnectReviewContent service={service} state={state} onClose={onClose} /> : null;
+  return open ? <OpenDisconnectReview key={service} service={service} onClose={onClose} onDisconnected={onDisconnected} /> : null;
+}
+
+function OpenDisconnectReview({ service, onClose, onDisconnected }: {
+  service: PlaylistSyncService;
+  onClose: () => void;
+  onDisconnected: () => void;
+}) {
+  const state = useDisconnectReview(service, onDisconnected);
+  return <DisconnectReviewContent service={service} state={state} onClose={onClose} />;
 }

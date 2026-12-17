@@ -1,4 +1,4 @@
-export interface DetailTab<T extends string> {
+interface DetailTab<T extends string> {
   id: T;
   label: string;
 }

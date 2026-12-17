@@ -17,7 +17,7 @@ export interface ConsentStatus {
   musicLyricsAllowed: boolean;
 }
 
-export interface ConsentAuthProvider {
+interface ConsentAuthProvider {
   getVerifiedUser(baseUrl: string): Promise<ExtensionUser | null>;
 }
 

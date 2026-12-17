@@ -4,9 +4,20 @@ import { sanitizeDiagnosticDetails } from '../../../../platform/diagnostics/logg
 import { registerTabContext } from '../../../../platform/messaging/tabContext';
 import type { MediaTabContext } from '../../contracts/mediaTabContext';
 
-export interface VerboseLoggingDependencies {
+interface VerboseLoggingDependencies {
   readVerboseLogging(): Promise<boolean>;
   watchVerboseLogging(listener: (enabled: boolean) => void): () => void;
+}
+
+export function watchContentNavigation(ctx: ContentScriptContext, listener: () => void): void {
+  const navigation = window.navigation;
+  if (navigation) {
+    // The URL is committed by currententrychange. WXT uses the earlier navigate event.
+    navigation.addEventListener('currententrychange', listener);
+    ctx.onInvalidated(() => navigation.removeEventListener('currententrychange', listener));
+  } else {
+    ctx.addEventListener(window, 'wxt:locationchange', listener);
+  }
 }
 
 export function logContentVerbose(enabled: boolean, message: string, details?: unknown): void {

@@ -3,6 +3,7 @@ import type { MusicSyncJobResponse, PlatformId, PlaylistSyncDetails, PlaylistSyn
 const playlistSyncFocusKey = 'cantaro.playlistSyncFocusJob.v1';
 
 export const playlistSyncDataRefreshEventName = 'cantaro-playlist-sync-data-refresh';
+export const musicPlatformConnectionChangeEventName = 'cantaro-music-platform-connection-change';
 
 const pendingSyncStatuses = new Set(['creating', 'initializing', 'pending', 'running', 'rate_limited', 'quota_limited']);
 
@@ -22,7 +23,7 @@ export function hasCompletedPlaylistLinkSync(previous: PlaylistSyncDetails | nul
   });
 }
 
-export type PlaylistSyncProgressPhase = 'syncing' | 'completed' | 'failed';
+type PlaylistSyncProgressPhase = 'syncing' | 'completed' | 'failed';
 
 export interface PlaylistSyncProgress {
   jobId: string;

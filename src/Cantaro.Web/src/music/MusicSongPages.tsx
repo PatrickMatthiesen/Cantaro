@@ -86,11 +86,12 @@ function SongIdentityStatus({ metadata }: { metadata: SongDerivedMetadata }) {
   );
 }
 
-function SongMetrics({ song }: { song: MusicLibrarySong }) {
+function SongMetrics({ song, appearances }: { song: MusicLibrarySong; appearances: SongPlaylistMembership[] }) {
   const sourceCount = song.sourceIdentities.length || song.sourcePlatforms.length;
+  const playlistCount = new Set(appearances.map((entry) => entry.playlistId)).size;
   const metrics = [
     ['Duration', formatDuration(song.durationSeconds)],
-    ['Playlists', song.playlists.length.toLocaleString()],
+    ['Playlists', playlistCount.toLocaleString()],
     ['Sources', sourceCount.toLocaleString()],
   ];
 
@@ -134,7 +135,15 @@ function SongHeroActions({ song, metadata }: { song: MusicLibrarySong; metadata:
   );
 }
 
-function SongDetailHero({ song, metadata }: { song: MusicLibrarySong; metadata: SongDerivedMetadata }) {
+function SongDetailHero({
+  song,
+  metadata,
+  appearances,
+}: {
+  song: MusicLibrarySong;
+  metadata: SongDerivedMetadata;
+  appearances: SongPlaylistMembership[];
+}) {
   const canGoBack = useCanGoBack();
   const { artworkUrl, artworkFallbacks } = songArtwork(song);
 
@@ -170,7 +179,7 @@ function SongDetailHero({ song, metadata }: { song: MusicLibrarySong; metadata: 
           </h1>
           <p className="mt-3 text-lg font-semibold text-immersive-content-muted sm:text-xl">{songArtist(song)}</p>
           {song.versionLabels?.length ? <p className="mt-3 text-sm text-immersive-content-muted">{song.versionLabels.join(' · ')}</p> : null}
-          <SongMetrics song={song} />
+          <SongMetrics song={song} appearances={appearances} />
           <SongHeroActions song={song} metadata={metadata} />
         </div>
       </div>
@@ -485,23 +494,31 @@ export function MusicSongDetailPage({ library, songId }: { library: MusicLibrary
   const [canonicalSong, setCanonicalSong] = useState<MusicLibrarySong | undefined>();
   const [canonicalState, setCanonicalState] = useState<'idle' | 'loading' | 'error'>('idle');
   const librarySong = library.songs.find((candidate) => candidate.id === songId || candidate.id === `track:${songId}`);
+  const isObservation = songId.startsWith('observation:');
 
   useEffect(() => {
-    if (songId.startsWith('observation:')) {
-      setCanonicalState('idle');
-      return;
-    }
-    let active = true;
+    if (isObservation) return;
+    const controller = new AbortController();
     setCanonicalState('loading');
-    void musicLibraryApi.getCanonicalSong(songId)
-      .then((song) => { if (active) { setCanonicalSong(song); setCanonicalState('idle'); } })
-      .catch(() => { if (active) { setCanonicalSong(undefined); setCanonicalState('error'); } });
-    return () => { active = false; };
-  }, [librarySong, songId]);
+    void musicLibraryApi.getCanonicalSong(songId, controller.signal)
+      .then((song) => {
+        if (!controller.signal.aborted) {
+          setCanonicalSong(song);
+          setCanonicalState('idle');
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setCanonicalSong(undefined);
+          setCanonicalState('error');
+        }
+      });
+    return () => { controller.abort(); };
+  }, [isObservation, songId]);
 
   const loadedCanonicalSong = canonicalSong?.id === (songId.startsWith('track:') ? songId : `track:${songId}`) ? canonicalSong : undefined;
   const song = librarySong?.id.startsWith('observation:') ? librarySong : loadedCanonicalSong ?? librarySong;
-  if (!song && canonicalState !== 'error') {
+  if (!song && !isObservation && canonicalState !== 'error') {
     return <MusicPageShell library={library}><div className="mx-auto min-h-[34rem] max-w-6xl animate-pulse bg-surface-subtle" aria-label="Loading song details" aria-busy="true" /></MusicPageShell>;
   }
   if (!song) {
@@ -509,18 +526,19 @@ export function MusicSongDetailPage({ library, songId }: { library: MusicLibrary
   }
 
   const metadata = getSongMetadata(song);
+  const appearances = librarySong?.playlists ?? [];
   return (
     <MusicPageShell library={library}>
       <div className="mx-auto max-w-360">
-        <SongDetailHero song={song} metadata={metadata} />
+        <SongDetailHero song={song} metadata={metadata} appearances={appearances} />
         <div className="px-4 sm:px-7 md:px-9">
           {canonicalState === 'error' && !song.id.startsWith('observation:') ? <p role="status" className="border-b border-warning-border py-4 text-sm text-warning-content">Recording details could not be refreshed. Showing the library snapshot.</p> : null}
           <div className="grid gap-x-12 xl:grid-cols-[minmax(0,1.55fr)_minmax(19rem,0.75fr)]">
-            <main className="min-w-0">
+            <div className="min-w-0">
               <LyricsSection song={song} />
               <PlatformAvailabilitySection song={song} />
-              <PlaylistAppearancesSection key={song.id} songId={song.id} appearances={librarySong?.playlists ?? []} library={library} />
-            </main>
+              <PlaylistAppearancesSection key={song.id} songId={song.id} appearances={appearances} library={library} />
+            </div>
             <aside className="min-w-0">
               <SongCreditsSection song={song} />
               <RelatedSongsSection song={song} loading={!metadata.isObservation && !loadedCanonicalSong && canonicalState !== 'error'} error={!metadata.isObservation && canonicalState === 'error'} />

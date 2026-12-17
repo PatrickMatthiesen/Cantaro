@@ -5,6 +5,7 @@ interface MusicLibraryState {
   library: MusicLibraryResponse | null;
   error: string | null;
   isLoading: boolean;
+  ensureLoaded: () => Promise<void>;
   reload: () => Promise<void>;
 }
 

@@ -2,7 +2,7 @@ import type { MusicLibrarySong, MusicLibrarySongPlatformLink, MusicLibrarySongSo
 import { isYouTubeVideoId, songArtwork } from '../musicPresentation';
 import type { PlaybackSource, PlaybackTrack } from './playbackState';
 
-export type SourceResolver = (
+type SourceResolver = (
   identity: MusicLibrarySongSourceIdentity,
   link: MusicLibrarySongPlatformLink | undefined,
 ) => PlaybackSource;

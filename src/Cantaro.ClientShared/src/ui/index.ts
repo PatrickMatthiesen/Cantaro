@@ -1,9 +1,6 @@
 export {
   GlassCard,
   GradientButton,
-  GradientPageShell,
-  PageLoadingState,
-  Pill,
   StatusBadge,
 } from "./GlassComponents";
 

@@ -1,0 +1,139 @@
+import {
+  platformCatalog,
+  platformManager,
+  syncApi,
+  type MusicSyncJobResponse,
+  type SyncStatusResponse,
+} from '@cantaro/client-shared/music';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  playlistSyncDataRefreshEventName,
+  requestPlaylistSyncDataRefresh,
+} from './playlistSyncProgress';
+
+export function useAddPlatformMenu() {
+  const [showAddPlatformMenu, setShowAddPlatformMenu] = useState(false);
+  const addPlatformMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showAddPlatformMenu) return;
+    const handleDocumentMouseDown = (event: MouseEvent) => {
+      if (addPlatformMenuRef.current && !addPlatformMenuRef.current.contains(event.target as Node)) {
+        setShowAddPlatformMenu(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleDocumentMouseDown);
+    return () => document.removeEventListener('mousedown', handleDocumentMouseDown);
+  }, [showAddPlatformMenu]);
+
+  const handleSelectPlatform = useCallback(async (platform: (typeof platformCatalog)[number]) => {
+    setShowAddPlatformMenu(false);
+    if (!platform.implemented) return;
+
+    try {
+      await platformManager.connect(platform.id, {
+        route: `/music/platforms/sync?source=${platform.id}`,
+        trigger: 'add-platform-menu',
+      });
+    } catch {
+      setShowAddPlatformMenu(false);
+    }
+  }, []);
+
+  return {
+    addPlatformMenuRef,
+    showAddPlatformMenu,
+    handleSelectPlatform,
+    toggleAddPlatformMenu: () => setShowAddPlatformMenu((previous) => !previous),
+  };
+}
+
+export function useOverviewSyncStatus() {
+  const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
+  const activeRequest = useRef<AbortController | null>(null);
+
+  const loadSyncStatus = useCallback(() => {
+    activeRequest.current?.abort();
+    const request = new AbortController();
+    activeRequest.current = request;
+    void syncApi.getSyncStatus(undefined, request.signal)
+      .then((status) => { if (!request.signal.aborted) setSyncStatus(status); })
+      .catch(() => { if (!request.signal.aborted) setSyncStatus(null); });
+  }, []);
+
+  useEffect(() => {
+    loadSyncStatus();
+
+    window.addEventListener(playlistSyncDataRefreshEventName, loadSyncStatus);
+    return () => {
+      activeRequest.current?.abort();
+      window.removeEventListener(playlistSyncDataRefreshEventName, loadSyncStatus);
+    };
+  }, [loadSyncStatus]);
+
+  return syncStatus;
+}
+
+export function usePlaylistSyncJobs() {
+  const [jobs, setJobs] = useState<MusicSyncJobResponse[]>([]);
+  const activeJobIdsRef = useRef<Set<string>>(new Set());
+  const activeRequest = useRef<AbortController | null>(null);
+  const ignoringSelfRefreshRef = useRef(false);
+
+  const loadJobs = useCallback((background = false) => {
+    if (background && activeRequest.current) return;
+    activeRequest.current?.abort();
+    const request = new AbortController();
+    activeRequest.current = request;
+    void syncApi.listSyncJobs({ limit: 10 }, request.signal).then(({ items }) => {
+      if (request.signal.aborted) return;
+      const nextActiveJobIds = new Set(
+        items.filter((job) => job.status === 'queued' || job.status === 'running').map((job) => job.id),
+      );
+      const completedSinceLastLoad = Array.from(activeJobIdsRef.current)
+        .some((jobId) => !nextActiveJobIds.has(jobId));
+      activeJobIdsRef.current = nextActiveJobIds;
+      setJobs(items);
+      if (completedSinceLastLoad) {
+        ignoringSelfRefreshRef.current = true;
+        try {
+          requestPlaylistSyncDataRefresh();
+        } finally {
+          ignoringSelfRefreshRef.current = false;
+        }
+      }
+    }).catch(() => undefined).finally(() => {
+      if (activeRequest.current === request) activeRequest.current = null;
+    });
+  }, []);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') loadJobs(true);
+    };
+    const handleRefreshEvent = () => {
+      if (!ignoringSelfRefreshRef.current) loadJobs();
+    };
+    loadJobs();
+    window.addEventListener(playlistSyncDataRefreshEventName, handleRefreshEvent);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      activeRequest.current?.abort();
+      activeRequest.current = null;
+      window.removeEventListener(playlistSyncDataRefreshEventName, handleRefreshEvent);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [loadJobs]);
+
+  const hasActiveJob = jobs.some((job) => job.status === 'queued' || job.status === 'running');
+  useEffect(() => {
+    if (!hasActiveJob) return;
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') loadJobs(true);
+    }, 2000);
+    return () => window.clearInterval(intervalId);
+  }, [hasActiveJob, loadJobs]);
+
+  return jobs;
+}

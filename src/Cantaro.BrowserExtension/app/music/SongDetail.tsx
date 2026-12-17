@@ -53,8 +53,14 @@ function useSongDetails(librarySong: MusicLibrarySong, updateSong: UpdateLibrary
     if (!initialSong.id.startsWith('track:')) return;
     let active = true;
     void loadCanonicalSong(initialSong.id.slice(6)).then(song => {
-      // A playlist edit may have updated the library while the details loaded.
-      if (active) updateSong(initialSong.id, current => current === initialSong ? song : current);
+      // A playlist edit may have updated the library while the details loaded; keep its memberships while merging canonical details.
+      if (active) {
+        updateSong(initialSong.id, current => (
+          current === initialSong
+            ? song
+            : { ...song, playlists: current.playlists }
+        ));
+      }
     }).catch(() => undefined);
     return () => { active = false; };
   }, [initialSong, updateSong]);

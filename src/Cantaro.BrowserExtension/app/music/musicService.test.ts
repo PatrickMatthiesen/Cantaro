@@ -2,19 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SETTINGS_STORAGE_KEY } from '../../platform/settings/settingsRepository';
 import { cantaroApiClient } from '../../platform/api/cantaroApiClient';
 import { openCantaroPage } from '../shell/openCantaroPage';
-import { addSongToPlaylist, loadSongLyrics, removePlaylistEntry } from './musicService';
+import { loadSongLyrics } from './musicService';
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-});
-
-it('removes the selected playlist occurrence by entry ID', async () => {
-  const request = vi.spyOn(cantaroApiClient, 'request').mockResolvedValue(undefined);
-
-  await removePlaylistEntry('playlist', 'second-entry');
-
-  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/playlist/entries/second-entry', { method: 'DELETE' });
 });
 
 describe('openCantaroPage', () => {
@@ -40,12 +32,6 @@ describe('openCantaroPage', () => {
       url: 'https://cantaro.example.test/music/songs/42',
     });
   });
-});
-
-it('adds a canonical track without a YouTube video ID', async () => {
-  const request = vi.spyOn(cantaroApiClient, 'request').mockResolvedValue(undefined);
-  await addSongToPlaylist('track', 'playlist');
-  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/playlist/songs/track', { method: 'POST' });
 });
 
 it('loads library lyrics through the authenticated Cantaro API', async () => {

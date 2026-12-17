@@ -1,15 +1,10 @@
 import { platformCatalog } from '@cantaro/client-shared/music';
 import { MusicPageShell } from './MusicPageShell';
-import { SpotifyMusicPlatformPage } from './SpotifyMusicPlatformPage';
-import { YouTubeMusicPlatformPage } from './YouTubeMusicPlatformPage';
+import { MusicPlatformBrowserPage } from './MusicPlatformBrowserPage';
 
 export function MusicPlatformSurface({ platformId, playlistId = null }: { platformId: string; playlistId?: string | null }) {
-  if (platformId === 'youtube') {
-    return <YouTubeMusicPlatformPage playlistId={playlistId} />;
-  }
-
-  if (platformId === 'spotify') {
-    return <SpotifyMusicPlatformPage playlistId={playlistId} />;
+  if (platformId === 'youtube' || platformId === 'spotify') {
+    return <MusicPlatformBrowserPage key={platformId} platformId={platformId} playlistId={playlistId} />;
   }
 
   const platform = platformCatalog.find((item) => item.id === platformId);

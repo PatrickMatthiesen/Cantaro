@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'bun:test';
-import { configureMediaApi, mediaApi } from '../src/media/services/mediaApi';
+import { configureMediaApi, mediaApi, mediaObservationReviewApi } from '../src/media/services/mediaApi';
 
 const originalFetch = globalThis.fetch;
 
@@ -50,6 +50,21 @@ it('does not retry a 401 for the cookie-authenticated resolver', async () => {
   configureMediaApi(() => ({ includeCredentials: true }));
   await expect(mediaApi.getViewerState('title')).resolves.toBeNull();
   expect(requests).toBe(1);
+});
+
+it('sends review mutations through the configured media transport and preserves stale review conflicts', async () => {
+  configureMediaApi(() => ({ baseUrl: 'https://cantaro.test/', includeCredentials: true }));
+  const choice = { candidateId: 'candidate', expectedUpdatedAt: '2026-12-17T10:00:00Z' };
+  const conflict = { error: 'Observation was updated by a newer submission.' };
+  globalThis.fetch = async (input, init) => {
+    expect(String(input)).toBe('https://cantaro.test/api/media/observations/observation%2Fid/resolve');
+    expect(init).toMatchObject({ method: 'POST', credentials: 'include', body: JSON.stringify(choice) });
+    expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json');
+    return Response.json(conflict, { status: 409 });
+  };
+
+  await expect(mediaObservationReviewApi.resolveObservation('observation/id', choice))
+    .rejects.toMatchObject({ status: 409, responseBody: conflict });
 });
 
 it('reports a failed token refresh as a connection error', async () => {

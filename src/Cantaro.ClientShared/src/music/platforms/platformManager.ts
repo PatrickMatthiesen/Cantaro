@@ -4,7 +4,6 @@ import type {
     PlatformAccountStatus,
     PlatformConnectCallbacks,
     PlatformConnectSource,
-    PlatformDisconnectCallbacks,
     PlatformId,
     PlatformManagement,
     PlatformPlaylist,
@@ -30,8 +29,8 @@ class PlatformManager {
         return client;
     }
 
-    public async status(platformId: PlatformId): Promise<PlatformAccountStatus> {
-        return this.getClient(platformId).status();
+    public async status(platformId: PlatformId, signal?: AbortSignal): Promise<PlatformAccountStatus> {
+        return this.getClient(platformId).status(signal);
     }
 
     public async connect(
@@ -42,27 +41,31 @@ class PlatformManager {
         return this.getClient(platformId).connect(source, callbacks);
     }
 
-    public async disconnect(
+    public async playlists(platformId: PlatformId, signal?: AbortSignal): Promise<PlatformPlaylist[]> {
+        return this.getClient(platformId).playlists(signal);
+    }
+
+    public async refreshPlaylists(platformId: PlatformId, signal?: AbortSignal): Promise<PlatformPlaylist[]> {
+        return this.getClient(platformId).refreshPlaylists(signal);
+    }
+
+    public async songs(
         platformId: PlatformId,
-        callbacks?: PlatformDisconnectCallbacks,
-    ): Promise<void> {
-        return this.getClient(platformId).disconnect(callbacks);
-    }
-
-    public async playlists(platformId: PlatformId, includeSongs = false): Promise<PlatformPlaylist[]> {
-        return this.getClient(platformId).playlists(includeSongs);
-    }
-
-    public async refreshPlaylists(platformId: PlatformId, includeSongs = false): Promise<PlatformPlaylist[]> {
-        return this.getClient(platformId).refreshPlaylists(includeSongs);
-    }
-
-    public async songs(platformId: PlatformId, playlistId: string, forceRefresh = false): Promise<PlatformSong[]> {
-        return this.getClient(platformId).songs(playlistId, forceRefresh);
+        playlistId: string,
+        forceRefresh = false,
+        signal?: AbortSignal,
+    ): Promise<PlatformSong[]> {
+        return this.getClient(platformId).songs(playlistId, forceRefresh, signal);
     }
 
     public clearPlatformCache(platformId: PlatformId): void {
         this.getClient(platformId).clearCache();
+    }
+
+    public clearAllCaches(): void {
+        for (const client of this.clients.values()) {
+            client.clearCache();
+        }
     }
 }
 

@@ -17,7 +17,7 @@ function readBuildBaseUrl(): string {
 export const DEFAULT_BASE_URL = normalizeBaseUrl(readBuildBaseUrl())
   || 'https://localhost:5173';
 
-export function defaultVerboseLoggingForMode(mode: string): boolean {
+function defaultVerboseLoggingForMode(mode: string): boolean {
   return mode === 'development';
 }
 

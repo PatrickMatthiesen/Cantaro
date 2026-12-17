@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import type { MusicLibraryResponse } from '@cantaro/client-shared/music';
 import { useMusicLibraryContext } from './MusicLibraryStateContext';
 import { MusicPageShell } from './MusicPageShell';
@@ -17,24 +17,15 @@ function LibraryLoadError({ error, reload }: { error: string; reload: () => Prom
 }
 
 export function MusicLibraryPanel({ children }: { children: (library: MusicLibraryResponse) => ReactNode }) {
-  const { library, error, isLoading, reload } = useMusicLibraryContext();
+  const { library, error, isLoading, ensureLoaded, reload } = useMusicLibraryContext();
 
-  if (library) return <>{error ? <LibraryLoadError error={error} reload={reload} /> : null}{children(library)}</>;
+  useEffect(() => {
+    void ensureLoaded();
+  }, [ensureLoaded]);
 
-  if (isLoading) {
-    return (
-      <MusicPageShell>
-        <div className="flex min-h-[360px] items-center justify-center border-y border-border-subtle">
-          <div className="flex items-center gap-3 text-sm font-semibold text-content-muted">
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-personal-accent" aria-hidden />
-            Loading your library
-          </div>
-        </div>
-      </MusicPageShell>
-    );
-  }
+  if (library) return <>{children(library)}</>;
 
-  if (error) {
+  if (error && !isLoading) {
     return (
       <MusicPageShell>
         <LibraryLoadError error={error} reload={reload} />
@@ -42,5 +33,14 @@ export function MusicLibraryPanel({ children }: { children: (library: MusicLibra
     );
   }
 
-  return null;
+  return (
+    <MusicPageShell>
+      <div className="flex min-h-[360px] items-center justify-center border-y border-border-subtle">
+        <div className="flex items-center gap-3 text-sm font-semibold text-content-muted">
+          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-personal-accent" aria-hidden />
+          Loading your library
+        </div>
+      </div>
+    </MusicPageShell>
+  );
 }

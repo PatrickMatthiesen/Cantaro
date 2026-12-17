@@ -287,12 +287,22 @@ describe('Crunchyroll watch metadata extraction', () => {
     expect(metadata?.nextEpisodeUrl).toBeUndefined();
   });
 
-  it('captures the visible labelled next-episode card with its real title', () => {
+  it.each(['NEXT EPISODE:', '<span>NEXT</span> <span>EPISODE:</span>'])('captures the next-episode card labelled %s', label => {
+    const doc = fixtureDoc(nextEpisodeJapaneseCardHtml.replace('NEXT EPISODE:', label));
+    const querySelectorAll = doc.querySelectorAll.bind(doc);
+    const selectors: string[] = [];
+    Object.defineProperty(doc, 'querySelectorAll', {
+      value(selector: string) {
+        selectors.push(selector);
+        return querySelectorAll(selector);
+      },
+    });
     const metadata = extractCrunchyrollWatchMetadata(
-      fixtureDoc(nextEpisodeJapaneseCardHtml),
+      doc,
       'https://www.crunchyroll.com/watch/GE00374382JAJP/the-day-of-departure',
     );
 
+    expect(selectors).not.toContain('body *');
     expect(metadata).toMatchObject({
       nextEpisodeProviderId: 'GE00374383JAJP',
       nextEpisodeUrl: 'https://www.crunchyroll.com/watch/GE00374383JAJP/death-and-loss',

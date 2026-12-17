@@ -1,4 +1,4 @@
-export type ExtensionBuildChannel = 'dev' | 'prod';
+type ExtensionBuildChannel = 'dev' | 'prod';
 
 /**
  * WXT uses development for `wxt`/serve and production for build/zip by default.

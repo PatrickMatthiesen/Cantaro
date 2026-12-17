@@ -7,6 +7,7 @@ import {
 } from '@cantaro/client-shared/music';
 import { actionClassName } from '@cantaro/client-shared/ui';
 import { Link } from '@tanstack/react-router';
+import { useMemo } from 'react';
 import { MusicTrackTable, type MusicCollectionTrack } from './MusicCollectionDetailPage';
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { useLibraryPlayback } from './playback/useLibraryPlayback';
@@ -105,7 +106,7 @@ function PlaylistStrip({ playlists }: { playlists: MusicLibraryPlaylist[] }) {
 }
 
 export function MusicHomeDashboard({ library }: { library: MusicLibraryResponse }) {
-  const tracks = library.songs.map(mapSongToTrack);
+  const tracks = useMemo(() => library.songs.map(mapSongToTrack), [library.songs]);
   const { hasQueue, queueProps, trackActions } = useLibraryPlayback(library.songs);
 
   return (

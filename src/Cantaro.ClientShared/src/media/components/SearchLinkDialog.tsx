@@ -13,7 +13,7 @@ import type {
     MediaProviderSearchResultDto,
 } from '../services/mediaApi';
 
-export interface SearchLinkDialogProps {
+interface SearchLinkDialogProps {
     mediaTitleId: string;
     currentTitle: string;
     mediaKind: string;

@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { type MusicLibraryPlaylist, type MusicLibraryResponse, type MusicLibrarySong } from '@cantaro/client-shared/music';
 import { MusicCollectionDetailPage, type MusicCollectionSuggestion, type MusicCollectionTrack } from './MusicCollectionDetailPage';
 import { MusicEmptyPanel } from './MusicEmptyPanel';
@@ -56,17 +57,10 @@ export function MusicPlaylistDetailPage({
   library: MusicLibraryResponse;
   playlistId: string;
 }) {
-  const playlist = library.playlists.find((item) => item.id === playlistId);
-  const sync = usePlaylistSyncDetails(playlistId);
-  const { queueProps, trackActions, playCollection } = useLibraryPlayback(library.songs);
-  const playlistSongEntries = playlist ? getPlaylistSongs(library, playlistId) : [];
-  const baseTracks = playlistSongEntries.map(({ song, entryId }) => mapSongToCollectionTrack(song, entryId));
-  const orderedSongs = playlistSongEntries.map(({ song }) => song);
-  const [cover, ...coverFallbacks] = [...new Set([
-    ...orderedSongs.flatMap(youtubeSongArtworkUrls),
-    ...orderedSongs.map((song) => song.thumbnailUrl),
-  ].filter((url): url is string => Boolean(url)))];
-
+  const playlist = useMemo(
+    () => library.playlists.find((item) => item.id === playlistId),
+    [library.playlists, playlistId],
+  );
   if (!playlist) {
     return (
       <MusicPageShell library={library}>
@@ -74,6 +68,41 @@ export function MusicPlaylistDetailPage({
       </MusicPageShell>
     );
   }
+
+  return <PlaylistDetail key={playlistId} library={library} playlist={playlist} />;
+}
+
+function PlaylistDetail({ library, playlist }: { library: MusicLibraryResponse; playlist: MusicLibraryPlaylist }) {
+  const playlistId = playlist.id;
+  const sync = usePlaylistSyncDetails(playlistId);
+  const { queueProps, trackActions, playCollection } = useLibraryPlayback(library.songs);
+  const playlistSongEntries = useMemo(
+    () => getPlaylistSongs(library, playlistId),
+    [library, playlistId],
+  );
+  const baseTracks = useMemo(
+    () => playlistSongEntries.map(({ song, entryId }) => mapSongToCollectionTrack(song, entryId)),
+    [playlistSongEntries],
+  );
+  const orderedSongs = useMemo(
+    () => playlistSongEntries.map(({ song }) => song),
+    [playlistSongEntries],
+  );
+  const [cover, ...coverFallbacks] = useMemo(
+    () => [
+      ...new Set(
+        [
+          ...orderedSongs.flatMap(youtubeSongArtworkUrls),
+          ...orderedSongs.map((song) => song.thumbnailUrl),
+        ].filter((url): url is string => Boolean(url)),
+      ),
+    ],
+    [orderedSongs],
+  );
+  const suggestions = useMemo(
+    () => getSuggestions(library, playlistId),
+    [library, playlistId],
+  );
 
   return (
     <MusicPageShell library={library}>
@@ -92,7 +121,7 @@ export function MusicPlaylistDetailPage({
         emptyTrackLabel="This playlist has no songs yet"
         actionSlot={<PlaylistRenameAction playlist={playlist} sync={sync} />}
         afterHeroSlot={<MusicPlaylistOutboundSync state={sync} />}
-        suggestions={getSuggestions(library, playlist.id)}
+        suggestions={suggestions}
       />
     </MusicPageShell>
   );

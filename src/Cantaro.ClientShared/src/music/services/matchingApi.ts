@@ -168,6 +168,7 @@ class MatchingApiClient {
     page: number,
     pageSize: number,
     fallbackMessage: string,
+    signal?: AbortSignal,
   ): Promise<T> {
     const params = new URLSearchParams({
       page: page.toString(),
@@ -176,23 +177,30 @@ class MatchingApiClient {
     const response = await fetch(`${path}?${params}`, {
       credentials: 'include',
       headers: this.getHeaders(),
+      signal,
     });
 
     await this.ensureOk(response, fallbackMessage);
     return response.json();
   }
 
-  async getSummary(): Promise<MatchingSummaryResponse> {
+  async getSummary(signal?: AbortSignal): Promise<MatchingSummaryResponse> {
     const response = await fetch('/api/matching/summary', {
       credentials: 'include',
       headers: this.getHeaders(),
+      signal,
     });
 
     await this.ensureOk(response, 'Failed to load matching summary');
     return response.json();
   }
 
-  async getQueue(page = 1, pageSize = 5, filters: MatchingQueueFilters = {}): Promise<MatchingQueuePageResponse> {
+  async getQueue(
+    page = 1,
+    pageSize = 5,
+    filters: MatchingQueueFilters = {},
+    signal?: AbortSignal,
+  ): Promise<MatchingQueuePageResponse> {
     const params = new URLSearchParams({ page: page.toString(), pageSize: pageSize.toString() });
     if (filters.status) params.set('status', filters.status);
     if (filters.sourceType) params.set('sourceType', filters.sourceType);
@@ -201,13 +209,14 @@ class MatchingApiClient {
     const response = await fetch(`/api/matching/queue?${params}`, {
       credentials: 'include',
       headers: this.getHeaders(),
+      signal,
     });
     await this.ensureOk(response, 'Failed to load matching queue');
     return response.json();
   }
 
-  async getWorkQueue(page = 1, pageSize = 20): Promise<TrackMatchWorkPageResponse> {
-    return this.getPage('/api/matching/work-queue', page, pageSize, 'Failed to load matching work queue');
+  async getWorkQueue(page = 1, pageSize = 20, signal?: AbortSignal): Promise<TrackMatchWorkPageResponse> {
+    return this.getPage('/api/matching/work-queue', page, pageSize, 'Failed to load matching work queue', signal);
   }
 
   async retry(observationId: string): Promise<void> {
@@ -283,12 +292,14 @@ class MatchingApiClient {
   async getSongGroupingSuggestions(
     page = 1,
     pageSize = 5,
+    signal?: AbortSignal,
   ): Promise<SongGroupingSuggestionPageResponse> {
     return this.getPage(
       '/api/matching/song-grouping',
       page,
       pageSize,
       'Failed to load song grouping suggestions',
+      signal,
     );
   }
 

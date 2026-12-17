@@ -18,9 +18,6 @@
   background-color: var(--color-canvas);
   color: var(--color-content);
   --cantaro-canvas: var(--color-canvas);
-  --cantaro-panel: var(--color-surface);
-  --cantaro-border: var(--color-border-subtle);
-  --cantaro-muted: var(--color-content-muted);
 }
 
 * {

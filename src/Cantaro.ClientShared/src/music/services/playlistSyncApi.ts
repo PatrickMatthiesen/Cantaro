@@ -127,8 +127,8 @@ async function responseError(response: Response): Promise<Error> {
   return new Error(message);
 }
 
-async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(path, requestOptions(method, body));
+async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(path, { ...requestOptions(method, body), signal });
   if (!response.ok) {
     throw await responseError(response);
   }
@@ -146,7 +146,7 @@ export const playlistSyncApi = {
     request<PlaylistMatchSearch>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/unmatched/${encodeURIComponent(entryId)}/search`, 'POST', { query }),
   confirmMatch: (playlistId: string, mappingId: string, entryId: string, candidateToken: string) =>
     request<void>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/unmatched/${encodeURIComponent(entryId)}/confirm`, 'POST', { candidateToken }),
-  get: (playlistId: string) => request<PlaylistSyncDetails>(base(playlistId)),
+  get: (playlistId: string, signal?: AbortSignal) => request<PlaylistSyncDetails>(base(playlistId), 'GET', undefined, signal),
   previewAttach: (playlistId: string, service: PlaylistSyncService, servicePlaylistId: string) =>
     request<PlaylistAttachPreview>(`${base(playlistId)}/attach/preview`, 'POST', { service, servicePlaylistId }),
   attach: (playlistId: string, requestBody: {
@@ -182,8 +182,8 @@ export const playlistSyncApi = {
     request<PlaylistSyncDetails>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/order`, 'POST', { use }),
   unlink: (playlistId: string, mappingId: string, deleteRemote: boolean, deleteCanonicalIfLast: boolean) =>
     request<void>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}`, 'DELETE', { deleteRemote, deleteCanonicalIfLast }),
-  previewDisconnect: (service: PlaylistSyncService) =>
-    request<PlatformDisconnectPreview>(`/api/platforms/${service}/disconnect/preview`),
+  previewDisconnect: (service: PlaylistSyncService, signal?: AbortSignal) =>
+    request<PlatformDisconnectPreview>(`/api/platforms/${service}/disconnect/preview`, 'GET', undefined, signal),
   disconnect: (service: PlaylistSyncService, links: Array<{ mappingId: string; deleteRemote: boolean; deleteCanonicalIfLast: boolean }>) =>
     request<{ disconnected: boolean }>(`/api/platforms/${service}/disconnect`, 'POST', { links }),
 };

@@ -4,13 +4,13 @@ import type {
   MediaFranchiseRelationDto,
 } from '../../services/mediaApi';
 
-export interface FranchiseBranch {
+interface FranchiseBranch {
   node: MediaFranchiseNodeDto;
   relation: MediaFranchiseRelationDto;
   displayRelationType: string;
 }
 
-export interface FranchiseBranchGroup {
+interface FranchiseBranchGroup {
   source: MediaFranchiseNodeDto;
   branches: FranchiseBranch[];
 }

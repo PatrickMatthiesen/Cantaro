@@ -9,6 +9,7 @@ import { createCorrelationId } from '../../../../../../platform/messaging/messag
 import {
   startMediaControllerRuntime,
   logContentVerbose,
+  watchContentNavigation,
 } from '../../../runtime/contentControllerRuntime';
 import {
   createContentCollectionGate,
@@ -32,7 +33,7 @@ import { sanitizeDiagnosticDetails } from '../../../../../../platform/diagnostic
 const SCAN_DELAY_MS = 750;
 const FAILURE_WARNING_DELAY_MS = 5_000;
 
-export interface SeriesControllerDependencies extends ContentCollectionConsentDependencies {
+interface SeriesControllerDependencies extends ContentCollectionConsentDependencies {
   submitCatalog(
     observation: SeriesCatalogObservation,
     correlationId: string,
@@ -42,7 +43,7 @@ export interface SeriesControllerDependencies extends ContentCollectionConsentDe
   now?(): number;
 }
 
-export interface SeriesController {
+interface SeriesController {
   getSnapshot(): MediaSeriesTabContext;
   requestScan(): void;
   dispose(): void;
@@ -80,8 +81,7 @@ export function createCrunchyrollSeriesController(
   };
 
   const requestScan = () => {
-    if (ctx.isInvalid) return;
-    if (!collectionAllowed) return;
+    if (ctx.isInvalid || !collectionAllowed || !isCurrentSeriesPage()) return;
     if (scanRunning) {
       scanRequested = true;
       return;
@@ -173,8 +173,10 @@ export function createCrunchyrollSeriesController(
     });
     const result = await dependencies.submitCatalog(observation, correlationId);
     if (ctx.isInvalid || !collectionAllowed || generation !== collectionGate.getState().generation) return;
-    applyDeliveryResult(result, correlationId);
     if (isDeliveredCatalog(result)) lastSubmittedFingerprint = fingerprint;
+    if (extractSeriesId(location.pathname) === observation.providerSeriesId) {
+      applyDeliveryResult(result, correlationId);
+    }
   };
 
   const handleUnexpectedFailure = (error: unknown) => {
@@ -253,28 +255,40 @@ export function createCrunchyrollSeriesController(
   };
 
   const observer = new MutationObserver(requestScan);
-  const attachObserver = () => {
-    if (!collectionAllowed || ctx.isInvalid) return;
+  let observing = false;
+  const disconnectObserver = () => {
+    if (!observing) return;
+    observer.disconnect();
+    observing = false;
+  };
+  const syncObserver = () => {
+    if (!collectionAllowed || ctx.isInvalid || !isCurrentSeriesPage()) {
+      disconnectObserver();
+      return;
+    }
+    if (observing) return;
     observer.observe(document.documentElement, { childList: true, subtree: true });
+    observing = true;
   };
   notifyContextChanged = startMediaControllerRuntime(ctx, dependencies, () => snapshot, (enabled) => {
     verboseLogging = enabled;
   }, () => {
     if (!collectionAllowed) return;
+    syncObserver();
+    if (!isCurrentSeriesPage()) return;
     logVerbose('Cantaro: Crunchyroll series controller started', {
       pageUrl: stripUrlQueryAndFragment(location.href),
     });
     requestScan();
   }, () => collectionAllowed && isCurrentSeriesPage(), () => collectionAllowed);
 
-  const clearCollectionState = () => {
+  const resetActiveSeriesState = () => {
     if (scanTimer !== null) {
       clearTimeout(scanTimer);
       scanTimer = null;
     }
     scanRequested = false;
     failure = null;
-    lastSubmittedFingerprint = '';
     lastLoggedFingerprint = '';
     updateSnapshot({
       status: 'starting',
@@ -287,22 +301,36 @@ export function createCrunchyrollSeriesController(
     });
   };
 
+  const clearCollectionState = () => {
+    lastSubmittedFingerprint = '';
+    resetActiveSeriesState();
+  };
+
   const handleCollectionState = createContentCollectionStateHandler(
     () => collectionAllowed,
     allowed => { collectionAllowed = allowed; },
     () => {
-      observer.disconnect();
+      disconnectObserver();
       clearCollectionState();
     },
-    attachObserver,
+    syncObserver,
     requestScan,
   );
   collectionGate = createContentCollectionGate(dependencies, handleCollectionState);
   ctx.onInvalidated(() => collectionGate.dispose());
 
-  ctx.addEventListener(window, 'wxt:locationchange', requestScan);
+  const handleLocationChange = () => {
+    syncObserver();
+    if (!collectionAllowed) return;
+    if (isCurrentSeriesPage()) {
+      requestScan();
+    } else {
+      resetActiveSeriesState();
+    }
+  };
+  watchContentNavigation(ctx, handleLocationChange);
   ctx.onInvalidated(() => {
-    observer.disconnect();
+    disconnectObserver();
     if (scanTimer !== null) clearTimeout(scanTimer);
     clearCollectionState();
   });

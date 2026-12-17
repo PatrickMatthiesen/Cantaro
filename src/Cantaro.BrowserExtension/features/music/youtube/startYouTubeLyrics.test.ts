@@ -33,6 +33,7 @@ function consent(authenticated: boolean, musicLyricsAllowed: boolean) {
 
 function setupPage(initialUrl: string, html = '<html><body></body></html>') {
   const page = parseHTML(html);
+  const navigation = new EventTarget();
   let currentUrl = initialUrl;
   let reads = 0;
   Object.defineProperty(page.window, 'location', {
@@ -44,11 +45,13 @@ function setupPage(initialUrl: string, html = '<html><body></body></html>') {
       },
     },
   });
+  Object.defineProperty(page.window, 'navigation', { configurable: true, value: navigation });
   vi.stubGlobal('window', page.window);
   vi.stubGlobal('document', page.document);
   vi.stubGlobal('MutationObserver', page.window.MutationObserver);
   return {
     ...page,
+    navigation,
     get reads() { return reads; },
     setUrl(url: string) { currentUrl = url; },
   };
@@ -96,7 +99,8 @@ describe('YouTube lyrics content entrypoint', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     page.setUrl('https://www.youtube.com/watch?v=lmnopqrstuv&list=RDabcdefghijk&index=2');
-    await vi.advanceTimersByTimeAsync(500);
+    page.window.dispatchEvent(new page.window.Event('yt-navigate-finish'));
+    await vi.advanceTimersByTimeAsync(0);
     expect(page.reads).toBe(2);
     const hosts = page.document.querySelectorAll('[data-cantaro-youtube-lyrics]');
     expect(hosts).toHaveLength(1);
@@ -106,10 +110,17 @@ describe('YouTube lyrics content entrypoint', () => {
       { videoId: 'abcdefghijk' }, { videoId: 'lmnopqrstuv' },
     ]);
 
+    // Idle playback does not poll window.location on a timer.
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(page.reads).toBe(2);
+
     notifyConsent(consent(true, false));
     expect(page.document.querySelector('[data-cantaro-youtube-lyrics]')).toBeNull();
     const readsAfterRevoke = page.reads;
     page.setUrl('https://www.youtube.com/watch?v=zyxwvutsrqp');
+    page.navigation.dispatchEvent(new Event('currententrychange'));
+    page.window.dispatchEvent(new page.window.Event('yt-navigate-finish'));
+    page.window.dispatchEvent(new page.window.Event('popstate'));
     await vi.advanceTimersByTimeAsync(1500);
     expect(page.reads).toBe(readsAfterRevoke);
 
@@ -138,7 +149,7 @@ describe('YouTube lyrics content entrypoint', () => {
 
     const metadata = page.document.querySelector('ytd-watch-metadata')!;
     metadata.replaceWith(page.document.createElement('ytd-watch-metadata'));
-    await vi.advanceTimersByTimeAsync(500);
+    page.navigation.dispatchEvent(new Event('currententrychange'));
     expect(page.document.querySelector('[data-cantaro-youtube-lyrics]')).toBe(host);
     expect(host.parentElement).toBe(page.document.body);
 
@@ -153,7 +164,7 @@ describe('YouTube lyrics content entrypoint', () => {
     ctx.invalidate();
   });
 
-  it('clears its consent-scoped URL poll when the content context is invalidated', async () => {
+  it('removes navigation listeners and disconnects side-panel observers when invalidated', async () => {
     vi.useFakeTimers();
     const page = setupPage('https://music.youtube.com/watch?v=abcdefghijk');
     let notifyConsent!: (status: ReturnType<typeof consent>) => void;
@@ -168,11 +179,38 @@ describe('YouTube lyrics content entrypoint', () => {
     expect(page.reads).toBe(1);
     ctx.invalidate();
     page.setUrl('https://music.youtube.com/watch?v=lmnopqrstuv');
+    page.navigation.dispatchEvent(new Event('currententrychange'));
+    page.window.dispatchEvent(new page.window.Event('yt-navigate-finish'));
+    page.window.dispatchEvent(new page.window.Event('popstate'));
     await vi.advanceTimersByTimeAsync(1500);
     expect(page.reads).toBe(1);
     expect(page.document.querySelector('[data-cantaro-youtube-lyrics]')).toBeNull();
     notifyConsent(consent(true, true));
     expect(page.reads).toBe(1);
+  });
+
+  it('waits for YouTube Music #side-panel to mount via a targeted observer and disconnects once placed', async () => {
+    vi.useFakeTimers();
+    const page = setupPage('https://music.youtube.com/watch?v=abcdefghijk', '<html><body><ytmusic-player-page></ytmusic-player-page></body></html>');
+    const disconnectSpy = vi.spyOn(page.window.MutationObserver.prototype, 'disconnect');
+    consentMocks.getRuntimeConsentStatus.mockResolvedValue(consent(true, true));
+    consentMocks.subscribeRuntimeConsent.mockReturnValue(() => undefined);
+
+    const ctx = createContext();
+    startYouTubeLyrics(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.document.querySelector('[data-cantaro-youtube-lyrics]')).toBeNull();
+
+    const sidePanel = page.document.createElement('div');
+    sidePanel.id = 'side-panel';
+    const player = page.document.createElement('ytmusic-player-page');
+    player.append(sidePanel);
+    page.document.querySelector('ytmusic-player-page')!.replaceWith(player);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sidePanel.querySelector('[data-cantaro-youtube-lyrics]')).not.toBeNull();
+    expect(disconnectSpy).toHaveBeenCalled();
+    ctx.invalidate();
   });
 
   it('keeps ad metadata out of lyrics lookups and updates on same-document navigation', async () => {
@@ -234,7 +272,8 @@ describe('YouTube lyrics content entrypoint', () => {
     expect(drawer.querySelector('.notice-title')?.textContent).toBe('No lyrics found');
 
     page.setUrl('https://music.youtube.com/watch?v=lmnopqrstuv');
-    await vi.advanceTimersByTimeAsync(500);
+    page.navigation.dispatchEvent(new Event('currententrychange'));
+    await vi.advanceTimersByTimeAsync(0);
     expect(sendMessage.mock.calls.map(([request]) => request.payload)).toEqual([
       { videoId: 'abcdefghijk' }, { videoId: 'lmnopqrstuv' },
     ]);

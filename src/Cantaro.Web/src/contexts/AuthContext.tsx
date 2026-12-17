@@ -1,7 +1,9 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { authApi } from '@cantaro/client-shared/auth';
 import type { User, RegisterRequest, LoginRequest, ThemePreference } from '@cantaro/client-shared/auth';
+import { platformManager } from '@cantaro/client-shared/music';
+import { clearProviderTitleDetailsCache } from '@cantaro/client-shared/media';
 import { router } from '../router';
 
 interface AuthContextType {
@@ -13,7 +15,6 @@ interface AuthContextType {
   logout: () => Promise<void>;
   logoutError: string | null;
   setProfile: (user: User) => void;
-  refreshProfile: () => Promise<User>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -31,38 +32,50 @@ interface AuthProviderProps {
   children: ReactNode;
 }
 
+function clearAccountCaches() {
+  platformManager.clearAllCaches();
+  clearProviderTitleDetailsCache();
+}
+
 export const AuthProvider = ({ children }: AuthProviderProps) => {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  const profileRequest = useRef(0);
 
   useEffect(() => {
+    const request = ++profileRequest.current;
     const loadUser = async () => {
       try {
         const currentUser = await authApi.getCurrentUser();
-        setUser(currentUser);
+        if (request === profileRequest.current) setUser(currentUser);
       } catch {
         // User is not authenticated or session expired
         console.log('No active session');
       }
-      setIsLoading(false);
+      if (request === profileRequest.current) setIsLoading(false);
     };
 
     loadUser();
+    return () => { profileRequest.current += 1; };
   }, []);
 
-  const login = async (request: LoginRequest) => {
+  const login = useCallback(async (request: LoginRequest) => {
     await authApi.login(request);
+    const currentRequest = ++profileRequest.current;
+    clearAccountCaches();
     const currentUser = await authApi.getCurrentUser();
+    if (currentRequest !== profileRequest.current) return;
     setUser(currentUser);
+    setIsLoading(false);
     await router.invalidate();
-  };
+  }, []);
 
-  const register = async (request: RegisterRequest) => {
+  const register = useCallback(async (request: RegisterRequest) => {
     await authApi.register(request);
-  };
+  }, []);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     setLogoutError(null);
     try {
       await authApi.logout();
@@ -70,16 +83,16 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
       setLogoutError('Could not sign out. Please try again.');
       return;
     }
+    profileRequest.current += 1;
+    clearAccountCaches();
     setUser(null);
+    setIsLoading(false);
     await router.invalidate();
-  };
+  }, []);
 
-  const setProfile = (profile: User) => setUser(profile);
-  const refreshProfile = async () => {
-    const profile = await authApi.getCurrentUser();
-    setUser(profile);
-    return profile;
-  };
+  const setProfile = useCallback((profile: User) => {
+    setUser((current) => current?.id === profile.id ? profile : current);
+  }, []);
 
   useEffect(() => {
     const theme = user?.preferences.theme ?? (localStorage.getItem('cantaro-theme') as ThemePreference | null) ?? 'system';
@@ -95,7 +108,7 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
     return () => media.removeEventListener('change', applyTheme);
   }, [user?.preferences.theme]);
 
-  const value: AuthContextType = {
+  const value = useMemo<AuthContextType>(() => ({
     user,
     isAuthenticated: !!user,
     isLoading,
@@ -104,8 +117,7 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
     logout,
     logoutError,
     setProfile,
-    refreshProfile,
-  };
+  }), [user, isLoading, login, register, logout, logoutError, setProfile]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

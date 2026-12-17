@@ -97,10 +97,55 @@ it('uses hydrated playlists and keeps add and remove visible in the library and 
   await clickButton('Remove from Favorites');
   await clickButton('Confirm');
   expect(request).toHaveBeenCalledWith('/api/music/library/playlists/favorites/entries/favorite', { method: 'DELETE' });
-  await act(async () => reopenedDetails.resolve({ ...song, playlists: [favorites, queue] }));
+  await act(async () => reopenedDetails.resolve({
+    ...song,
+    playlists: [favorites, queue],
+    relatedRecordings: [{ id: 'track:live', title: 'Test song (Live)', artist: 'Artist', versionLabels: ['Live'], relationshipLabels: ['Live version'], inLibrary: false }],
+  }));
   expect(container.querySelector('[aria-label="Remove from Favorites"]')).toBeNull();
+  expect(container.textContent).toContain('Test song (Live)');
   await clickButton('Back to music');
   expect(container.textContent).toContain('1 playlist');
+});
+
+it('keeps the song detail view stable when removing its last playlist entry evicts it from the library', async () => {
+  const details = Promise.withResolvers<MusicLibrarySong>();
+  let evicted = false;
+  vi.spyOn(cantaroApiClient, 'request').mockImplementation(async (path, init) => {
+    if (path === '/api/music/library') {
+      return {
+        ...library,
+        summary: { ...library.summary, songCount: evicted ? 0 : 1 },
+        songs: evicted ? [] : [{ ...song, playlists: [favorites] }],
+      };
+    }
+    if (path === '/api/music/library/songs/track-id') return details.promise;
+    if (path === '/api/music/tracks/track-id/lyrics') return lyrics;
+    if (path === '/api/music/library/playlists/favorites/entries/favorite' && init?.method === 'DELETE') {
+      evicted = true;
+      return undefined;
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  });
+
+  await renderMusic();
+  await clickButton('Test song');
+  await clickButton('Remove from Favorites');
+  await clickButton('Confirm');
+
+  expect(container.textContent).toContain('Not currently in a playlist.');
+  expect(container.textContent).toContain('Removed from Favorites.');
+
+  await act(async () => details.resolve({
+    ...song,
+    playlists: [favorites],
+    relatedRecordings: [{ id: 'track:acoustic', title: 'Test song (Acoustic)', artist: 'Artist', versionLabels: ['Acoustic'], relationshipLabels: ['Acoustic version'], inLibrary: false }],
+  }));
+  expect(container.textContent).toContain('Not currently in a playlist.');
+  expect(container.textContent).toContain('Test song (Acoustic)');
+
+  await clickButton('Back to music');
+  expect(container.textContent).not.toContain('Not currently in a playlist.');
 });
 
 it('removes one observation occurrence and reloads positions for all songs in the playlist', async () => {

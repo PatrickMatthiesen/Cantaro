@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import type { AppRouteTo } from "../routerTypes";
 
-export interface PageNavigationItem {
+interface PageNavigationItem {
   label: string;
   to: AppRouteTo;
   hash?: string;

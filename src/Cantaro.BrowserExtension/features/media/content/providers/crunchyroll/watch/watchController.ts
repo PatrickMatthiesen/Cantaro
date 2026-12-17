@@ -10,6 +10,7 @@ import { createCorrelationId } from '../../../../../../platform/messaging/messag
 import {
   startMediaControllerRuntime,
   logContentVerbose,
+  watchContentNavigation,
 } from '../../../runtime/contentControllerRuntime';
 import {
   createContentCollectionGate,
@@ -39,7 +40,7 @@ import { stripUrlQueryAndFragment } from '../../../../contracts/observationUrl';
 
 const RESTART_DELAY_MS = 500;
 
-export interface WatchControllerDependencies extends ContentCollectionConsentDependencies {
+interface WatchControllerDependencies extends ContentCollectionConsentDependencies {
   readCatalogCollectionConsent(): Promise<boolean>;
   watchCatalogCollectionConsent(listener: (allowed: boolean) => void): () => void;
   isTrackingPaused(): Promise<boolean>;
@@ -60,7 +61,7 @@ export interface WatchControllerDependencies extends ContentCollectionConsentDep
   watchVerboseLogging(listener: (enabled: boolean) => void): () => void;
 }
 
-export interface WatchController {
+interface WatchController {
   getSnapshot(): MediaWatchTabContext;
   requestRestart(): void;
   dispose(): void;
@@ -104,8 +105,7 @@ export function createCrunchyrollWatchController(
   };
 
   const requestRestart = () => {
-    if (ctx.isInvalid) return;
-    if (!collectionAllowed) return;
+    if (ctx.isInvalid || !collectionAllowed || !isCurrentWatchRoute()) return;
     if (restartRunning) {
       restartRequested = true;
       return;
@@ -147,11 +147,12 @@ export function createCrunchyrollWatchController(
   const updateTracker = async () => {
     if (!collectionAllowed) return;
     const generation = collectionGate.getState().generation;
-    if (await dependencies.isTrackingPaused()) {
+    const paused = await dependencies.isTrackingPaused();
+    if (!collectionAllowed || generation !== collectionGate.getState().generation || !isCurrentWatchRoute()) return;
+    if (paused) {
       markTrackingPaused();
       return;
     }
-    if (!collectionAllowed || generation !== collectionGate.getState().generation) return;
 
     const attempt = prepareTrackingAttempt(
       currentWatchId,
@@ -375,18 +376,41 @@ export function createCrunchyrollWatchController(
   };
 
   const observer = new MutationObserver((mutations) => {
-    if (!collectionAllowed) return;
-    observePlayerSelection(readSelectedPlayerTracks(document));
+    if (!collectionAllowed || !isCurrentWatchRoute()) return;
+    if (mutations.some(hasPlayerMenuChange)) {
+      observePlayerSelection(readSelectedPlayerTracks(document));
+    }
     const videoDetached = tracker?.video.isConnected === false;
     if (videoDetached) tracker = disposeTracker(tracker);
-    if (videoDetached || mutations.some(hasRelevantPageChange)) requestRestart();
+    if (videoDetached) {
+      requestRestart();
+      return;
+    }
+    const watchId = currentPageWatchId(location);
+    if (isAlreadyTracking(watchId, currentWatchId, tracker) || submittedWatchIds.has(watchId)) return;
+    if (mutations.some(hasRelevantPageChange)) requestRestart();
   });
-  const attachObserver = () => {
-    if (!collectionAllowed || ctx.isInvalid) return;
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+  let observing = false;
+  const disconnectObserver = () => {
+    if (!observing) return;
+    observer.disconnect();
+    observing = false;
+  };
+  const syncObserver = () => {
+    if (!collectionAllowed || ctx.isInvalid || !isCurrentWatchRoute()) {
+      disconnectObserver();
+      return;
+    }
+    if (observing) return;
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ['aria-checked'],
+    });
+    observing = true;
   };
   const handlePlayerTrackSelection = (event: Event) => {
-    if (!collectionAllowed) return;
+    if (!collectionAllowed || !isCurrentWatchRoute()) return;
     const target = event.target instanceof Element
       ? event.target.closest('[role="menuitemradio"]')
       : null;
@@ -403,18 +427,20 @@ export function createCrunchyrollWatchController(
     verboseLogging = enabled;
   }, () => {
     if (!collectionAllowed) return;
+    syncObserver();
+    if (!isCurrentWatchRoute()) return;
     verboseLog('Cantaro: Crunchyroll watch controller started', {
       pageUrl: stripUrlQueryAndFragment(location.href),
     });
     requestRestart();
-  }, () => collectionAllowed && extractEpisodeId(location.pathname) !== undefined, () => collectionAllowed);
+  }, () => collectionAllowed && isCurrentWatchRoute(), () => collectionAllowed);
 
   const stopWatchingPause = dependencies.watchTrackingPause(() => {
     tracker = disposeTracker(tracker);
     requestRestart();
   });
 
-  const clearCollectionState = () => {
+  const resetActiveWatchState = () => {
     if (restartTimer !== null) {
       clearTimeout(restartTimer);
       restartTimer = null;
@@ -428,7 +454,6 @@ export function createCrunchyrollWatchController(
     currentMetadataFingerprint = undefined;
     previousNavigationFingerprint = undefined;
     lastPlayerSelectionLogKey = undefined;
-    submittedWatchIds.clear();
     updateSnapshot({
       status: 'starting',
       providerEpisodeId: undefined,
@@ -440,14 +465,19 @@ export function createCrunchyrollWatchController(
     });
   };
 
+  const clearCollectionState = () => {
+    submittedWatchIds.clear();
+    resetActiveWatchState();
+  };
+
   const handleCollectionState = createContentCollectionStateHandler(
     () => collectionAllowed,
     allowed => { collectionAllowed = allowed; },
     () => {
-      observer.disconnect();
+      disconnectObserver();
       clearCollectionState();
     },
-    attachObserver,
+    syncObserver,
     requestRestart,
   );
   collectionGate = createContentCollectionGate(dependencies, handleCollectionState);
@@ -473,7 +503,12 @@ export function createCrunchyrollWatchController(
   ctx.onInvalidated(() => catalogGate.dispose());
 
   const handleLocationChange = () => {
+    syncObserver();
     if (!collectionAllowed) return;
+    if (!isCurrentWatchRoute()) {
+      resetActiveWatchState();
+      return;
+    }
     const nextWatchId = extractEpisodeId(location.pathname) ?? stripUrlQueryAndFragment(location.href);
     if (nextWatchId === currentWatchId) {
       requestRestart();
@@ -499,9 +534,9 @@ export function createCrunchyrollWatchController(
     requestRestart();
   };
 
-  ctx.addEventListener(window, 'wxt:locationchange', handleLocationChange);
+  watchContentNavigation(ctx, handleLocationChange);
   ctx.onInvalidated(() => {
-    observer.disconnect();
+    disconnectObserver();
     stopWatchingPause();
     tracker = disposeTracker(tracker);
     overlay?.close();
@@ -624,6 +659,12 @@ function disposeTracker(tracker: VideoProgressTracker | null): null {
   return null;
 }
 
+function isCurrentWatchRoute(): boolean {
+  return extractEpisodeId(location.pathname) !== undefined;
+}
+
+const PLAYER_MENU_SELECTOR = '[role="menu"], [role="menuitemradio"]';
+
 const WATCH_METADATA_SELECTOR = [
   'video',
   'h1',
@@ -636,10 +677,22 @@ const WATCH_METADATA_SELECTOR = [
   '[data-testid="episode-title"]',
 ].join(', ');
 
+function elementMatchesOrContains(element: Element, selector: string): boolean {
+  return element.matches(selector)
+    || (element.childElementCount > 0 && Boolean(element.querySelector(selector)));
+}
+
+function hasPlayerMenuChange(mutation: Pick<MutationRecord, 'target' | 'addedNodes'>): boolean {
+  if (mutation.target instanceof Element && mutation.target.closest(PLAYER_MENU_SELECTOR)) {
+    return true;
+  }
+  return Array.from(mutation.addedNodes).some(
+    node => node instanceof Element && elementMatchesOrContains(node, PLAYER_MENU_SELECTOR),
+  );
+}
+
 export function hasRelevantPageChange(mutation: Pick<MutationRecord, 'addedNodes'>): boolean {
-  return Array.from(mutation.addedNodes).some((node) => {
-    if (!(node instanceof Element)) return false;
-    return node.matches(WATCH_METADATA_SELECTOR)
-      || Boolean(node.querySelector(WATCH_METADATA_SELECTOR));
-  });
+  return Array.from(mutation.addedNodes).some(
+    node => node instanceof Element && elementMatchesOrContains(node, WATCH_METADATA_SELECTOR),
+  );
 }

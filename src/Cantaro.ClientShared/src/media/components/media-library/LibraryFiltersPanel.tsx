@@ -51,7 +51,7 @@ function formatOptions(collection: string): FilterOption[] {
   ];
 }
 
-export interface LibraryFiltersPanelProps {
+interface LibraryFiltersPanelProps {
   searchQuery: string;
   filters: MediaLibraryQueryParams;
   refreshAction: LibraryRefreshActionProps;

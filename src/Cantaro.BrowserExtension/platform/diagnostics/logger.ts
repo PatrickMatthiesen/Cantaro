@@ -1,7 +1,7 @@
 import { extensionLogMessage } from './extensionIdentity';
 import { stripUrlQueryAndFragment } from '../../features/media/contracts/observationUrl';
 
-export interface DiagnosticContext {
+interface DiagnosticContext {
   scope: 'background' | 'popup' | 'content';
   feature?: 'media' | 'music' | 'settings' | 'auth';
   provider?: string;
