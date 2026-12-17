@@ -38,10 +38,15 @@ internal static class OwnedDetachedTrackInput
     {
         var observations = await query.Include(observation => observation.ProviderCatalogItem)
             .OrderBy(observation => observation.Id).ToListAsync(ct);
+        if (observations.Count == 0)
+            return [];
+
         var associations = new ProviderRecordingAssociations(db, clock: new SnapshotClock(now));
-        var inputs = new List<DisplayInput>();
+        await associations.LoadReuseEvidenceAsync(observations, ownerId, ct);
+        var inputs = new List<DisplayInput>(observations.Count);
         foreach (var observation in observations)
         {
+            ct.ThrowIfCancellationRequested();
             if (await associations.CanReuseObservationResultAsync(observation, ownerId, ct)
                 && ObservationInput.Read(observation, ownerId, now) is { } input)
                 inputs.Add(new(observation.Id, observation.TrackId!.Value, input));

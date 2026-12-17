@@ -545,7 +545,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
                 var spotify = await ProductionSpotifyReadScope.CreateAsync(postgres: postgres);
                 return new(spotify.Scope, service, spotify: spotify);
             }
-            var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres, reusableSchema: false);
+            var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres);
             var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
             await InitializeYouTubeReadAsync(scope, handler, exportYouTube);
             return new(scope, service, youtube: handler);

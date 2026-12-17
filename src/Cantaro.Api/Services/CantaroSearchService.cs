@@ -12,7 +12,8 @@ public sealed class CantaroSearchService(
     IMediaProviderRegistry mediaProviderRegistry,
     MediaProviderSearchCache mediaProviderSearchCache,
     MediaCatalogCanonicalizationService catalogCanonicalizationService,
-    ILogger<CantaroSearchService> logger)
+    ILogger<CantaroSearchService> logger,
+    IServiceScopeFactory? serviceScopeFactory = null)
 {
     public const int DefaultLimitPerGroup = 6;
     public const int MaximumLimitPerGroup = 20;
@@ -23,6 +24,7 @@ public sealed class CantaroSearchService(
     private readonly MediaProviderSearchCache _mediaProviderSearchCache = mediaProviderSearchCache;
     private readonly MediaCatalogCanonicalizationService _catalogCanonicalizationService = catalogCanonicalizationService;
     private readonly ILogger<CantaroSearchService> _logger = logger;
+    private readonly IServiceScopeFactory? _serviceScopeFactory = serviceScopeFactory;
 
     public async Task<SearchResponseDto> SearchAsync(
         int userId,
@@ -110,16 +112,13 @@ public sealed class CantaroSearchService(
             .Where(input => input.OwnerUserId == userId);
         var detachedIds = await OwnedDetachedTrackInput.FindSearchIdsAsync(_dbContext, userId, now,
             input => input.InputKind == ObservationInputKind.Public
-                ? normalizedQuery.Length > 0
-                    && (input.ProviderCatalogItem!.NormalizedTitle != null && input.ProviderCatalogItem.NormalizedTitle.Contains(normalizedQuery)
-                        || input.ProviderCatalogItem.NormalizedArtist != null && input.ProviderCatalogItem.NormalizedArtist.Contains(normalizedQuery)
-                        || normalizedTokens.All(token =>
-                            input.ProviderCatalogItem.NormalizedTitle != null && input.ProviderCatalogItem.NormalizedTitle.Contains(token)
-                            || input.ProviderCatalogItem.NormalizedArtist != null && input.ProviderCatalogItem.NormalizedArtist.Contains(token)))
-                : (input.Title != null && input.Title.ToLower().Contains(query))
-                    || (input.Artist != null && input.Artist.ToLower().Contains(query))
-                    || queryTokens.All(token => input.Title != null && input.Title.ToLower().Contains(token)
-                        || input.Artist != null && input.Artist.ToLower().Contains(token)),
+                ? normalizedTokens.Length > 0
+                    && normalizedTokens.All(token =>
+                        input.ProviderCatalogItem!.NormalizedTitle != null && input.ProviderCatalogItem.NormalizedTitle.Contains(token)
+                        || input.ProviderCatalogItem.NormalizedArtist != null && input.ProviderCatalogItem.NormalizedArtist.Contains(token))
+                : queryTokens.All(token =>
+                    input.Title != null && input.Title.ToLower().Contains(token)
+                    || input.Artist != null && input.Artist.ToLower().Contains(token)),
             cancellationToken);
         var entrySources = from entry in _dbContext.PlaylistEntries.AsNoTracking()
             join input in ownedInputs on entry.TrackObservationId equals (Guid?)input.Id
@@ -157,81 +156,74 @@ public sealed class CantaroSearchService(
             displaySources = displaySources.Concat(detachedSources);
         }
         var ownedSources = displaySources.Where(entry => entry.IsPublic
-            ? normalizedQuery.Length > 0 && ((entry.Title != null && entry.Title.Contains(normalizedQuery))
-                || (entry.Artist != null && entry.Artist.Contains(normalizedQuery))
-                || normalizedTokens.All(token => (entry.Title != null && entry.Title.Contains(token))
-                    || (entry.Artist != null && entry.Artist.Contains(token))))
-            : (entry.Title != null && entry.Title.ToLower().Contains(query))
-                || (entry.Artist != null && entry.Artist.ToLower().Contains(query))
-                || queryTokens.All(token => (entry.Title != null && entry.Title.ToLower().Contains(token))
-                    || (entry.Artist != null && entry.Artist.ToLower().Contains(token))))
+            ? normalizedTokens.Length > 0 && normalizedTokens.All(token =>
+                (entry.Title != null && entry.Title.Contains(token))
+                || (entry.Artist != null && entry.Artist.Contains(token)))
+            : queryTokens.All(token =>
+                (entry.Title != null && entry.Title.ToLower().Contains(token))
+                || (entry.Artist != null && entry.Artist.ToLower().Contains(token))))
             .Select(entry => new
             {
                 entry.Id, entry.TrackId, entry.Priority, entry.Source, entry.ExternalId,
-                entry.Title, entry.Artist, entry.Artwork, entry.Facts, entry.IsPublic,
+                entry.Title, entry.Artist, entry.Artwork, entry.Facts,
                 Rank = entry.Title != null && entry.Title.ToLower() == (entry.IsPublic ? normalizedQuery : query) ? 0
                     : entry.Title != null && entry.Title.ToLower().StartsWith(entry.IsPublic ? normalizedQuery : query) ? 1
                     : entry.Title != null && entry.Title.ToLower().Contains(entry.IsPublic ? normalizedQuery : query) ? 2
                     : entry.Artist != null && entry.Artist.ToLower() == (entry.IsPublic ? normalizedQuery : query) ? 3
                     : entry.Artist != null && entry.Artist.ToLower().StartsWith(entry.IsPublic ? normalizedQuery : query) ? 4 : 5
             });
-        var candidates = await _dbContext.Tracks.AsNoTracking()
+        var matchingTrackQuery = _dbContext.Tracks.AsNoTracking()
             .Where(track => track.PlaylistEntries.Any(entry => entry.Playlist!.UserId == userId))
             .Select(track => new
             {
                 track.Id,
-                PublicTitle = currentPublicSources.Where(source => source.TrackId == track.Id)
+                PublicSourceId = currentPublicSources.Where(source => source.TrackId == track.Id)
                     .OrderBy(source => EF.Functions.Collate(source.SourceType, providerKeyCollation))
                     .ThenBy(source => EF.Functions.Collate(source.ExternalId, providerKeyCollation))
-                    .Select(source => source.NormalizedTitle).FirstOrDefault(),
-                PublicArtist = currentPublicSources.Where(source => source.TrackId == track.Id)
-                    .OrderBy(source => EF.Functions.Collate(source.SourceType, providerKeyCollation))
-                    .ThenBy(source => EF.Functions.Collate(source.ExternalId, providerKeyCollation))
-                    .Select(source => source.NormalizedArtist).FirstOrDefault(),
-                PublicFacts = currentPublicSources.Where(source => source.TrackId == track.Id)
-                    .OrderBy(source => EF.Functions.Collate(source.SourceType, providerKeyCollation))
-                    .ThenBy(source => EF.Functions.Collate(source.ExternalId, providerKeyCollation))
-                    .Select(source => source.FactsJson).FirstOrDefault(),
-                OwnedTitle = ownedSources.Where(entry => entry.TrackId == track.Id).OrderBy(entry => entry.Rank).ThenBy(entry => entry.Priority)
+                    .Select(source => (Guid?)source.Id).FirstOrDefault(),
+                OwnedRank = ownedSources.Where(entry => entry.TrackId == track.Id)
+                    .OrderBy(entry => entry.Rank).Select(entry => (int?)entry.Rank).FirstOrDefault(),
+                OwnedTitle = ownedSources.Where(entry => entry.TrackId == track.Id)
+                    .OrderBy(entry => entry.Rank).ThenBy(entry => entry.Priority)
                     .ThenBy(entry => EF.Functions.Collate(entry.Source, providerKeyCollation))
                     .ThenBy(entry => EF.Functions.Collate(entry.ExternalId, providerKeyCollation)).ThenBy(entry => entry.Id)
-                    .Select(entry => entry.Title).FirstOrDefault(),
-                OwnedArtist = ownedSources.Where(entry => entry.TrackId == track.Id).OrderBy(entry => entry.Rank).ThenBy(entry => entry.Priority)
-                    .ThenBy(entry => EF.Functions.Collate(entry.Source, providerKeyCollation))
-                    .ThenBy(entry => EF.Functions.Collate(entry.ExternalId, providerKeyCollation)).ThenBy(entry => entry.Id)
-                    .Select(entry => entry.Artist).FirstOrDefault(),
-                OwnedArtwork = ownedSources.Where(entry => entry.TrackId == track.Id).OrderBy(entry => entry.Rank).ThenBy(entry => entry.Priority)
-                    .ThenBy(entry => EF.Functions.Collate(entry.Source, providerKeyCollation))
-                    .ThenBy(entry => EF.Functions.Collate(entry.ExternalId, providerKeyCollation)).ThenBy(entry => entry.Id)
-                    .Select(entry => entry.Artwork).FirstOrDefault(),
-                OwnedFacts = ownedSources.Where(entry => entry.TrackId == track.Id).OrderBy(entry => entry.Rank).ThenBy(entry => entry.Priority)
-                    .ThenBy(entry => EF.Functions.Collate(entry.Source, providerKeyCollation))
-                    .ThenBy(entry => EF.Functions.Collate(entry.ExternalId, providerKeyCollation)).ThenBy(entry => entry.Id)
-                    .Select(entry => entry.Facts).FirstOrDefault()
-            })
-            .Where(candidate =>
-                (normalizedQuery.Length > 0 && ((candidate.PublicTitle != null && candidate.PublicTitle.Contains(normalizedQuery))
-                    || (candidate.PublicArtist != null && candidate.PublicArtist.Contains(normalizedQuery))
-                    || normalizedTokens.All(token =>
-                        (candidate.PublicTitle != null && candidate.PublicTitle.Contains(token))
-                        || (candidate.PublicArtist != null && candidate.PublicArtist.Contains(token)))))
-                || ownedSources.Any(entry => entry.TrackId == candidate.Id))
+                    .Select(entry => entry.Title).FirstOrDefault()
+            });
+
+        var candidates = await (
+                from track in matchingTrackQuery
+                join publicSource in _dbContext.ProviderCatalogItems.AsNoTracking()
+                    on track.PublicSourceId equals (Guid?)publicSource.Id into publicGroup
+                from publicSource in publicGroup.DefaultIfEmpty()
+                select new
+                {
+                    track.Id,
+                    track.PublicSourceId,
+                    PublicTitle = publicSource != null ? publicSource.NormalizedTitle : null,
+                    PublicArtist = publicSource != null ? publicSource.NormalizedArtist : null,
+                    track.OwnedTitle,
+                    HasOwnedMatch = track.OwnedRank != null,
+                    OwnedRank = track.OwnedRank ?? 5
+                })
             .Select(candidate => new
             {
-                candidate.Id, candidate.PublicTitle, candidate.PublicArtist, candidate.PublicFacts,
-                candidate.OwnedTitle, candidate.OwnedArtist, candidate.OwnedArtwork, candidate.OwnedFacts,
-                PublicMatches = normalizedQuery.Length > 0 && ((candidate.PublicTitle != null && candidate.PublicTitle.Contains(normalizedQuery))
-                    || (candidate.PublicArtist != null && candidate.PublicArtist.Contains(normalizedQuery))
-                    || normalizedTokens.All(token => (candidate.PublicTitle != null && candidate.PublicTitle.Contains(token))
-                        || (candidate.PublicArtist != null && candidate.PublicArtist.Contains(token)))),
+                candidate.Id,
+                candidate.PublicSourceId,
+                candidate.PublicTitle,
+                candidate.PublicArtist,
+                candidate.OwnedTitle,
+                candidate.HasOwnedMatch,
+                candidate.OwnedRank,
+                PublicMatches = normalizedTokens.Length > 0 && normalizedTokens.All(token =>
+                    (candidate.PublicTitle != null && candidate.PublicTitle.Contains(token))
+                    || (candidate.PublicArtist != null && candidate.PublicArtist.Contains(token))),
                 PublicRank = candidate.PublicTitle != null && candidate.PublicTitle == normalizedQuery ? 0
                     : candidate.PublicTitle != null && candidate.PublicTitle.StartsWith(normalizedQuery) ? 1
                     : candidate.PublicTitle != null && candidate.PublicTitle.Contains(normalizedQuery) ? 2
                     : candidate.PublicArtist != null && candidate.PublicArtist == normalizedQuery ? 3
-                    : candidate.PublicArtist != null && candidate.PublicArtist.StartsWith(normalizedQuery) ? 4 : 5,
-                OwnedRank = ownedSources.Where(entry => entry.TrackId == candidate.Id)
-                    .OrderBy(entry => entry.Rank).Select(entry => (int?)entry.Rank).FirstOrDefault() ?? 5
+                    : candidate.PublicArtist != null && candidate.PublicArtist.StartsWith(normalizedQuery) ? 4 : 5
             })
+            .Where(candidate => candidate.PublicMatches || candidate.HasOwnedMatch)
             .OrderBy(candidate => candidate.PublicRank < candidate.OwnedRank ? candidate.PublicRank : candidate.OwnedRank)
             .ThenBy(candidate => !candidate.PublicMatches || candidate.OwnedRank < candidate.PublicRank
                 ? candidate.OwnedTitle : candidate.PublicTitle)
@@ -240,13 +232,60 @@ public sealed class CantaroSearchService(
             .ToListAsync(cancellationToken);
 
         var hasMore = candidates.Count > limit;
-        var items = candidates.Take(limit).Select(candidate =>
+        var pageCandidates = candidates.Take(limit).ToList();
+        var publicDisplayIds = pageCandidates
+            .Where(candidate => candidate.PublicMatches && candidate.PublicRank <= candidate.OwnedRank && candidate.PublicSourceId != null)
+            .Select(candidate => candidate.PublicSourceId!.Value)
+            .Distinct()
+            .ToArray();
+        var publicFactsById = publicDisplayIds.Length == 0
+            ? new Dictionary<Guid, string?>()
+            : await _dbContext.ProviderCatalogItems.AsNoTracking()
+                .Where(item => publicDisplayIds.Contains(item.Id))
+                .ToDictionaryAsync(item => item.Id, item => (string?)item.FactsJson, cancellationToken);
+
+        var ownedDisplayTrackIds = pageCandidates
+            .Where(candidate => !candidate.PublicMatches || candidate.OwnedRank < candidate.PublicRank)
+            .Select(candidate => candidate.Id)
+            .Distinct()
+            .ToArray();
+        Dictionary<Guid, OwnedSongDisplay> ownedDisplayByTrackId;
+        if (ownedDisplayTrackIds.Length == 0)
+        {
+            ownedDisplayByTrackId = new Dictionary<Guid, OwnedSongDisplay>();
+        }
+        else
+        {
+            var matchingOwnedDisplays = await ownedSources
+                .Where(entry => entry.TrackId != null && ownedDisplayTrackIds.Contains(entry.TrackId.Value))
+                .Select(entry => new OwnedSongDisplay(
+                    entry.TrackId!.Value, entry.Id, entry.Rank, entry.Priority, entry.Source, entry.ExternalId,
+                    entry.Title, entry.Artist, entry.Artwork, entry.Facts))
+                .ToListAsync(cancellationToken);
+
+            ownedDisplayByTrackId = matchingOwnedDisplays
+                .GroupBy(entry => entry.TrackId)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group
+                        .OrderBy(entry => entry.Rank)
+                        .ThenBy(entry => entry.Priority)
+                        .ThenBy(entry => entry.Source, StringComparer.Ordinal)
+                        .ThenBy(entry => entry.ExternalId, StringComparer.Ordinal)
+                        .ThenBy(entry => entry.Id)
+                        .First());
+        }
+
+        var items = pageCandidates.Select(candidate =>
         {
             var useOwned = !candidate.PublicMatches || candidate.OwnedRank < candidate.PublicRank;
+            var ownedDisplay = useOwned ? ownedDisplayByTrackId.GetValueOrDefault(candidate.Id) : null;
+            var displayFacts = useOwned
+                ? ownedDisplay?.Facts
+                : candidate.PublicSourceId is { } publicId ? publicFactsById.GetValueOrDefault(publicId) : null;
             ProviderCatalogFacts? facts = null;
             try
             {
-                var displayFacts = useOwned ? candidate.OwnedFacts : candidate.PublicFacts;
                 if (displayFacts is not null)
                     facts = JsonSerializer.Deserialize<ProviderCatalogFacts>(displayFacts);
             }
@@ -256,11 +295,11 @@ public sealed class CantaroSearchService(
             {
                 EntityType = "song",
                 Id = $"track:{candidate.Id}",
-                Title = facts?.Title ?? (useOwned ? candidate.OwnedTitle : candidate.PublicTitle) ?? "Unknown song",
+                Title = facts?.Title ?? (useOwned ? ownedDisplay?.Title ?? candidate.OwnedTitle : candidate.PublicTitle) ?? "Unknown song",
                 Subtitle = facts?.Artist ?? (facts?.ArtistCredits.Count > 0
-                    ? string.Join(", ", facts.ArtistCredits.Select(credit => credit.Name)) : null) ?? (useOwned ? candidate.OwnedArtist : candidate.PublicArtist),
+                    ? string.Join(", ", facts.ArtistCredits.Select(credit => credit.Name)) : null) ?? (useOwned ? ownedDisplay?.Artist : candidate.PublicArtist),
                 Detail = facts?.Albums.FirstOrDefault(album => !string.IsNullOrWhiteSpace(album)),
-                ArtworkUrl = facts?.ThumbnailUrl ?? (useOwned ? candidate.OwnedArtwork : null),
+                ArtworkUrl = facts?.ThumbnailUrl ?? (useOwned ? ownedDisplay?.Artwork : null),
                 CanonicalRoute = $"/music/songs/{Uri.EscapeDataString($"track:{candidate.Id}")}"
             };
         }).ToList();
@@ -278,12 +317,9 @@ public sealed class CantaroSearchService(
         var candidates = await _dbContext.Playlists
             .AsNoTracking()
             .Where(playlist => playlist.UserId == userId)
-            .Where(playlist =>
-                playlist.Name.ToLower().Contains(query)
-                || (playlist.Description != null && playlist.Description.ToLower().Contains(query))
-                || queryTokens.All(token =>
-                    playlist.Name.ToLower().Contains(token)
-                    || (playlist.Description != null && playlist.Description.ToLower().Contains(token))))
+            .Where(playlist => queryTokens.All(token =>
+                playlist.Name.ToLower().Contains(token)
+                || (playlist.Description != null && playlist.Description.ToLower().Contains(token))))
             .OrderBy(playlist =>
                 playlist.Name.ToLower() == query ? 0 :
                 playlist.Name.ToLower().StartsWith(query) ? 1 :
@@ -329,16 +365,11 @@ public sealed class CantaroSearchService(
             .Where(title =>
                 title.LibraryEntries.Any(entry => entry.UserId == userId)
                 || title.ProviderLinks.Any(link => connectedProviderIds.Contains(link.Provider)))
-            .Where(title =>
-                title.CanonicalTitle.ToLower().Contains(query)
-                || (title.OriginalTitle != null && title.OriginalTitle.ToLower().Contains(query))
-                || (title.SortTitle != null && title.SortTitle.ToLower().Contains(query))
-                || title.Synonyms.Any(synonym => synonym.ToLower().Contains(query))
-                || queryTokens.All(token =>
-                    title.CanonicalTitle.ToLower().Contains(token)
-                    || (title.OriginalTitle != null && title.OriginalTitle.ToLower().Contains(token))
-                    || (title.SortTitle != null && title.SortTitle.ToLower().Contains(token))
-                    || title.Synonyms.Any(synonym => synonym.ToLower().Contains(token))))
+            .Where(title => queryTokens.All(token =>
+                title.CanonicalTitle.ToLower().Contains(token)
+                || (title.OriginalTitle != null && title.OriginalTitle.ToLower().Contains(token))
+                || (title.SortTitle != null && title.SortTitle.ToLower().Contains(token))
+                || title.Synonyms.Any(synonym => synonym.ToLower().Contains(token))))
             .OrderBy(title =>
                 title.CanonicalTitle.ToLower() == query ? 0 :
                 title.CanonicalTitle.ToLower().StartsWith(query) ? 1 :
@@ -532,51 +563,49 @@ public sealed class CantaroSearchService(
         IReadOnlyList<string> connectedProviderIds,
         CancellationToken cancellationToken)
     {
+        if (connectedProviderIds.Count == 0)
+        {
+            return new ProviderDiscoveryResult([], 0, 0, false);
+        }
+
         var providerLimit = Math.Min(limit + 1, MaximumLimitPerGroup + 1);
+        ProviderSearchOutcome[] outcomes;
+        if (connectedProviderIds.Count > 1 && _serviceScopeFactory is not null)
+        {
+            outcomes = await Task.WhenAll(connectedProviderIds.Select(providerId =>
+                SearchSingleProviderAsync(userId, providerId, query, providerLimit, useDedicatedScope: true, cancellationToken)));
+        }
+        else
+        {
+            outcomes = new ProviderSearchOutcome[connectedProviderIds.Count];
+            for (var index = 0; index < connectedProviderIds.Count; index++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                outcomes[index] = await SearchSingleProviderAsync(
+                    userId,
+                    connectedProviderIds[index],
+                    query,
+                    providerLimit,
+                    useDedicatedScope: false,
+                    cancellationToken);
+            }
+        }
+
         var results = new List<ProviderDiscoveryItem>();
         var failedProviderCount = 0;
         var hasMore = false;
-
-        foreach (var providerId in connectedProviderIds)
+        foreach (var outcome in outcomes)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (!_mediaProviderSearchCache.TryGet(
-                    userId,
-                    providerId,
-                    query,
-                    providerLimit,
-                    out var providerResults))
-                {
-                    var resultsFromProvider = await _mediaProviderRegistry.GetRequired(providerId).SearchAsync(
-                        userId,
-                        new MediaCatalogSearchRequest
-                        {
-                            Query = query,
-                            Limit = providerLimit
-                        },
-                        cancellationToken);
-                    providerResults = MediaProviderSearchCache.CreatePublicProjection(resultsFromProvider);
-                    _mediaProviderSearchCache.Set(userId, providerId, query, providerLimit, providerResults);
-                }
-
-                hasMore |= providerResults.Count > limit;
-                results.AddRange(providerResults.Select(result =>
-                    new ProviderDiscoveryItem(providerId, result)));
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception)
+            if (outcome.Failed)
             {
                 failedProviderCount++;
-                _logger.LogWarning(
-                    exception,
-                    "Connected media provider {ProviderId} search failed.",
-                    providerId);
+                continue;
+            }
+
+            hasMore |= outcome.Results.Count > limit;
+            foreach (var result in outcome.Results)
+            {
+                results.Add(new ProviderDiscoveryItem(outcome.ProviderId, result));
             }
         }
 
@@ -585,6 +614,71 @@ public sealed class CantaroSearchService(
             connectedProviderIds.Count,
             failedProviderCount,
             hasMore);
+    }
+
+    private async Task<ProviderSearchOutcome> SearchSingleProviderAsync(
+        int userId,
+        string providerId,
+        string query,
+        int providerLimit,
+        bool useDedicatedScope,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        try
+        {
+            if (!_mediaProviderSearchCache.TryGet(
+                userId,
+                providerId,
+                query,
+                providerLimit,
+                out var providerResults))
+            {
+                IReadOnlyList<MediaProviderSearchResult> resultsFromProvider;
+                if (useDedicatedScope && _serviceScopeFactory is not null)
+                {
+                    await using var scope = _serviceScopeFactory.CreateAsyncScope();
+                    var scopedRegistry = scope.ServiceProvider.GetRequiredService<IMediaProviderRegistry>();
+                    resultsFromProvider = await scopedRegistry.GetRequired(providerId).SearchAsync(
+                        userId,
+                        new MediaCatalogSearchRequest
+                        {
+                            Query = query,
+                            Limit = providerLimit
+                        },
+                        cancellationToken);
+                }
+                else
+                {
+                    resultsFromProvider = await _mediaProviderRegistry.GetRequired(providerId).SearchAsync(
+                        userId,
+                        new MediaCatalogSearchRequest
+                        {
+                            Query = query,
+                            Limit = providerLimit
+                        },
+                        cancellationToken);
+                }
+
+                providerResults = MediaProviderSearchCache.CreatePublicProjection(resultsFromProvider);
+                _mediaProviderSearchCache.Set(userId, providerId, query, providerLimit, providerResults);
+            }
+
+            return new ProviderSearchOutcome(providerId, providerResults, Failed: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(
+                exception,
+                "Connected media provider {ProviderId} search failed.",
+                providerId);
+            return new ProviderSearchOutcome(providerId, [], Failed: true);
+        }
     }
 
     private async Task<List<string>> GetConnectedProviderIdsAsync(
@@ -658,6 +752,23 @@ public sealed class CantaroSearchService(
         string Status,
         bool IsConnected,
         DateTimeOffset UpdatedAt);
+
+    private sealed record OwnedSongDisplay(
+        Guid TrackId,
+        Guid Id,
+        int Rank,
+        int Priority,
+        string Source,
+        string ExternalId,
+        string? Title,
+        string? Artist,
+        string? Artwork,
+        string? Facts);
+
+    private sealed record ProviderSearchOutcome(
+        string ProviderId,
+        IReadOnlyList<CachedMediaProviderSearchResult> Results,
+        bool Failed);
 
     private sealed record ProviderDiscoveryItem(
         string ProviderId,

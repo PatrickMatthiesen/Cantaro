@@ -9,9 +9,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -20,7 +18,7 @@ namespace Cantaro.Api.Tests;
 
 public sealed class ProfileControllerTests
 {
-    [Fact]
+    [PostgresFact]
     public async Task GetProfileCreatesDefaultsAndDerivesDisplayName()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -36,7 +34,7 @@ public sealed class ProfileControllerTests
         Assert.Single(fixture.Db.UserSettings);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UpdatePreferencesRejectsUnknownTheme()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -54,7 +52,7 @@ public sealed class ProfileControllerTests
         Assert.IsType<BadRequestObjectResult>(result.Result);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UpdatePreferencesNormalizesPreferredMediaReleaseTrack()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -75,7 +73,7 @@ public sealed class ProfileControllerTests
         Assert.Equal("dub:pt-BR", (await fixture.Db.UserSettings.SingleAsync()).PreferredMediaReleaseTrack);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UpdatePreferencesPersistsDeduplicatedDisabledWatchProviders()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -98,7 +96,7 @@ public sealed class ProfileControllerTests
         Assert.Equal(["stremio", "netflix"], settings.DisabledWatchProviders);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UpdatePreferencesWithoutDisabledWatchProvidersPreservesExistingSelection()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -126,7 +124,7 @@ public sealed class ProfileControllerTests
         Assert.Equal(["stremio"], profile.Preferences.DisabledWatchProviders);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UpdatePreferencesRejectsUnknownDisabledWatchProvider()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -145,7 +143,7 @@ public sealed class ProfileControllerTests
         Assert.Empty(fixture.Db.UserSettings);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData("raw:en")]
     [InlineData("sub")]
     [InlineData("dub:")]
@@ -168,7 +166,7 @@ public sealed class ProfileControllerTests
         Assert.IsType<BadRequestObjectResult>(result.Result);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task AvatarUploadUsesVersionedObjectAndReturnsCacheHeaders()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -196,7 +194,7 @@ public sealed class ProfileControllerTests
         Assert.IsType<NotFoundResult>(await fixture.Controller.GetAvatar(Guid.NewGuid().ToString("N"), CancellationToken.None));
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task AvatarUploadAcceptsJpegAndPngFallbacks()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -225,7 +223,7 @@ public sealed class ProfileControllerTests
         Assert.Equal("image/png", Assert.IsType<FileContentResult>(await fixture.Controller.GetAvatar(null, CancellationToken.None)).ContentType);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task AvatarUploadRejectsUnsupportedContent()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -238,7 +236,7 @@ public sealed class ProfileControllerTests
         Assert.Empty(fixture.Store.Objects);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task AvatarUploadRejectsContentTypeMismatch()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -252,7 +250,7 @@ public sealed class ProfileControllerTests
         Assert.Empty(fixture.Store.Objects);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ReplacingAvatarDeletesPreviousObject()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -280,7 +278,7 @@ public sealed class ProfileControllerTests
         Assert.False(fixture.Store.Objects.ContainsKey(previousObjectKey));
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ExportContainsPendingMatchingTasksRegardlessOfAgeWithoutRawPayloads()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -335,7 +333,7 @@ public sealed class ProfileControllerTests
         Assert.DoesNotContain("ResolutionHistoryPayload", json, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task DeleteAccountRemovesPersonalDataAndLeavesCanonicalMediaData()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -433,7 +431,7 @@ public sealed class ProfileControllerTests
         Assert.Single(fixture.Db.MediaProviderLinks);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RetentionDeletesDismissedTasksAndKeepsOldUnresolvedTasks()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -448,7 +446,7 @@ public sealed class ProfileControllerTests
         Assert.Equal("pending", await fixture.Db.MediaObservations.Select(o => o.SiteMediaId).SingleAsync());
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RetentionVerifiesSavedProgressBeforeDeletingLegacyResolvedTasks()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -482,7 +480,7 @@ public sealed class ProfileControllerTests
         Assert.Equal(5, await fixture.Db.MediaLibraryEntries.Select(e => e.ProgressEpisodes).SingleAsync());
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RetentionUsesProgressHintWhenLegacyMatchedTaskHasNoResolvedLibraryEntry()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -516,7 +514,7 @@ public sealed class ProfileControllerTests
         Assert.Empty(await fixture.Db.MediaObservations.ToListAsync());
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RetentionRemovesMovieObservationAfterCompletionWasSaved()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -547,7 +545,7 @@ public sealed class ProfileControllerTests
         Assert.Empty(fixture.Db.MediaObservations);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RetentionKeepsCatalogEvidenceUntilAllEpisodesResolveToTheTitle()
     {
         await using var fixture = await ProfileFixture.CreateAsync();
@@ -618,18 +616,18 @@ public sealed class ProfileControllerTests
 
     private sealed class ProfileFixture : IAsyncDisposable
     {
-        private ProfileFixture(SqliteConnection connection, ApplicationDbContext db, User user, FakeAvatarStore store, DefaultHttpContext httpContext, ProfileController controller)
+        private ProfileFixture(PostgresTestSchema schema, User user, FakeAvatarStore store, DefaultHttpContext httpContext, ProfileController controller)
         {
-            Connection = connection;
-            Db = db;
+            _schema = schema;
             User = user;
             Store = store;
             HttpContext = httpContext;
             Controller = controller;
         }
 
-        public SqliteConnection Connection { get; }
-        public ApplicationDbContext Db { get; }
+        private readonly PostgresTestSchema _schema;
+
+        public ApplicationDbContext Db => _schema.Db;
         public User User { get; }
         public FakeAvatarStore Store { get; }
         public DefaultHttpContext HttpContext { get; }
@@ -637,11 +635,8 @@ public sealed class ProfileControllerTests
 
         public static async Task<ProfileFixture> CreateAsync()
         {
-            var connection = new SqliteConnection("Data Source=:memory:");
-            await connection.OpenAsync();
-            var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options;
-            var db = new ProfileDbContext(options);
-            await db.Database.EnsureCreatedAsync();
+            var schema = await PostgresTestSchema.CreateAsync();
+            var db = schema.Db;
             var userManager = CreateUserManager(db);
             var user = new User { UserName = "listener@example.com", Email = "listener@example.com", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow };
             Assert.True((await userManager.CreateAsync(user, "secret1")).Succeeded);
@@ -663,14 +658,10 @@ public sealed class ProfileControllerTests
             {
                 ControllerContext = new ControllerContext { HttpContext = httpContext }
             };
-            return new ProfileFixture(connection, db, user, store, httpContext, controller);
+            return new ProfileFixture(schema, user, store, httpContext, controller);
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            await Db.DisposeAsync();
-            await Connection.DisposeAsync();
-        }
+        public ValueTask DisposeAsync() => _schema.DisposeAsync();
 
         private static UserManager<User> CreateUserManager(ApplicationDbContext db)
         {
@@ -701,38 +692,6 @@ public sealed class ProfileControllerTests
         {
             Objects.Remove(objectKey);
             return Task.CompletedTask;
-        }
-    }
-
-    /// SQLite does not support ordering DateTimeOffset values directly. Keep
-    /// this fixture's timestamps as UTC DateTime values so the retention and
-    /// export predicates exercise their real SQL paths.
-    private sealed class ProfileDbContext(DbContextOptions<ApplicationDbContext> options)
-        : ApplicationDbContext(options)
-    {
-        protected override void OnModelCreating(ModelBuilder modelBuilder)
-        {
-            base.OnModelCreating(modelBuilder);
-            foreach (var entityType in modelBuilder.Model.GetEntityTypes())
-            {
-                foreach (var property in entityType.GetProperties())
-                {
-                    if (property.ClrType == typeof(DateTimeOffset))
-                    {
-                        property.SetValueConverter(new ValueConverter<DateTimeOffset, DateTime>(
-                            value => value.UtcDateTime,
-                            value => new DateTimeOffset(DateTime.SpecifyKind(value, DateTimeKind.Utc))));
-                    }
-                    else if (property.ClrType == typeof(DateTimeOffset?))
-                    {
-                        property.SetValueConverter(new ValueConverter<DateTimeOffset?, DateTime?>(
-                            value => value.HasValue ? value.Value.UtcDateTime : null,
-                            value => value.HasValue
-                                ? new DateTimeOffset(DateTime.SpecifyKind(value.Value, DateTimeKind.Utc))
-                                : null));
-                    }
-                }
-            }
         }
     }
 

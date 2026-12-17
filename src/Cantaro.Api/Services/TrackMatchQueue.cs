@@ -14,42 +14,63 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
 
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(10);
 
-    public async Task EnqueueAsync(
+    public Task EnqueueAsync(
         Guid observationId,
         CancellationToken cancellationToken,
         DateTimeOffset? nextAttemptAt = null)
+        => EnqueueManyAsync([observationId], cancellationToken, nextAttemptAt);
+
+    internal async Task EnqueueManyAsync(
+        IReadOnlyCollection<Guid> observationIds,
+        CancellationToken ct,
+        DateTimeOffset? nextAttemptAt = null)
     {
-        if (!await IsProcessableAsync(observationId, cancellationToken)) return;
-        var requestedAt = (nextAttemptAt ?? timeProvider.GetUtcNow()).UtcDateTime;
+        if (observationIds.Count == 0) return;
+        var now = timeProvider.GetUtcNow();
+        var ids = await ObservationInput.Eligible(dbContext.TrackObservations.AsNoTracking(), now)
+            .Where(item => observationIds.Contains(item.Id)).Select(item => item.Id).ToArrayAsync(ct);
+        await UpsertAsync(ids, (nextAttemptAt ?? now).UtcDateTime, recovery: false, ct);
+    }
+
+    private async Task UpsertAsync(Guid[] ids, DateTime requestedAt, bool recovery, CancellationToken ct)
+    {
+        if (ids.Length == 0) return;
         if (dbContext.Database.IsNpgsql())
         {
-            await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO "TrackMatchQueueItems" ("TrackObservationId", "NextAttemptAt")
-                VALUES ({observationId}, {requestedAt})
-                ON CONFLICT ("TrackObservationId") DO UPDATE
-                SET "NextAttemptAt" = LEAST("TrackMatchQueueItems"."NextAttemptAt", EXCLUDED."NextAttemptAt");
-                """, cancellationToken);
+            if (recovery)
+                await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO "TrackMatchQueueItems" ("TrackObservationId", "NextAttemptAt")
+                    SELECT id, {requestedAt} FROM unnest({ids}) AS pending(id) ORDER BY id
+                    ON CONFLICT ("TrackObservationId") DO NOTHING;
+                    """, ct);
+            else
+                await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO "TrackMatchQueueItems" ("TrackObservationId", "NextAttemptAt")
+                    SELECT id, {requestedAt} FROM unnest({ids}) AS pending(id) ORDER BY id
+                    ON CONFLICT ("TrackObservationId") DO UPDATE
+                    SET "NextAttemptAt" = LEAST("TrackMatchQueueItems"."NextAttemptAt", EXCLUDED."NextAttemptAt");
+                    """, ct);
             return;
         }
 
-        var tracked = dbContext.TrackMatchQueueItems.Local
-            .FirstOrDefault(item => item.TrackObservationId == observationId);
-        var existing = tracked ?? await dbContext.TrackMatchQueueItems
-            .FirstOrDefaultAsync(item => item.TrackObservationId == observationId, cancellationToken);
-        if (existing is null)
-        {
-            dbContext.TrackMatchQueueItems.Add(new TrackMatchQueueItem
+        var existing = await dbContext.TrackMatchQueueItems.Where(item => ids.Contains(item.TrackObservationId))
+            .ToDictionaryAsync(item => item.TrackObservationId, ct);
+        foreach (var local in dbContext.TrackMatchQueueItems.Local)
+            existing[local.TrackObservationId] = local;
+        foreach (var id in ids)
+            if (existing.TryGetValue(id, out var tracked))
             {
-                TrackObservationId = observationId,
-                NextAttemptAt = requestedAt
-            });
-            return;
-        }
-
-        if (requestedAt < existing.NextAttemptAt)
-        {
-            existing.NextAttemptAt = requestedAt;
-        }
+                if (!recovery && requestedAt < tracked.NextAttemptAt)
+                    tracked.NextAttemptAt = requestedAt;
+            }
+            else
+            {
+                dbContext.TrackMatchQueueItems.Add(new TrackMatchQueueItem
+                {
+                    TrackObservationId = id,
+                    NextAttemptAt = requestedAt
+                });
+            }
     }
 
     public async Task EnqueueManualRetryAsync(Guid observationId, CancellationToken cancellationToken)
@@ -158,20 +179,17 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
     public async Task RecoverPendingAsync(int maximumAttempts, CancellationToken cancellationToken)
     {
         var queuedIds = dbContext.TrackMatchQueueItems.Select(item => item.TrackObservationId);
-        var missing = await ObservationInput.Eligible(dbContext.TrackObservations, timeProvider.GetUtcNow())
+        var now = timeProvider.GetUtcNow();
+        var missing = await ObservationInput.Eligible(dbContext.TrackObservations, now)
             .AsNoTracking()
             .Where(observation => observation.TrackId == null
                 && observation.MatchStatus == TrackMatchingStatuses.Pending
                 && observation.MatchAttemptCount < maximumAttempts
                 && !queuedIds.Contains(observation.Id))
             .Select(observation => observation.Id)
-            .ToListAsync(cancellationToken);
-        foreach (var observationId in missing)
-        {
-            await EnqueueAsync(observationId, cancellationToken);
-        }
-
-        if (missing.Count > 0) await dbContext.SaveChangesAsync(cancellationToken);
+            .ToArrayAsync(cancellationToken);
+        await UpsertAsync(missing, now.UtcDateTime, recovery: true, cancellationToken);
+        if (missing.Length > 0) await dbContext.SaveChangesAsync(cancellationToken);
     }
 
     private Task<bool> IsProcessableAsync(Guid observationId, CancellationToken cancellationToken) =>
@@ -186,16 +204,35 @@ public sealed class TrackMatchingWorker(
     IOptions<TrackMatchingOptions> options,
     ILogger<TrackMatchingWorker> logger) : BackgroundService
 {
-    private static readonly TimeSpan EmptyQueueDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan EmptyQueueDelay = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan FailureDelay = TimeSpan.FromSeconds(10);
     private readonly TrackMatchingOptions _options = options.Value;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await RecoverPendingAsync(stoppingToken);
+        var recovered = false;
         while (!stoppingToken.IsCancellationRequested)
         {
-            var processed = await ProcessNextAsync(stoppingToken);
-            if (!processed) await Task.Delay(EmptyQueueDelay, timeProvider, stoppingToken);
+            var delay = TimeSpan.Zero;
+            try
+            {
+                if (!recovered)
+                {
+                    await RecoverPendingAsync(stoppingToken);
+                    recovered = true;
+                }
+                if (!await ProcessNextAsync(stoppingToken)) delay = EmptyQueueDelay;
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Track matching queue processing failed. Retrying after a delay.");
+                delay = FailureDelay;
+            }
+            if (delay > TimeSpan.Zero) await Task.Delay(delay, timeProvider, stoppingToken);
         }
     }
 

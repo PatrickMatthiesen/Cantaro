@@ -56,8 +56,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(306, "relations@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(
-            new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
         {
@@ -133,7 +132,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(302, "availability@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
 
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
@@ -378,7 +377,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(303, "anilist-progress@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
 
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
@@ -453,8 +452,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(304, "anilist-repeating@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(
-            new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
         {
@@ -519,8 +517,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(308, "anilist-whole-state@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(
-            new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
         {
@@ -611,8 +608,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(307, "anilist-score@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(
-            new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
         {
@@ -679,8 +675,7 @@ public class AniListMediaProviderTests
 
         var user = TestUserFactory.Create(305, "anilist-custom-lists@example.com");
         var now = DateTime.UtcNow;
-        var dataProtectionProvider = DataProtectionProvider.Create(
-            new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        var dataProtectionProvider = new EphemeralDataProtectionProvider();
         dbContext.Users.Add(user);
         dbContext.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
         {
@@ -847,7 +842,7 @@ public class AniListMediaProviderTests
             }),
             new AniListRequestGate(TimeProvider.System, TimeSpan.Zero),
             NullLogger<AniListApiClient>.Instance);
-        dataProtectionProvider ??= DataProtectionProvider.Create(new DirectoryInfo(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+        dataProtectionProvider ??= new EphemeralDataProtectionProvider();
         var tokenEncryption = new TokenEncryptionService(dataProtectionProvider);
 
         return new AniListMediaProvider(dbContext, apiClient, tokenEncryption, NullLogger<AniListMediaProvider>.Instance);

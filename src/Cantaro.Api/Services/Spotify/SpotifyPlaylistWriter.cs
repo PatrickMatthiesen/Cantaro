@@ -112,25 +112,10 @@ public sealed class SpotifyPlaylistWriter(
         PlatformAccountContext account,
         string playlistId,
         IReadOnlyList<string> trackIds,
-        CancellationToken cancellationToken)
-        => ReconcileCoreAsync(account, playlistId, trackIds, null, cancellationToken);
-
-    public Task ReconcileAsync(
-        PlatformAccountContext account,
-        string playlistId,
-        IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected,
         CancellationToken cancellationToken)
-        => ReconcileCoreAsync(account, playlistId, trackIds,
-            expected ?? throw new ArgumentNullException(nameof(expected)), cancellationToken);
-
-    private Task ReconcileCoreAsync(
-        PlatformAccountContext account,
-        string playlistId,
-        IReadOnlyList<string> trackIds,
-        PlaylistRemoteSnapshot? expected,
-        CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(expected);
         ValidateId(playlistId, "playlist");
         foreach (var trackId in trackIds)
         {
@@ -143,19 +128,12 @@ public sealed class SpotifyPlaylistWriter(
             async (accessToken, connectedAccount, ct) =>
             {
                 var preflight = await ValidateMetadataAsync(accessToken, connectedAccount, playlistId, ct);
-                IEnumerable<string> currentIds;
-                if (expected is not null)
-                {
-                    // Spotify's snapshot ID identifies a playlist's ordered items.
-                    if (!expected.IsComplete || expected.Id != preflight.Id || expected.Name != preflight.Name
-                        || string.IsNullOrWhiteSpace(expected.Revision) || expected.Revision != preflight.SnapshotId)
-                        throw PlaylistWritePreflight.RemoteChanged();
-                    currentIds = expected.Tracks.Select(item => item.ExternalId);
-                }
-                else
-                {
-                    currentIds = await apiClient.GetPlaylistWriteTrackIdsAsync(accessToken, playlistId, ct);
-                }
+                // Spotify's snapshot ID identifies a playlist's ordered items.
+                if (!expected.IsComplete || expected.Id != preflight.Id || expected.Name != preflight.Name
+                    || string.IsNullOrWhiteSpace(expected.Revision) || expected.Revision != preflight.SnapshotId)
+                    throw PlaylistWritePreflight.RemoteChanged();
+
+                var currentIds = expected.Tracks.Select(item => item.ExternalId);
                 if (currentIds.SequenceEqual(trackIds, StringComparer.Ordinal))
                 {
                     return;
@@ -170,18 +148,6 @@ public sealed class SpotifyPlaylistWriter(
                 foreach (var batch in trackIds.Skip(WriteBatchSize).Chunk(WriteBatchSize))
                 {
                     await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct);
-                }
-
-                if (expected is not null) return;
-
-                await ValidateMetadataAsync(accessToken, connectedAccount, playlistId, ct);
-                var verified = await apiClient.GetPlaylistWriteTrackIdsAsync(accessToken, playlistId, ct);
-                if (!verified.SequenceEqual(trackIds, StringComparer.Ordinal))
-                {
-                    throw new PlatformApiException(
-                        "spotify_playlist_verification_failed",
-                        "Spotify did not retain the requested playlist order. Retry the sync.",
-                        StatusCodes.Status502BadGateway);
                 }
             },
             cancellationToken,

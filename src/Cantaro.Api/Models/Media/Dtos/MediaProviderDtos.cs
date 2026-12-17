@@ -13,16 +13,6 @@ public class MediaProviderAccountStatusDto
     public DateTime? ConnectedAt { get; set; }
 }
 
-public class MediaImportDto
-{
-    public required string ProviderId { get; set; }
-    public int ImportedCount { get; set; }
-    public int CreatedTitles { get; set; }
-    public int CreatedEntries { get; set; }
-    public int UpdatedEntries { get; set; }
-    public DateTimeOffset ImportedAt { get; set; }
-}
-
 public class MediaImportRequestDto
 {
     public required string ProviderId { get; set; }

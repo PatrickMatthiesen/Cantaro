@@ -16,18 +16,6 @@ namespace Cantaro.Api.Tests;
 
 public partial class MediaObservationsApiTests
 {
-    [Theory]
-    [InlineData(EntityState.Added, -1)]
-    [InlineData(EntityState.Added, 0)]
-    [InlineData(EntityState.Added, 1)]
-    [InlineData(EntityState.Unchanged, -1)]
-    [InlineData(EntityState.Unchanged, 0)]
-    [InlineData(EntityState.Modified, -1)]
-    [InlineData(EntityState.Modified, 0)]
-    [InlineData(EntityState.Modified, 1)]
-    public Task Submit_OrdersWatchEvidenceByObservationTimeOnSqlite(EntityState competingSave, int contenderMinutes) =>
-        WithSqliteObservationDatabaseAsync(db => AssertWatchEvidenceOrderAsync(db, competingSave, contenderMinutes));
-
     [PostgresTheory]
     [InlineData(EntityState.Added, -1)]
     [InlineData(EntityState.Added, 0)]
@@ -148,16 +136,6 @@ public partial class MediaObservationsApiTests
         };
     }
 
-    [Theory]
-    [InlineData("reject")]
-    [InlineData("resolve")]
-    [InlineData("retry")]
-    [InlineData("match")]
-    [InlineData("submit-update")]
-    [InlineData("submit-match")]
-    public Task NewerSubmissionSurvivesObservationWriteOnSqlite(string operation) =>
-        WithSqliteObservationDatabaseAsync(db => AssertNewerSubmissionSurvivesAsync(db, operation));
-
     [PostgresTheory]
     [InlineData("reject")]
     [InlineData("resolve")]
@@ -170,13 +148,6 @@ public partial class MediaObservationsApiTests
         await using var schema = await PostgresTestSchema.CreateAsync();
         await AssertNewerSubmissionSurvivesAsync(schema.Db, operation);
     }
-
-    [Theory]
-    [InlineData("reject")]
-    [InlineData("resolve")]
-    [InlineData("retry")]
-    public Task StaleReviewConflictsOnSqlite(string operation) =>
-        WithSqliteObservationDatabaseAsync(db => AssertNewerSubmissionSurvivesAsync(db, operation, staleReview: true));
 
     [PostgresTheory]
     [InlineData("reject")]
@@ -353,10 +324,6 @@ public partial class MediaObservationsApiTests
         }
     }
 
-    [Fact]
-    public Task Submit_SkipsProgressAfterObservationIsRejectedOnSqlite() =>
-        WithSqliteObservationDatabaseAsync(AssertNoProgressAfterRejectionAsync);
-
     [PostgresFact]
     public async Task Submit_SkipsProgressAfterObservationIsRejectedOnPostgres()
     {
@@ -429,10 +396,6 @@ public partial class MediaObservationsApiTests
         Assert.Empty(await db.MediaProviderOperations.ToListAsync());
     }
 
-    [Fact]
-    public Task Resolve_SkipsProgressAfterConcurrentManualRemapOnSqlite() =>
-        WithSqliteObservationDatabaseAsync(AssertNoProgressAfterManualRemapAsync);
-
     [PostgresFact]
     public async Task Resolve_SkipsProgressAfterConcurrentManualRemapOnPostgres()
     {
@@ -492,12 +455,6 @@ public partial class MediaObservationsApiTests
             });
         }
     }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task Resolve_SkipsProgressAfterConcurrentMappingDeleteOnSqlite(bool selectProviderResult) =>
-        WithSqliteObservationDatabaseAsync(db => AssertNoProgressAfterMappingDeleteAsync(db, selectProviderResult));
 
     [PostgresTheory]
     [InlineData(false)]
@@ -573,12 +530,6 @@ public partial class MediaObservationsApiTests
         Assert.Equal(1, await db.MediaLibraryEntries.Select(row => row.ProgressEpisodes).SingleAsync());
         Assert.Empty(await db.MediaProviderOperations.ToListAsync());
     }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task Resolve_ConfirmedProviderAddVerifiesAssignmentAndCommitsProgressOnSqlite(bool conflictingAssignment) =>
-        WithSqliteObservationDatabaseAsync(db => AssertConfirmedProviderAddAtomicityAsync(db, conflictingAssignment));
 
     [PostgresTheory]
     [InlineData(false)]
@@ -696,12 +647,6 @@ public partial class MediaObservationsApiTests
         Assert.NotNull(binding.LastRemoteUpdateAt);
         Assert.Equal(binding.LastRemoteUpdateAt, payload.LastKnownRemoteUpdateAt);
     }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task RawEpisodeNumberDoesNotCrossSeasonsOnSqlite(bool newestFirst) =>
-        WithSqliteObservationDatabaseAsync(db => AssertRawEpisodeNumberDoesNotCrossSeasonsAsync(db, newestFirst));
 
     [PostgresTheory]
     [InlineData(false)]

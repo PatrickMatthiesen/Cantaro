@@ -91,6 +91,8 @@ internal static class PlaylistDestinationIdentityEvidence
         var identities = new Dictionary<Guid, string>();
         var remaining = new List<PlaylistEntry>();
         var associations = new ProviderRecordingAssociations(db);
+        await associations.LoadReuseEvidenceAsync(entries.Select(entry => entry.TrackObservation)
+            .OfType<TrackObservation>(), account.UserId, ct);
         foreach (var entry in entries)
         {
             ct.ThrowIfCancellationRequested();
@@ -123,6 +125,7 @@ internal static class PlaylistDestinationIdentityEvidence
                     && item.TrackObservation.SourceType == service && item.TrackObservation.TrackId == item.TrackId
                     && item.TrackObservation.OwnerUserId == account.UserId)
                 .OrderBy(item => item.TrackObservation!.ExternalId).ToListAsync(ct);
+            await associations.LoadReuseEvidenceAsync(owned.Select(member => member.TrackObservation!), account.UserId, ct);
             foreach (var member in owned)
                 if (!ownedByTrack.ContainsKey(member.TrackId!.Value)
                     && await associations.CanReuseObservationResultAsync(member.TrackObservation!, account.UserId, ct))

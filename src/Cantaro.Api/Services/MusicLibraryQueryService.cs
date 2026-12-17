@@ -42,7 +42,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
                 .Where(IsMusicEntry)
                 .Select(entry => new MusicLibraryEntryContext(playlist, entry)))
             .GroupBy(item => GetSongStableId(item.Entry))
-            .Select(group => MapSong(group, userId, now, anchors, detached))
+            .Select(group => MapSong(group.Key, group, userId, now, anchors, detached))
             .OrderBy(song => song.Title)
             .ThenBy(song => song.Artist)
             .ToList();
@@ -85,10 +85,82 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
     private static bool IsMusicEntry(PlaylistEntry entry) =>
         entry.TrackObservation?.MatchStatus != TrackMatchingStatuses.NotMusic;
 
-    private static MusicLibrarySongDto MapSong(IGrouping<string, MusicLibraryEntryContext> group, int userId, DateTimeOffset now,
+    public async Task<MusicLibrarySongDto?> LookupSongAsync(
+        int userId,
+        string source,
+        string externalId,
+        CancellationToken cancellationToken)
+    {
+        const string youtube = "youtube";
+        externalId = externalId.Trim();
+        if (!string.Equals(source.Trim(), youtube, StringComparison.OrdinalIgnoreCase) || externalId.Length == 0)
+        {
+            return null;
+        }
+
+        var now = UtcNow;
+        var userMusicEntries = _dbContext.PlaylistEntries
+            .AsNoTracking()
+            .Where(entry => entry.Playlist!.UserId == userId
+                && (entry.TrackObservation == null
+                    || entry.TrackObservation.MatchStatus != TrackMatchingStatuses.NotMusic));
+        var publicSources = ProviderCatalogPolicy.CurrentSources(_dbContext.ProviderCatalogItems, now);
+        var publicMatches = publicSources
+            .Where(item => item.SourceType == youtube && item.ExternalId == externalId
+                && userMusicEntries.Any(entry => entry.TrackId == item.TrackId))
+            .Select(item => new { item.TrackId, ObservationId = (Guid?)null });
+        var ownedMatches = userMusicEntries
+            .Where(entry => entry.TrackObservation!.OwnerUserId == userId
+                && entry.TrackObservation.SourceType == youtube
+                && entry.TrackObservation.ExternalId == externalId)
+            .Select(entry => new
+            {
+                entry.TrackId,
+                ObservationId = entry.TrackId == null ? entry.TrackObservationId : null
+            });
+
+        var matches = await publicMatches.Union(ownedMatches).Take(2).ToListAsync(cancellationToken);
+        if (matches.Count != 1)
+        {
+            return null;
+        }
+
+        var match = matches[0];
+        var matchingEntries = match.TrackId is Guid trackId
+            ? userMusicEntries.Where(entry => entry.TrackId == trackId)
+            : userMusicEntries.Where(entry => entry.TrackId == null && entry.TrackObservationId == match.ObservationId);
+        var publicSourceIds = publicSources.Select(item => item.Id);
+        var entries = await matchingEntries
+            .AsNoTrackingWithIdentityResolution()
+            .AsSplitQuery()
+            .Include(entry => entry.Playlist)
+            .Include(entry => entry.Track)
+                .ThenInclude(track => track!.ProviderItems.Where(item => publicSourceIds.Contains(item.Id)))
+            .Include(entry => entry.Track)
+                .ThenInclude(track => track!.ArtistCredits)
+            .Include(entry => entry.TrackObservation)
+                .ThenInclude(observation => observation!.ProviderCatalogItem)
+            .ToListAsync(cancellationToken);
+        if (entries.Count == 0)
+        {
+            return null;
+        }
+
+        Guid[] trackIds = match.TrackId is Guid id ? [id] : [];
+        var anchors = await OwnedCandidateAnchorInput.LoadAsync(_dbContext, userId, trackIds, cancellationToken);
+        var detached = await OwnedDetachedTrackInput.LoadAsync(_dbContext, userId, trackIds, now, cancellationToken);
+        var contexts = entries.Select(entry => new MusicLibraryEntryContext(entry.Playlist!, entry)).ToList();
+        var song = MapSong(GetSongStableId(entries[0]), contexts, userId, now, anchors, detached);
+        return song.SourceIdentities.Any(identity => identity.Source == youtube && identity.ExternalId == externalId)
+            ? song
+            : null;
+    }
+
+    private static MusicLibrarySongDto MapSong(string songId, IEnumerable<MusicLibraryEntryContext> group, int userId, DateTimeOffset now,
         IReadOnlyDictionary<Guid, ObservationInput> anchors, ILookup<Guid, ObservationInput> detached)
     {
-        var entries = OrderOwnedEntries(group.Select(item => item.Entry)).ToList();
+        var groupItems = group as IReadOnlyList<MusicLibraryEntryContext> ?? group.ToList();
+        var entries = OrderOwnedEntries(groupItems.Select(item => item.Entry)).ToList();
         var representative = entries[0];
         var track = representative.Track;
         var source = ProviderCatalogPolicy.SharedSource(track, now);
@@ -97,11 +169,11 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
             ? GetDisplayInputs(entries, userId, now, detached[id], anchors.GetValueOrDefault(id))
             : GetDisplayInputs(entries, userId, now, [], null);
         var metadata = BuildSongMetadata(track, entries, inputs, facts, userId);
-        var identities = DistinctIdentities(GetSourceIdentities(track, group.Select(item => item.Entry), facts, userId, now));
+        var identities = DistinctIdentities(GetSourceIdentities(track, groupItems.Select(item => item.Entry), facts, userId, now));
 
         return new MusicLibrarySongDto
         {
-            Id = group.Key,
+            Id = songId,
             Title = metadata.Title,
             Artist = metadata.Artist,
             ArtistCredits = BuildArtistCredits(track, source?.Id, facts, inputs.FirstOrDefault()),
@@ -113,7 +185,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
             SourceIdentities = identities,
             PlatformLinks = BuildPlatformLinks(identities),
             VersionLabels = metadata.VersionFlags is null ? [] : GetVersionLabels(metadata.VersionFlags.Value),
-            Playlists = group
+            Playlists = groupItems
                 .OrderBy(item => item.Playlist.Name)
                 .ThenBy(item => item.Entry.Position)
                 .Select(item => new MusicLibrarySongPlaylistDto
@@ -386,7 +458,8 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
     };
 
     private static List<MusicLibrarySongSourceIdentityDto> DistinctIdentities(IEnumerable<MusicLibrarySongSourceIdentityDto> identities) =>
-        identities.DistinctBy(identity => $"{identity.Source}\0{identity.ExternalId}", StringComparer.OrdinalIgnoreCase)
+        identities.DistinctBy(identity => (identity.Source,
+                identity.Source == "youtube" ? identity.ExternalId : identity.ExternalId.ToUpperInvariant()))
             .OrderBy(identity => identity.Source).ThenBy(identity => identity.ExternalId).ToList();
 
     private static List<MusicLibrarySongPlatformLinkDto> BuildPlatformLinks(
@@ -407,7 +480,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
                 },
                 _ => Array.Empty<MusicLibrarySongPlatformLinkDto>()
             })
-            .DistinctBy(link => link.Url, StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(link => link.Source == "youtube" ? link.Url : link.Url.ToUpperInvariant())
             .OrderBy(link => link.Platform)
             .ToList();
 

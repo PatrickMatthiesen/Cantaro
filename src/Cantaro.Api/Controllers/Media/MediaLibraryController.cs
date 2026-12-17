@@ -38,10 +38,8 @@ public class MediaLibraryController(
         [FromQuery] string? format = null,
         CancellationToken cancellationToken = default)
     {
-        var user = await _userManager.GetUserAsync(User)
-            ?? throw new UnauthorizedAccessException("User not authenticated");
         var result = await _queryService.GetLibraryAsync(
-            user.Id,
+            GetCurrentUserId(),
             new MediaLibraryQueryOptions
             {
                 Query = query,
@@ -61,14 +59,16 @@ public class MediaLibraryController(
     }
 
     [HttpGet("events")]
-    public async Task<IResult> Events(CancellationToken cancellationToken)
+    public IResult Events(CancellationToken cancellationToken)
     {
-        var user = await _userManager.GetUserAsync(User)
-            ?? throw new UnauthorizedAccessException("User not authenticated");
+        var userId = GetCurrentUserId();
         Response.Headers.CacheControl = "no-cache";
         Response.Headers["X-Accel-Buffering"] = "no";
-        return TypedResults.ServerSentEvents(ReadEvents(user.Id, cancellationToken));
+        return TypedResults.ServerSentEvents(ReadEvents(userId, cancellationToken));
     }
+
+    private int GetCurrentUserId() => int.TryParse(_userManager.GetUserId(User), out var userId)
+        ? userId : throw new UnauthorizedAccessException("User not authenticated");
 
     internal async IAsyncEnumerable<SseItem<MediaLibraryChangedEvent>> ReadEvents(
         int userId,

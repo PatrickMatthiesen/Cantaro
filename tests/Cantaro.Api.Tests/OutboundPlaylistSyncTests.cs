@@ -11,6 +11,8 @@ namespace Cantaro.Api.Tests;
 
 public sealed class OutboundPlaylistSyncTests
 {
+    private static readonly PlatformAccountContext Account = new(42, 99, "original-account");
+
     [Fact]
     public async Task Sync_UsesCanonicalDestinationIdsInPlaylistOrderAndPersistsMapping()
     {
@@ -19,62 +21,20 @@ public sealed class OutboundPlaylistSyncTests
         AddTrack(db, playlist, 1, "second", "youtube");
         AddTrack(db, playlist, 0, "first", "youtube");
         await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
+        var (service, provider, writer) = await CreateCoordinatorServiceAsync(db);
 
-        var id = await new OutboundPlaylistSyncService(db, [writer])
-            .SyncAsync(new(42, 99), "youtube", playlist.Id, null, default);
+        var id = await service.SyncAsync(Account, "youtube", playlist.Id, null, default);
 
         Assert.Equal(playlist.Id, id);
-        Assert.Equal(["first", "second"], writer.Writes.Single());
+        Assert.Equal(["first", "second"], Assert.Single(writer.Writes));
         var mapping = await db.ServicePlaylistMappings.SingleAsync();
-        Assert.Equal("from_cantaro", mapping.SyncMode);
+        Assert.Equal("bidirectional", mapping.SyncMode);
         Assert.Equal("success", mapping.LastSyncStatus);
         Assert.Equal(99, mapping.ConnectedServiceAccountId);
         Assert.Equal("created-destination", mapping.ServicePlaylistId);
         Assert.Equal(1, writer.Creations);
+        Assert.Equal(["first", "second"], provider.RemoteIds);
         Assert.NotNull(mapping.LastSyncedAt);
-    }
-
-    [Fact]
-    public async Task Sync_MissingDestinationMatchesBlocksAllWritesAndReportsTrack()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        AddTrack(db, playlist, 0, "matched", "youtube");
-        AddTrack(db, playlist, 1, "missing", "spotify");
-        await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
-
-        var error = await Assert.ThrowsAsync<PlatformApiException>(() => new OutboundPlaylistSyncService(db, [writer])
-            .SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
-
-        Assert.Equal("unmatched_tracks", error.Code);
-        Assert.Contains("missing", error.Message);
-        Assert.True(MusicSyncFailureClassifier.Classify(error).Retryable);
-        Assert.Empty(writer.Writes);
-        Assert.Equal(0, writer.Creations);
-        Assert.Empty(await db.ServicePlaylistMappings.ToListAsync());
-    }
-
-    [Fact]
-    public async Task Sync_UsesExactDestinationObservationWhileCanonicalMatchIsPending()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        db.PlaylistEntries.Add(new PlaylistEntry
-        {
-            Id = Guid.NewGuid(), PlaylistId = playlist.Id,
-            TrackObservation = new TrackObservation { OwnerUserId = 42,  InputKind = ObservationInputKind.Private,
-                Id = Guid.NewGuid(), SourceType = "youtube", ExternalId = "observed",
-                Title = "Pending song", MatchStatus = "pending"
-             }
-        });
-        await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
-
-        await new OutboundPlaylistSyncService(db, [writer]).SyncAsync(new(42, 99), "youtube", playlist.Id, null, default);
-
-        Assert.Equal(["observed"], writer.Writes.Single());
     }
 
     [Theory]
@@ -84,10 +44,10 @@ public sealed class OutboundPlaylistSyncTests
     {
         await using var db = CreateDb();
         var playlist = await SeedAsync(db);
-        var writer = new RecordingWriter();
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
 
-        await Assert.ThrowsAsync<PlatformApiException>(() => new OutboundPlaylistSyncService(db, [writer])
-            .SyncAsync(new(userId, accountId), "youtube", playlist.Id, null, default));
+        await Assert.ThrowsAsync<PlatformApiException>(() => service
+            .SyncAsync(new(userId, accountId, "original-account"), "youtube", playlist.Id, null, default));
 
         Assert.Equal(0, writer.Validations);
         Assert.Equal(0, writer.Creations);
@@ -95,91 +55,21 @@ public sealed class OutboundPlaylistSyncTests
     }
 
     [Fact]
-    public async Task Sync_SameAccountReconnectPreservesTypedOutcomeInBothExportPaths()
+    public async Task Sync_SameAccountReconnectPreservesTypedOutcome()
     {
         await using var db = CreateDb();
         var playlist = await SeedAsync(db);
         (await db.ConnectedServiceAccounts.SingleAsync()).ConnectionState = "reconnect_required";
         await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
-        var coordinator = new PlaylistSyncCoordinator(db, [new CoordinatorPlatform()], [writer], TimeProvider.System,
-            NullLogger<PlaylistSyncCoordinator>.Instance);
-        foreach (var service in new[] { new OutboundPlaylistSyncService(db, [writer]),
-            new OutboundPlaylistSyncService(db, [writer], coordinator) })
-        {
-            await Assert.ThrowsAsync<PlatformReconnectRequiredException>(() => service.SyncAsync(
-                new(42, 99, "original-account"), "youtube", playlist.Id, null, default));
-            var changed = await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(
-                new(42, 99, "previous-account"), "youtube", playlist.Id, null, default));
-            Assert.Equal("account_changed", changed.Code);
-        }
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
+
+        await Assert.ThrowsAsync<PlatformReconnectRequiredException>(() => service.SyncAsync(
+            Account, "youtube", playlist.Id, null, default));
+        var changed = await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(
+            new(42, 99, "previous-account"), "youtube", playlist.Id, null, default));
+        Assert.Equal("account_changed", changed.Code);
         Assert.Empty(writer.Writes);
         Assert.Equal(0, writer.Validations);
-    }
-
-    [Fact]
-    public async Task Sync_RejectsAnAccountReconnectedAsAnotherProviderUser()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        var writer = new RecordingWriter();
-
-        var error = await Assert.ThrowsAsync<PlatformApiException>(() => new OutboundPlaylistSyncService(db, [writer])
-            .SyncAsync(new(42, 99, "previous-account"), "youtube", playlist.Id, null, default));
-
-        Assert.Equal("account_changed", error.Code);
-        Assert.Equal(0, writer.Validations);
-        Assert.Empty(writer.Writes);
-    }
-
-    [Fact]
-    public async Task Sync_UsesCurrentCanonicalIdentityInsteadOfStaleObservation()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        AddTrack(db, playlist, 0, "current-track", "youtube");
-        var entry = db.ChangeTracker.Entries<PlaylistEntry>().Single().Entity;
-        var currentObservation = entry.TrackObservation!;
-        var otherOwnedPlaylist = new Playlist { Id = Guid.NewGuid(), UserId = 42, Name = "Imported" };
-        db.PlaylistEntries.Add(new PlaylistEntry { OwnerUserId = otherOwnedPlaylist.UserId,
-            Id = Guid.NewGuid(), Playlist = otherOwnedPlaylist, PlaylistId = otherOwnedPlaylist.Id,
-            TrackId = entry.TrackId, TrackObservationId = currentObservation.Id,
-            TrackObservation = currentObservation
-        });
-        entry.TrackObservation = new TrackObservation { OwnerUserId = 42,  InputKind = ObservationInputKind.Private,
-            Id = Guid.NewGuid(), SourceType = "youtube", ExternalId = "stale-track",
-            Title = "Stale song", MatchStatus = "matched", TrackId = Guid.NewGuid()
-         };
-        db.TrackObservations.Add(entry.TrackObservation);
-        await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
-
-        await new OutboundPlaylistSyncService(db, [writer]).SyncAsync(new(42, 99), "youtube", playlist.Id, null, default);
-
-        Assert.Equal(["current-track"], writer.Writes.Single());
-    }
-
-    [Fact]
-    public async Task Sync_GlobalCanonicalMappingWithoutOwnedObservationDoesNotReachLegacyWriter()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        var track = new Track {  Id = Guid.NewGuid() };
-        track.ProviderItems.Add(new ProviderCatalogItem { Id = Guid.NewGuid(), TrackId = track.Id, SourceType = "youtube", ExternalId = "other-users-private-id", FactsJson = "{}" });
-        db.PlaylistEntries.Add(new PlaylistEntry { OwnerUserId = playlist.UserId,
-            Id = Guid.NewGuid(), PlaylistId = playlist.Id, Track = track,
-            TrackId = track.Id, Position = 0
-        });
-        await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
-
-        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            new OutboundPlaylistSyncService(db, [writer]).SyncAsync(
-                new(42, 99), "youtube", playlist.Id, null, default));
-
-        Assert.Equal("unmatched_tracks", error.Code);
-        Assert.Empty(writer.Writes);
-        Assert.Equal(0, writer.Creations);
     }
 
     [Theory]
@@ -191,15 +81,21 @@ public sealed class OutboundPlaylistSyncTests
         var playlist = await SeedAsync(db);
         db.ServicePlaylistMappings.Add(new ServicePlaylistMapping
         {
-            Id = Guid.NewGuid(), PlaylistId = otherPlaylist ? Guid.NewGuid() : playlist.Id,
-            ConnectedServiceAccountId = 99, Service = "youtube",
-            ServicePlaylistId = otherPlaylist ? "destination" : "another-destination", SyncMode = "import_only"
+            Id = Guid.NewGuid(),
+            PlaylistId = otherPlaylist ? Guid.NewGuid() : playlist.Id,
+            UserId = 42,
+            ConnectedServiceAccountId = 99,
+            ExternalAccountId = "original-account",
+            Service = "youtube",
+            ServicePlaylistId = otherPlaylist ? "destination" : "another-destination",
+            SyncMode = "import_only",
+            State = "active"
         });
         await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
 
-        var error = await Assert.ThrowsAsync<PlatformApiException>(() => new OutboundPlaylistSyncService(db, [writer])
-            .SyncAsync(new(42, 99), "youtube", playlist.Id, "destination", default));
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() => service
+            .SyncAsync(Account, "youtube", playlist.Id, "destination", default));
 
         Assert.Equal(otherPlaylist ? "unlinked_destination" : "import_only_source", error.Code);
         Assert.Empty(writer.Writes);
@@ -210,17 +106,19 @@ public sealed class OutboundPlaylistSyncTests
     {
         await using var db = CreateDb();
         var playlist = await SeedAsync(db);
-        var writer = new RecordingWriter { Failure = new PlatformApiException("rate_limited", "Try later", 429, TimeSpan.FromMinutes(10)) };
-        var service = new OutboundPlaylistSyncService(db, [writer]);
+        AddTrack(db, playlist, 0, "first", "youtube");
+        await db.SaveChangesAsync();
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
+        writer.Failure = new PlatformApiException("rate_limited", "Try later", 429, TimeSpan.FromMinutes(10));
 
-        await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
+        await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(Account, "youtube", playlist.Id, null, default));
         var mapping = await db.ServicePlaylistMappings.SingleAsync();
         Assert.Equal("rate_limited", mapping.LastSyncStatus);
         Assert.Null(mapping.LastError);
         Assert.True(mapping.NextAttemptAt > DateTimeOffset.UtcNow.AddMinutes(9));
 
         var validationsBeforeRetry = writer.Validations;
-        var cooldown = await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
+        var cooldown = await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(Account, "youtube", playlist.Id, null, default));
         Assert.Equal("youtube_rate_limited", cooldown.Code);
         Assert.Equal(validationsBeforeRetry, writer.Validations);
         Assert.Single(writer.Writes);
@@ -228,89 +126,13 @@ public sealed class OutboundPlaylistSyncTests
         mapping.NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(-1);
         await db.SaveChangesAsync();
         writer.Failure = null;
-        await service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default);
+        await service.SyncAsync(Account, "youtube", playlist.Id, null, default);
 
-        Assert.Equal("success", (await db.ServicePlaylistMappings.SingleAsync()).LastSyncStatus);
+        var synced = await db.ServicePlaylistMappings.SingleAsync();
+        Assert.Equal("success", synced.LastSyncStatus);
         Assert.Equal(1, writer.Creations);
-        Assert.Null((await db.ServicePlaylistMappings.SingleAsync()).NextAttemptAt);
-        Assert.Empty(writer.Writes.Last()); // An empty Cantaro playlist intentionally clears its destination.
-    }
-
-    [Fact]
-    public async Task Sync_AmbiguousCreationPreservesReservationAndDoesNotCreateAgain()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        var writer = new RecordingWriter
-        {
-            CreationFailure = new PlatformApiException(
-                "youtube_playlist_creation_unknown", "The provider response was lost.", 409)
-        };
-        var service = new OutboundPlaylistSyncService(db, [writer]);
-
-        var first = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
-        Assert.Equal("destination_creation_uncertain", first.Code);
-        var reservation = await db.ServicePlaylistMappings.SingleAsync();
-        Assert.StartsWith("pending:", reservation.ServicePlaylistId);
-        Assert.Equal("creation_uncertain", reservation.LastSyncStatus);
-
-        writer.CreationFailure = null;
-        var retry = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
-        Assert.Equal("destination_creation_uncertain", retry.Code);
-        Assert.Equal(1, writer.Creations);
-        Assert.Empty(writer.Writes);
-    }
-
-    [Fact]
-    public async Task Sync_ConfirmedCreationRejectionReleasesReservationForRetry()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db);
-        var writer = new RecordingWriter
-        {
-            CreationFailure = new PlatformApiException(
-                "youtube_playlist_creation_rejected", "Permission denied.", 403)
-        };
-        var service = new OutboundPlaylistSyncService(db, [writer]);
-
-        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
-        Assert.Equal("youtube_playlist_creation_rejected", error.Code);
-        Assert.Empty(await db.ServicePlaylistMappings.ToListAsync());
-
-        writer.CreationFailure = null;
-        await service.SyncAsync(new(42, 99), "youtube", playlist.Id, null, default);
-        Assert.Equal(2, writer.Creations);
-        Assert.Equal("created-destination", (await db.ServicePlaylistMappings.SingleAsync()).ServicePlaylistId);
-    }
-
-    [Fact]
-    public async Task Sync_SpotifyQuotaDuringCreateReleasesReservationWithoutMarkingCreationUncertain()
-    {
-        await using var db = CreateDb();
-        var playlist = await SeedAsync(db, "spotify");
-        var writer = new RecordingWriter
-        {
-            PlatformId = "spotify",
-            CreationFailure = new PlatformApiException("spotify_quota_exceeded", "Quota reached", 429,
-                TimeSpan.FromHours(3))
-        };
-        var service = new OutboundPlaylistSyncService(db, [writer]);
-
-        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => service.SyncAsync(
-            new(42, 99), "spotify", playlist.Id, null, default));
-
-        Assert.Equal("spotify_quota_exceeded", failure.Code);
-        Assert.Equal(429, failure.StatusCode);
-        Assert.Empty(await db.ServicePlaylistMappings.ToListAsync());
-        Assert.Equal(1, writer.Creations);
-
-        writer.CreationFailure = null;
-        await service.SyncAsync(new(42, 99), "spotify", playlist.Id, null, default);
-        Assert.Equal(2, writer.Creations);
-        Assert.Equal("created-destination", (await db.ServicePlaylistMappings.SingleAsync()).ServicePlaylistId);
+        Assert.Null(synced.NextAttemptAt);
+        Assert.Equal(["first"], writer.Writes.Last());
     }
 
     [Fact]
@@ -318,20 +140,35 @@ public sealed class OutboundPlaylistSyncTests
     {
         await using var db = CreateDb();
         var playlist = await SeedAsync(db);
+        AddTrack(db, playlist, 0, "first", "youtube");
         db.ServicePlaylistMappings.Add(new ServicePlaylistMapping
         {
-            Id = Guid.NewGuid(), PlaylistId = playlist.Id, ConnectedServiceAccountId = 99,
-            Service = "youtube", ServicePlaylistId = "linked", SyncMode = "from_cantaro"
+            Id = Guid.NewGuid(),
+            PlaylistId = playlist.Id,
+            UserId = 42,
+            ConnectedServiceAccountId = 99,
+            ExternalAccountId = "original-account",
+            Service = "youtube",
+            ServicePlaylistId = "linked",
+            SyncMode = "from_cantaro",
+            State = "active",
+            BaselineJson = new PlaylistSyncBaseline([]).Serialize()
         });
         await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
 
-        await new OutboundPlaylistSyncService(db, [writer])
-            .SyncAsync(new(42, 99), "youtube", playlist.Id, null, default);
+        await service.SyncAsync(Account, "youtube", playlist.Id, null, default);
 
         Assert.Equal(0, writer.Creations);
-        Assert.Equal("linked", writer.DestinationValidations.Single());
-        Assert.Equal("linked", writer.WriteDestinations.Single());
+        Assert.Equal("linked", Assert.Single(writer.WriteDestinations));
+
+        db.PlaylistEntries.RemoveRange(await db.PlaylistEntries.Where(entry => entry.PlaylistId == playlist.Id).ToListAsync());
+        await db.SaveChangesAsync();
+        await service.SyncAsync(Account, "youtube", playlist.Id, null, default);
+
+        Assert.Equal(0, writer.Creations);
+        Assert.Equal(new[] { "linked", "linked" }, writer.WriteDestinations);
+        Assert.Empty(writer.Writes.Last());
     }
 
     [Fact]
@@ -341,11 +178,10 @@ public sealed class OutboundPlaylistSyncTests
         var playlist = await SeedAsync(db);
         playlist.ImportedFromService = "youtube";
         await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            new OutboundPlaylistSyncService(db, [writer])
-                .SyncAsync(new(42, 99), "youtube", playlist.Id, null, default));
+            service.SyncAsync(Account, "youtube", playlist.Id, null, default));
 
         Assert.Equal("import_only_source", error.Code);
         Assert.Equal(0, writer.Creations);
@@ -369,10 +205,9 @@ public sealed class OutboundPlaylistSyncTests
         };
         db.MusicSyncJobs.Add(job);
         await db.SaveChangesAsync();
-        var writer = new RecordingWriter();
-        var processor = new MusicSyncJobProcessor(db, new PlatformRegistry([new NoImportPlatform()]),
-            new MusicSyncThrottleService(), NullLogger<MusicSyncJobProcessor>.Instance,
-            new OutboundPlaylistSyncService(db, [writer]));
+        var provider = new CoordinatorPlatform();
+        var writer = new RecordingWriter { OnReconcile = ids => provider.RemoteIds = ids.ToList() };
+        var processor = CreateProcessor(db, provider, writer);
 
         Assert.True(await processor.ProcessNextAsync(default));
 
@@ -393,14 +228,16 @@ public sealed class OutboundPlaylistSyncTests
             Id = Guid.NewGuid(), UserId = 42, ConnectedServiceAccountId = 99, Service = "youtube",
             Status = MusicSyncJobStatuses.Queued, PlaylistCount = 1, SongCount = 1,
             CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
-            PlaylistsJson = JsonSerializer.Serialize(new[] { new MusicSyncJobPlaylist("destination", playlist.Name, 1, playlist.Id, "original-account") })
+            PlaylistsJson = JsonSerializer.Serialize(new[]
+            {
+                new MusicSyncJobPlaylist("destination", playlist.Name, 1, playlist.Id, "original-account")
+            })
         };
         db.MusicSyncJobs.Add(job);
         await db.SaveChangesAsync();
+        var provider = new CoordinatorPlatform();
         var writer = new RecordingWriter();
-        var platform = new NoImportPlatform();
-        var processor = new MusicSyncJobProcessor(db, new PlatformRegistry([platform]), new MusicSyncThrottleService(),
-            NullLogger<MusicSyncJobProcessor>.Instance, new OutboundPlaylistSyncService(db, [writer]));
+        var processor = CreateProcessor(db, provider, writer);
 
         Assert.True(await processor.ProcessNextAsync(default));
         var response = SyncJobsController.ToResponse(await db.MusicSyncJobs.SingleAsync());
@@ -419,14 +256,10 @@ public sealed class OutboundPlaylistSyncTests
     {
         await using var db = CreateDb();
         var playlist = await SeedAsync(db);
-        var writer = new RecordingWriter();
-        var provider = new CoordinatorPlatform();
-        var coordinator = new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
-            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            new OutboundPlaylistSyncService(db, [writer], coordinator).SyncAsync(
-                new(42, 99, "original-account"), "youtube", playlist.Id, "unrelated-playlist", default));
+            service.SyncAsync(Account, "youtube", playlist.Id, "unrelated-playlist", default));
 
         Assert.Equal("unlinked_destination", error.Code);
         Assert.Empty(writer.Writes);
@@ -448,17 +281,10 @@ public sealed class OutboundPlaylistSyncTests
             State = "active", BaselineJson = new PlaylistSyncBaseline([]).Serialize()
         });
         await db.SaveChangesAsync();
-        var provider = new CoordinatorPlatform();
-        provider.KnownTrackIds["matched"] = await db.ProviderCatalogItems
-            .Where(source => source.SourceType == "youtube" && source.ExternalId == "matched")
-            .Select(source => source.TrackId!.Value).SingleAsync();
-        var writer = new RecordingWriter { OnReconcile = ids => provider.RemoteIds = ids.ToList() };
-        var coordinator = new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
-            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db);
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            new OutboundPlaylistSyncService(db, [writer], coordinator).SyncAsync(
-                new(42, 99, "original-account"), "youtube", playlist.Id, "linked", default));
+            service.SyncAsync(Account, "youtube", playlist.Id, "linked", default));
 
         Assert.Equal("unmatched_tracks", error.Code);
         Assert.Equal(["matched"], Assert.Single(writer.Writes));
@@ -496,11 +322,7 @@ public sealed class OutboundPlaylistSyncTests
         {
             Failure = new PlatformApiException("provider_rejected", "The provider rejected the change.", 409)
         };
-        var coordinator = new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
-            NullLogger<PlaylistSyncCoordinator>.Instance);
-        var processor = new MusicSyncJobProcessor(db, new PlatformRegistry([new NoImportPlatform()]),
-            new MusicSyncThrottleService(), NullLogger<MusicSyncJobProcessor>.Instance,
-            new OutboundPlaylistSyncService(db, [writer], coordinator));
+        var processor = CreateProcessor(db, provider, writer);
 
         Assert.True(await processor.ProcessNextAsync(default));
 
@@ -525,19 +347,12 @@ public sealed class OutboundPlaylistSyncTests
             State = "active", BaselineJson = new PlaylistSyncBaseline([]).Serialize()
         });
         await db.SaveChangesAsync();
-        var provider = new CoordinatorPlatform { Service = "spotify" };
-        var writer = new RecordingWriter
-        {
-            PlatformId = "spotify",
-            Failure = new PlatformApiException("spotify_quota_exceeded", "Spotify quota reached.", 429,
-                TimeSpan.FromHours(3))
-        };
-        var coordinator = new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
-            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var (service, _, writer) = await CreateCoordinatorServiceAsync(db, "spotify");
+        writer.Failure = new PlatformApiException("spotify_quota_exceeded", "Spotify quota reached.", 429,
+            TimeSpan.FromHours(3));
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            new OutboundPlaylistSyncService(db, [writer], coordinator).SyncAsync(
-                new(42, 99, "original-account"), "spotify", playlist.Id, "linked", default));
+            service.SyncAsync(Account, "spotify", playlist.Id, "linked", default));
 
         Assert.Equal("spotify_quota_exceeded", error.Code);
         Assert.Equal(429, error.StatusCode);
@@ -622,7 +437,10 @@ public sealed class OutboundPlaylistSyncTests
         {
             Id = Guid.NewGuid(), UserId = 43, ConnectedServiceAccountId = 100, Service = "test",
             Status = MusicSyncJobStatuses.Queued, PlaylistCount = 1,
-            PlaylistsJson = JsonSerializer.Serialize(new[] { new MusicSyncJobPlaylist("healthy", "Healthy", 0) }),
+            PlaylistsJson = JsonSerializer.Serialize(new[]
+            {
+                new MusicSyncJobPlaylist("healthy", "Healthy", 0, ExternalAccountId: "healthy-account")
+            }),
             CreatedAt = job.CreatedAt.AddSeconds(1), UpdatedAt = job.CreatedAt.AddSeconds(1)
         };
         db.MusicSyncJobs.Add(healthy);
@@ -636,10 +454,30 @@ public sealed class OutboundPlaylistSyncTests
         Assert.False(await processor.ProcessNextAsync(default));
 
         Assert.Equal(0, provider.Reads);
-        Assert.Equal(retryAt, (await db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).NextAttemptAt);
+        Assert.Equal(retryAt, (await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(m => m.Id == link.Id)).NextAttemptAt);
         var jobs = await db.MusicSyncJobs.AsNoTracking().ToDictionaryAsync(item => item.Id);
         Assert.Equal(MusicSyncJobStatuses.Queued, jobs[job.Id].Status);
         Assert.Equal(MusicSyncJobStatuses.Completed, jobs[healthy.Id].Status);
+    }
+
+    private static async Task<(OutboundPlaylistSyncService Service, CoordinatorPlatform Provider, RecordingWriter Writer)>
+        CreateCoordinatorServiceAsync(ApplicationDbContext db, string service = "youtube")
+    {
+        var provider = new CoordinatorPlatform { Service = service };
+        foreach (var item in await db.ProviderCatalogItems.AsNoTracking()
+            .Where(source => source.SourceType == service && source.TrackId != null)
+            .ToListAsync())
+        {
+            provider.KnownTrackIds[item.ExternalId] = item.TrackId!.Value;
+        }
+        var writer = new RecordingWriter
+        {
+            PlatformId = service,
+            OnReconcile = ids => provider.RemoteIds = ids.ToList()
+        };
+        var coordinator = new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        return (new OutboundPlaylistSyncService(db, [writer], coordinator), provider, writer);
     }
 
     private static async Task<(Playlist Playlist, ServicePlaylistMapping Link, MusicSyncJob Job)> SeedLinkedJobAsync(
@@ -680,7 +518,7 @@ public sealed class OutboundPlaylistSyncTests
         coordinator ??= new PlaylistSyncCoordinator(db, [provider], [writer], TimeProvider.System,
             NullLogger<PlaylistSyncCoordinator>.Instance);
         return new MusicSyncJobProcessor(db,
-            new PlatformRegistry([new NoImportPlatform(), new MusicSyncJobProcessorTests.StubPlatformService()]),
+            new PlatformRegistry([new NoImportPlatform(), new MusicSyncJobProcessorTests.StubPlatformService("test", db)]),
             new MusicSyncThrottleService(), NullLogger<MusicSyncJobProcessor>.Instance,
             new OutboundPlaylistSyncService(db, [writer], coordinator));
     }
@@ -702,15 +540,29 @@ public sealed class OutboundPlaylistSyncTests
 
     private static void AddTrack(ApplicationDbContext db, Playlist playlist, int position, string id, string service)
     {
-        var track = new Track {  Id = Guid.NewGuid() };
-        var observation = new TrackObservation { OwnerUserId = 42,  InputKind = ObservationInputKind.Private,
-            Id = Guid.NewGuid(), TrackId = track.Id, SourceType = service,
-            ExternalId = id, Title = id, MatchStatus = TrackMatchingStatuses.Matched
-         };
+        var track = new Track { Id = Guid.NewGuid() };
+        var observation = new TrackObservation
+        {
+            OwnerUserId = 42,
+            InputKind = ObservationInputKind.Private,
+            Id = Guid.NewGuid(),
+            TrackId = track.Id,
+            SourceType = service,
+            ExternalId = id,
+            Title = id,
+            MatchStatus = TrackMatchingStatuses.Matched
+        };
         track.ProviderItems.Add(new ProviderCatalogItem { Id = Guid.NewGuid(), TrackId = track.Id, SourceType = service, ExternalId = id, FactsJson = "{}" });
-        db.PlaylistEntries.Add(new PlaylistEntry { OwnerUserId = playlist.UserId,
-            Id = Guid.NewGuid(), PlaylistId = playlist.Id, Position = position, Track = track, TrackId = track.Id,
-            TrackObservation = observation, TrackObservationId = observation.Id
+        db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            OwnerUserId = playlist.UserId,
+            Id = Guid.NewGuid(),
+            PlaylistId = playlist.Id,
+            Position = position,
+            Track = track,
+            TrackId = track.Id,
+            TrackObservation = observation,
+            TrackObservationId = observation.Id
         });
     }
 
@@ -725,24 +577,33 @@ public sealed class OutboundPlaylistSyncTests
         public List<string> WriteDestinations { get; } = [];
         public List<string> DestinationValidations { get; } = [];
         public Action<IReadOnlyList<string>>? OnReconcile { get; set; }
+
         public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken cancellationToken)
         {
             Validations++;
             return Task.CompletedTask;
         }
+
         public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken cancellationToken)
         {
             Creations++;
             if (CreationFailure is not null) throw CreationFailure;
             return Task.FromResult("created-destination");
         }
+
         public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
         {
             Validations++;
             DestinationValidations.Add(playlistId);
             return Task.CompletedTask;
         }
-        public Task ReconcileAsync(PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds, CancellationToken cancellationToken)
+
+        public Task ReconcileAsync(
+            PlatformAccountContext account,
+            string playlistId,
+            IReadOnlyList<string> trackIds,
+            PlaylistRemoteSnapshot expected,
+            CancellationToken cancellationToken)
         {
             Writes.Add(trackIds.ToArray());
             WriteDestinations.Add(playlistId);
@@ -756,14 +617,17 @@ public sealed class OutboundPlaylistSyncTests
     {
         public string Service { get; init; } = "youtube";
         public string PlatformId => Service;
+
         public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(
             PlatformAccountContext account, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<PlaylistRemoteCatalogItem>>([]);
+
         public List<string> RemoteIds { get; set; } = [];
         public Dictionary<string, Guid> KnownTrackIds { get; } = [];
         public PlatformApiException? ReadFailure { get; init; }
         public int Reads { get; private set; }
         public int Resolutions { get; private set; }
+
         public Task<PlaylistRemoteSnapshot> ReadAsync(PlatformAccountContext account, string playlistId,
             CancellationToken cancellationToken)
         {
@@ -773,14 +637,17 @@ public sealed class OutboundPlaylistSyncTests
                 RemoteIds.Select((id, index) => new PlaylistRemoteTrack(id,
                     KnownTrackIds.TryGetValue(id, out var trackId) ? trackId : null, null, id, index)).ToList()));
         }
+
         public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry,
             CancellationToken cancellationToken)
         {
             Resolutions++;
             return Task.FromResult(entry.Track?.ProviderItems.FirstOrDefault(source => source.SourceType == Service)?.ExternalId);
         }
+
         public Task RenameAsync(PlatformAccountContext account, string playlistId, string name,
             CancellationToken cancellationToken) => Task.CompletedTask;
+
         public Task DeleteAsync(PlatformAccountContext account, string playlistId,
             CancellationToken cancellationToken) => Task.CompletedTask;
     }

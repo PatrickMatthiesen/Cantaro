@@ -1181,7 +1181,7 @@ public sealed class PlaylistLinkLifecycleTests
         public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId, CancellationToken ct)
             => Task.CompletedTask;
         public Task ReconcileAsync(PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-            CancellationToken ct)
+            PlaylistRemoteSnapshot expected, CancellationToken ct)
         {
             Writes++;
             LastWrittenIds = trackIds.ToArray();

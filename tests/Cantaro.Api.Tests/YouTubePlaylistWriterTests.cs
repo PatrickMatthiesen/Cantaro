@@ -13,7 +13,7 @@ public sealed class YouTubePlaylistWriterTests
         var client = new FakeClient("b", null, "a", "a", "c");
         var writer = new YouTubePlaylistWriter(client);
 
-        await writer.ReconcileAsync(Account, "owned", ["a", "b", "a"], CancellationToken.None);
+        await writer.ReconcileAsync(Account, "owned", ["a", "b", "a"], client.Snapshot(), CancellationToken.None);
 
         Assert.Equal(new string?[] { "a", "b", null, "a" }.AsEnumerable(), client.VideoIds.AsEnumerable());
         Assert.Equal(1, client.DeleteCount);
@@ -29,7 +29,7 @@ public sealed class YouTubePlaylistWriterTests
         client.SetUnavailable("private-video");
 
         await new YouTubePlaylistWriter(client).ReconcileAsync(
-            Account, "owned", ["private-video", "b", "a"], CancellationToken.None);
+            Account, "owned", ["private-video", "b", "a"], client.Snapshot(), CancellationToken.None);
 
         Assert.Equal(new string?[] { "private-video", "b", "a" }.AsEnumerable(), client.VideoIds.AsEnumerable());
         Assert.Equal(new[] { "item-0" }.AsEnumerable(), client.ProtectedItemIds.AsEnumerable());
@@ -47,7 +47,7 @@ public sealed class YouTubePlaylistWriterTests
         client.SetUnavailable("private-video");
 
         await new YouTubePlaylistWriter(client).ReconcileAsync(
-            Account, "owned", ["b", "c", "a"], CancellationToken.None);
+            Account, "owned", ["b", "c", "a"], client.Snapshot(), CancellationToken.None);
 
         Assert.Equal(new string?[] { "b", "c", "a", "private-video" }.AsEnumerable(), client.VideoIds.AsEnumerable());
         Assert.Equal(new[] { "b", "c", "a" }.AsEnumerable(), client.VideoIds.Where(id => id != "private-video").AsEnumerable());
@@ -62,7 +62,7 @@ public sealed class YouTubePlaylistWriterTests
         var client = new FakeClient("a", "a", "b");
 
         await new YouTubePlaylistWriter(client).ReconcileAsync(
-            Account, "owned", ["a", "a", "b"], CancellationToken.None);
+            Account, "owned", ["a", "a", "b"], client.Snapshot(), CancellationToken.None);
 
         Assert.Equal(0, client.WriteCount);
     }
@@ -73,7 +73,7 @@ public sealed class YouTubePlaylistWriterTests
         var client = new FakeClient();
 
         await new YouTubePlaylistWriter(client).ReconcileAsync(
-            Account, "owned", ["a", "b"], CancellationToken.None);
+            Account, "owned", ["a", "b"], client.Snapshot(), CancellationToken.None);
 
         Assert.Equal(new string?[] { "a", "b" }.AsEnumerable(), client.VideoIds.AsEnumerable());
         Assert.Equal(2, client.InsertCount);
@@ -86,8 +86,8 @@ public sealed class YouTubePlaylistWriterTests
         var writer = new YouTubePlaylistWriter(client);
 
         var failure = await Assert.ThrowsAsync<PlatformApiException>(() => writer.ReconcileAsync(
-            Account, "owned", ["a", "b"], CancellationToken.None));
-        await writer.ReconcileAsync(Account, "owned", ["a", "b"], CancellationToken.None);
+            Account, "owned", ["a", "b"], client.Snapshot(), CancellationToken.None));
+        await writer.ReconcileAsync(Account, "owned", ["a", "b"], client.Snapshot(), CancellationToken.None);
 
         Assert.Equal("youtube_unavailable", failure.Code);
         Assert.True(MusicSyncFailureClassifier.Classify(failure).Retryable);
@@ -102,7 +102,7 @@ public sealed class YouTubePlaylistWriterTests
 
         var exception = await Assert.ThrowsAsync<PlatformApiException>(() =>
             new YouTubePlaylistWriter(client).ReconcileAsync(
-                Account, "foreign", ["b"], CancellationToken.None));
+                Account, "foreign", ["b"], client.Snapshot("foreign"), CancellationToken.None));
 
         Assert.Equal("destination_unavailable", exception.Code);
         Assert.Equal(0, client.ReadCount);
@@ -308,11 +308,17 @@ public sealed class YouTubePlaylistWriterTests
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetRawPlaylistItemsAsync(
-            PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
+        public PlaylistRemoteSnapshot Snapshot(string playlistId = "owned")
+            => new(playlistId, "Owned", _items.Select((item, index) => new PlaylistRemoteTrack(
+                item.VideoId ?? $"!unavailable:{item.Id}", null, null, item.VideoId ?? "Unavailable",
+                (int)(item.Position ?? index), item.IsAvailable)).ToArray(), "etag");
+
+        public async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
+            PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
         {
+            await ValidateWritablePlaylistAsync(account, playlistId, cancellationToken);
             ReadCount++;
-            return Task.FromResult<IReadOnlyList<YouTubeWritablePlaylistItem>>(_items.ToArray());
+            return _items.Select((item, index) => item with { Position = index }).ToArray();
         }
 
         public Task<string> InsertPlaylistItemAsync(

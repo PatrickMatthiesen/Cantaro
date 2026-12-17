@@ -86,6 +86,16 @@ public sealed class SpotifyPlaylistWriterTests
     private static PlaylistRemoteSnapshot Expected(string id) =>
         new("playlist1", "Songs", [new PlaylistRemoteTrack(id, null, null, id, 0)], "revision1");
 
+    private static PlaylistRemoteSnapshot CurrentSnapshot(PlaylistHandler handler)
+    {
+        var tracks = handler.TrackIds
+            .Select((id, index) => new PlaylistRemoteTrack(id, null, null, id, index))
+            .ToList();
+        if (handler.IncludeLocalItem)
+            tracks.Add(new PlaylistRemoteTrack($"!unsupported:{tracks.Count}", null, null, "local", tracks.Count, IsAvailable: false));
+        return new PlaylistRemoteSnapshot("playlist1", handler.PlaylistName, tracks, handler.Revision);
+    }
+
     [Fact]
     public async Task ReconcileAsync_ReplacesOrderAndBatchesThenSkipsMatchingPlaylist()
     {
@@ -93,8 +103,8 @@ public sealed class SpotifyPlaylistWriterTests
         var desired = Enumerable.Range(0, 205).Select(index => $"track{index % 199}").ToArray();
         scope.Handler.TrackIds.AddRange(["old", "old"]);
 
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None);
 
         Assert.Equal(desired, scope.Handler.TrackIds);
         Assert.Equal(1, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Put));
@@ -119,7 +129,7 @@ public sealed class SpotifyPlaylistWriterTests
         scope.Handler.FailFirstAppendAfterApplying = true;
 
         var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None));
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None));
         Assert.Equal(429, failure.StatusCode);
         Assert.Equal("spotify_rate_limited", failure.Code);
         Assert.Equal(TimeSpan.FromSeconds(30), failure.RetryAfter);
@@ -127,13 +137,13 @@ public sealed class SpotifyPlaylistWriterTests
 
         var requestCount = scope.Handler.Requests.Count;
         var blockedRetry = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None));
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None));
         Assert.Equal("spotify_rate_limited", blockedRetry.Code);
         Assert.Equal(TimeSpan.FromSeconds(30), blockedRetry.RetryAfter);
         Assert.Equal(requestCount, scope.Handler.Requests.Count);
 
         scope.Time.Advance(TimeSpan.FromSeconds(30));
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None);
 
         Assert.Equal(desired, scope.Handler.TrackIds);
         Assert.Equal(2, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Put));
@@ -141,18 +151,16 @@ public sealed class SpotifyPlaylistWriterTests
     }
 
     [Fact]
-    public async Task ReconcileAsync_VerifiesProviderOrderAfterWriteAndRetriesFromFreshState()
+    public async Task ReconcileAsync_RepairsAnAcknowledgedAppendMissingFromTheNextSnapshot()
     {
         await using var scope = await TestScope.CreateAsync();
         var desired = Enumerable.Range(0, 150).Select(index => $"track{index}").ToArray();
         scope.Handler.IgnoreFirstAppend = true;
 
-        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None));
-        Assert.Equal("spotify_playlist_verification_failed", failure.Code);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), default);
         Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
 
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), default);
 
         Assert.Equal(desired, scope.Handler.TrackIds);
         Assert.Equal(2, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Put));
@@ -165,7 +173,7 @@ public sealed class SpotifyPlaylistWriterTests
         await using var scope = await TestScope.CreateAsync(scopes: "playlist-read-private user-read-private");
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], CancellationToken.None));
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], Expected("old"), CancellationToken.None));
 
         Assert.Equal("spotify_write_scope_required", error.Code);
         Assert.Contains("Reconnect Spotify", error.Message);
@@ -228,7 +236,7 @@ public sealed class SpotifyPlaylistWriterTests
         await using var scope = await TestScope.CreateAsync();
         scope.Handler.IncludeLocalItem = true;
 
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], CurrentSnapshot(scope.Handler), CancellationToken.None);
 
         Assert.Equal(["track1"], scope.Handler.TrackIds);
         Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Put);

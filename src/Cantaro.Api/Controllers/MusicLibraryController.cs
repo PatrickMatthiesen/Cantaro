@@ -19,14 +19,33 @@ public class MusicLibraryController(
     [HttpGet]
     public async Task<ActionResult<MusicLibraryResponse>> GetLibrary(CancellationToken cancellationToken)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         return Ok(await _musicLibraryQueryService.GetLibraryAsync(userId, cancellationToken));
+    }
+
+    [HttpGet("lookup")]
+    public async Task<ActionResult<MusicLibrarySongDto>> LookupSong(
+        [FromQuery] string? source,
+        [FromQuery] string? externalId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(externalId))
+        {
+            return BadRequest(new { error = "Both source and externalId query parameters are required." });
+        }
+
+        var song = await _musicLibraryQueryService.LookupSongAsync(
+            GetCurrentUserId(),
+            source,
+            externalId,
+            cancellationToken);
+        return song is null ? NotFound() : Ok(song);
     }
 
     [HttpGet("songs/{trackId:guid}")]
     public async Task<ActionResult<MusicLibrarySongDto>> GetSong(Guid trackId, CancellationToken cancellationToken)
     {
-        var song = await _musicLibraryQueryService.GetCanonicalSongAsync(trackId, await GetCurrentUserIdAsync(), cancellationToken);
+        var song = await _musicLibraryQueryService.GetCanonicalSongAsync(trackId, GetCurrentUserId(), cancellationToken);
         return song is null ? NotFound() : Ok(song);
     }
 
@@ -50,7 +69,7 @@ public class MusicLibraryController(
     {
         try
         {
-            return await edit(await GetCurrentUserIdAsync()) ? NoContent() : NotFound();
+            return await edit(GetCurrentUserId()) ? NoContent() : NotFound();
         }
         catch (PlatformApiException exception) when (exception.Code == "sync_in_progress")
         {
@@ -58,14 +77,14 @@ public class MusicLibraryController(
         }
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
+    private int GetCurrentUserId()
     {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
+        var value = _userManager.GetUserId(User);
+        if (!int.TryParse(value, out var userId))
         {
             throw new UnauthorizedAccessException("User not authenticated");
         }
 
-        return user.Id;
+        return userId;
     }
 }

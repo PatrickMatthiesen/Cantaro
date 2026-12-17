@@ -5,20 +5,20 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-[Collection("PostgreSQL schema reuse")]
 public sealed class PostgresTestSchemaReuseTests
 {
     [PostgresFact]
     public async Task ReturningLease_ResetsItsSchemaAndLeavesActiveLeaseIntact()
     {
-        await using var active = await PostgresTestSchema.CreateAsync();
+        await using var pool = new PostgresTestSchema.Pool();
+        await using var active = await pool.CreateAsync();
         var activeSearchPath = new NpgsqlConnectionStringBuilder(active.Db.Database.GetConnectionString()).SearchPath;
         active.Db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "active lease" });
         await active.Db.SaveChangesAsync();
 
         string? returnedSearchPath;
         int returnedBackend;
-        await using (var returned = await PostgresTestSchema.CreateAsync())
+        await using (var returned = await pool.CreateAsync())
         {
             returnedSearchPath = new NpgsqlConnectionStringBuilder(returned.Db.Database.GetConnectionString()).SearchPath;
             await returned.Db.Database.OpenConnectionAsync();
@@ -33,12 +33,12 @@ public sealed class PostgresTestSchemaReuseTests
             await returned.Db.SaveChangesAsync();
         }
 
-        // This collection runs alone. The most recently returned lease is available first.
-        await using var reused = await PostgresTestSchema.CreateAsync();
+        await using var reused = await pool.CreateAsync();
         var reset = reused.Db;
         Assert.Equal(returnedSearchPath, new NpgsqlConnectionStringBuilder(reset.Database.GetConnectionString()).SearchPath);
         await reset.Database.OpenConnectionAsync();
         Assert.NotEqual(returnedBackend, ((NpgsqlConnection)reset.Database.GetDbConnection()).ProcessID);
+        Assert.Equal(reset.Database.GetMigrations(), await reset.Database.GetAppliedMigrationsAsync());
         Assert.False(await reset.DataProtectionKeys.AnyAsync());
 
         var seed = await reset.SpotifyApiGateStates.SingleAsync();
@@ -55,6 +55,3 @@ public sealed class PostgresTestSchemaReuseTests
         Assert.Equal("active lease", activeKey.FriendlyName);
     }
 }
-
-[CollectionDefinition("PostgreSQL schema reuse", DisableParallelization = true)]
-public sealed class PostgresTestSchemaReuseCollection;

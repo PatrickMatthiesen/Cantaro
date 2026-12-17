@@ -23,7 +23,8 @@ internal static class PlaylistDestinationIdentityResolver
         string service,
         PlaylistEntry entry,
         Func<ObservationInput, CancellationToken, Task<IReadOnlyList<TrackMatchSearchCandidate>>> searchAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSearch = true)
     {
         var identity = await dbContext.PlaylistEntries.AsNoTracking()
             .Where(item => item.Id == entry.Id && item.Playlist!.UserId == account.UserId)
@@ -35,7 +36,7 @@ internal static class PlaylistDestinationIdentityResolver
         try
         {
             return await ResolveStoredAsync(dbContext, options, materializeObservationAsync,
-                reconcileObservationAsync, account, service, entry, searchAsync, cancellationToken);
+                reconcileObservationAsync, account, service, entry, searchAsync, cancellationToken, allowSearch);
         }
         finally { gate.Release(); }
     }
@@ -49,7 +50,7 @@ internal static class PlaylistDestinationIdentityResolver
         string service,
         PlaylistEntry entry,
         Func<ObservationInput, CancellationToken, Task<IReadOnlyList<TrackMatchSearchCandidate>>> searchAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool allowSearch)
     {
         var stored = await dbContext.PlaylistEntries.AsNoTracking()
             .Include(item => item.Playlist)
@@ -134,7 +135,7 @@ internal static class PlaylistDestinationIdentityResolver
         var authorizedId = await PlaylistDestinationIdentityEvidence.FindAsync(
             dbContext, account, service, stored, cancellationToken);
         if (authorizedId is not null) return authorizedId;
-        if (trackId is null && exactObservation is null) return null;
+        if (!allowSearch || trackId is null && exactObservation is null) return null;
 
         var now = DateTimeOffset.UtcNow;
         var publicFacts = ProviderCatalogPolicy.SharedFacts(track, now);

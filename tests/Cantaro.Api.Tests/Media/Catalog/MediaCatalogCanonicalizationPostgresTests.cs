@@ -14,7 +14,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -24,13 +23,12 @@ using Xunit.Abstractions;
 
 namespace Cantaro.Api.Tests.Media.Catalog;
 
-[Collection("Media catalog PostgreSQL")]
 public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper output)
 {
     [PostgresFact]
     public async Task ProviderEpisodeMigrationRetainsTrustedPlaybackWithSeasonPrecedence()
     {
-        await using var schema = await SchemaContext.CreateAsync(createTables: false);
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false);
         var db = schema.Db;
         await db.GetService<IMigrator>().MigrateAsync("20261114093133_RetainCandidateVersionAnchor");
         var first = CreateSeries("Legacy destination");
@@ -118,7 +116,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task ProviderEpisodeMigrationBackfillsRawFactsAndPreservesExplicitManualMappings()
     {
-        await using var schema = await SchemaContext.CreateAsync(createTables: false);
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false);
         var db = schema.Db;
         await db.GetService<IMigrator>().MigrateAsync("20261114093133_RetainCandidateVersionAnchor");
         var titleId = Guid.NewGuid();
@@ -371,7 +369,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task GetMappedEpisodes_ResolvesSeasonOffsetAndSeriesLessVariantOnPostgres()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var db = schema.Db;
         var title = new MediaTitle
         {
@@ -405,7 +403,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task ProgressRevalidatesProviderMappingAfterConcurrentEdit()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         await using var editor = new ApplicationDbContext(schema.Options);
         await MediaEpisodeIdentityRemappingPolicyTests.AssertProgressRevalidatesAsync(schema.Db, editor);
     }
@@ -413,7 +411,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task ImportAsync_RechecksRemoteProgressAfterConcurrentTrackerCompletion()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var user = TestUserFactory.Create(47812, "tracker-import-race@example.test");
         var account = new ConnectedServiceAccount
         {
@@ -465,7 +463,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task CanonicalizeAsync_RetriesSummaryFillWhenDetailsChangeAfterPreload()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var candidate = Candidate("anilist", "211778", "The World's Strongest Witch", "10");
         var ids = await MakeService(schema.Options).CanonicalizeAsync([candidate], default);
         var titleId = Assert.Single(ids.Values);
@@ -497,7 +495,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task CanonicalizeAsync_RetriesSortTitleFillWhenOnlyDetailedNamesChangeAfterPreload()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var candidate = Candidate("anilist", "sort-title-race", "Summary title", "10");
         var ids = await MakeService(schema.Options).CanonicalizeAsync([candidate], default);
         var titleId = Assert.Single(ids.Values);
@@ -528,7 +526,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task ImportAsync_RetriesIdentityRaceAtomicallyWithoutSavingCallerContextChanges()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var user = TestUserFactory.Create(47811, "catalog-import-race@example.test");
         var account = new ConnectedServiceAccount
         {
@@ -613,7 +611,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task Resolve_AddToLibrary_RetriesProviderIdentityRaceWithoutRepeatingRemoteCalls()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         const int userId = 47812;
         const string providerId = "anilist";
         const string providerMediaId = "observation-race-1";
@@ -708,7 +706,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task GetTitleDetails_RetriesDiscoveryIdentityRaceAndPersistsHydrationAtomically()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         const int userId = 47813;
         const string providerId = "simkl";
         const string providerMediaId = "details-discovery-race";
@@ -805,7 +803,10 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     public async Task CanonicalizeAsync_BatchesWritesReusesStoredMetadataAndSupportsSynonymSearch()
     {
         var counter = new CommandCounter();
-        await using var schema = await SchemaContext.CreateAsync(counter);
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options)
+            .AddInterceptors(counter)
+            .Options;
         var candidates = Enumerable.Range(1, 20).Select(index =>
             new MediaCatalogSearchCandidate("anilist", new CachedMediaProviderSearchResult(
                 index.ToString(), $"Title {index}", "anime", null, 2026)
@@ -816,12 +817,12 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
             })).ToArray();
         counter.Commands = 0;
         var timer = Stopwatch.StartNew();
-        await MakeService(schema.Options).CanonicalizeAsync(candidates, default);
+        await MakeService(options).CanonicalizeAsync(candidates, default);
         output.WriteLine($"20 new summaries: {counter.Commands} database commands, {timer.Elapsed.TotalMilliseconds:F1} ms.");
         Assert.InRange(counter.Commands, 1, 4);
         counter.Commands = 0;
         timer.Restart();
-        await MakeService(schema.Options).CanonicalizeAsync(candidates, default);
+        await MakeService(options).CanonicalizeAsync(candidates, default);
         output.WriteLine($"20 existing summaries: {counter.Commands} database commands, {timer.Elapsed.TotalMilliseconds:F1} ms.");
         Assert.Equal(1, counter.Commands);
         var user = TestUserFactory.Create(47810, "catalog-search@example.test");
@@ -848,7 +849,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task CanonicalizeAsync_ConcurrentSharedReferenceClaimsRetryIntoOneCanonicalTitle()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var first = Candidate("anilist", "ani-1", "First", "mal-10");
         var second = Candidate("simkl", "sim-20", "First", "mal-10");
         var options = schema.Options;
@@ -872,7 +873,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task CanonicalizeAsync_ConcurrentAmbiguousClaimsDoNotCreateOrphanAliases()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         var options = schema.Options;
         var first = Candidate("anilist", "ani-1", "First", "mal-10");
         var second = Candidate("anilist", "ani-2", "Second", "mal-10");
@@ -897,7 +898,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task LinkProviderAsync_RetriesDiscoveryIdentityRaceAndReturnsWinningTitleConflict()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         const int userId = 47814;
         const string providerId = "anilist";
         const string providerMediaId = "manual-link-discovery-conflict";
@@ -962,7 +963,7 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
     [PostgresFact]
     public async Task LinkProviderAsync_RetriesDiscoveryIdentityRaceAsAlreadyLinkedToOwnedTitle()
     {
-        await using var schema = await SchemaContext.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
         const int userId = 47815;
         const string providerId = "anilist";
         const string providerMediaId = "manual-link-discovery-same-title";
@@ -1147,77 +1148,6 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
             CrossReferences = [new("myanimelist", $"anime:{malId.Replace("mal-", "")}", null)]
         });
 
-    private sealed class SchemaContext : IAsyncDisposable
-    {
-        private readonly string _adminConnectionString;
-        private readonly string _schema;
-        private bool _disposed;
-
-        private SchemaContext(string adminConnectionString, string schema, ApplicationDbContext db,
-            DbContextOptions<ApplicationDbContext> options)
-        { _adminConnectionString = adminConnectionString; _schema = schema; Db = db; Options = options; }
-
-        public ApplicationDbContext Db { get; }
-        public DbContextOptions<ApplicationDbContext> Options { get; }
-
-        public static async Task<SchemaContext> CreateAsync(CommandCounter? counter = null, bool createTables = true)
-        {
-            var raw = Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES");
-            if (string.IsNullOrWhiteSpace(raw)) throw new InvalidOperationException("CANTARO_TEST_POSTGRES is required.");
-            var admin = new NpgsqlConnectionStringBuilder(raw);
-            if (admin.Host is not ("localhost" or "127.0.0.1" or "::1"))
-                throw new InvalidOperationException("CANTARO_TEST_POSTGRES must point to a loopback PostgreSQL server.");
-            if (string.IsNullOrWhiteSpace(admin.Database)
-                || !admin.Database.Contains("test", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("CANTARO_TEST_POSTGRES must use a database whose name contains 'test'.");
-
-            var schema = $"cantaro_catalog_test_{Guid.NewGuid():N}";
-            var adminConnectionString = admin.ConnectionString;
-            await using (var connection = new NpgsqlConnection(adminConnectionString))
-            {
-                await connection.OpenAsync();
-                await using var command = connection.CreateCommand();
-                command.CommandText = $"CREATE SCHEMA \"{schema}\"";
-                await command.ExecuteNonQueryAsync();
-            }
-
-            var scoped = new NpgsqlConnectionStringBuilder(adminConnectionString) { SearchPath = schema };
-            var builder = new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseNpgsql(scoped.ConnectionString, provider => provider.EnableRetryOnFailure(maxRetryCount: 1));
-            if (counter is not null) builder.AddInterceptors(counter);
-            var options = builder.Options;
-            var db = new ApplicationDbContext(options);
-            var context = new SchemaContext(adminConnectionString, schema, db, options);
-            try
-            {
-                // Other suites use separate schemas in the same test database.
-                // EnsureCreated checks for tables database-wide and may skip this schema.
-                if (createTables)
-                {
-                    await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
-                }
-                return context;
-            }
-            catch
-            {
-                await context.DisposeAsync();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            if (_disposed) return;
-            _disposed = true;
-            await Db.DisposeAsync();
-            await using var connection = new NpgsqlConnection(_adminConnectionString);
-            await connection.OpenAsync();
-            await using var command = connection.CreateCommand();
-            command.CommandText = $"DROP SCHEMA IF EXISTS \"{_schema}\" CASCADE";
-            await command.ExecuteNonQueryAsync();
-        }
-    }
-
     private sealed class CommandCounter : DbCommandInterceptor
     {
         public int Commands { get; set; }
@@ -1338,18 +1268,4 @@ public sealed class MediaCatalogCanonicalizationPostgresTests(ITestOutputHelper 
         public Task<MediaProviderMutationResult> UpdateScoreAsync(int userId, MediaScoreUpdateRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<MediaReleaseMetadata?> GetReleaseMetadataAsync(int userId, string providerMediaId, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
-
-    private sealed class PostgresFactAttribute : FactAttribute
-    {
-        public PostgresFactAttribute()
-        {
-            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES")))
-                Skip = "Set CANTARO_TEST_POSTGRES to a loopback database whose name contains 'test'.";
-        }
-    }
 }
-
-// Existing PostgreSQL suites use database-wide EnsureCreated checks while
-// creating temporary schemas. Keep this schema-based suite from overlapping them.
-[CollectionDefinition("Media catalog PostgreSQL", DisableParallelization = true)]
-public sealed class MediaCatalogPostgresCollection;

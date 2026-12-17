@@ -151,16 +151,30 @@ public static class ApiRateLimitingConfiguration
 
     private static bool IsCostlyEndpoint(HttpContext context, PathString path)
     {
-        if (!HttpMethods.IsPost(context.Request.Method))
+        if (HttpMethods.IsGet(context.Request.Method) && path.Equals("/api/search", StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return context.Request.Query.TryGetValue("includeDiscovery", out var values)
+                && bool.TryParse(values.FirstOrDefault(), out var includeDiscovery)
+                && includeDiscovery;
         }
 
-        return path.StartsWithSegments("/api/sync")
-            || path.StartsWithSegments("/api/matching")
-            || path.StartsWithSegments("/api/media/providers")
-                && (path.Value?.Contains("/import", StringComparison.OrdinalIgnoreCase) == true
-                    || path.Value?.Contains("/initial-sync", StringComparison.OrdinalIgnoreCase) == true);
+        var segments = path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments is { Length: > 4 }
+            && path.StartsWithSegments("/api/music/playlists")
+            && Guid.TryParse(segments[3], out _)
+            && string.Equals(segments[4], "sync", StringComparison.OrdinalIgnoreCase))
+        {
+            return HttpMethods.IsPost(context.Request.Method)
+                || HttpMethods.IsPut(context.Request.Method)
+                || HttpMethods.IsDelete(context.Request.Method);
+        }
+
+        return HttpMethods.IsPost(context.Request.Method)
+            && (path.StartsWithSegments("/api/sync")
+                || path.StartsWithSegments("/api/matching")
+                || path.StartsWithSegments("/api/media/providers")
+                    && (path.Value?.Contains("/import", StringComparison.OrdinalIgnoreCase) == true
+                        || path.Value?.Contains("/initial-sync", StringComparison.OrdinalIgnoreCase) == true));
     }
 
     private static bool IsViewerWriteEndpoint(HttpContext context, PathString path)

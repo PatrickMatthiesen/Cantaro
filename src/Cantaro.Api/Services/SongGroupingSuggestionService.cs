@@ -1,12 +1,16 @@
+using System.Linq.Expressions;
 using System.Text.Json;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Query;
 
 namespace Cantaro.Api.Services;
 
 public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext)
 {
+    private const int ReadBatchSize = 256;
+    private const int HistoryBatchSize = 128;
     private const TrackVersionFlags UnsafeAutomaticGroupingFlags =
         TrackVersionFlags.Cover | TrackVersionFlags.Mashup | TrackVersionFlags.Medley;
 
@@ -15,133 +19,223 @@ public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext
     public async Task<IReadOnlyList<SongGroupingSuggestion>> GenerateAsync(
         CancellationToken cancellationToken)
     {
-        var tracks = (await _dbContext.Tracks
-            .AsNoTracking()
-            .Include(track => track.SongMemberships)
-            .Include(track => track.ProviderItems)
-
-            .ToListAsync(cancellationToken))
-            .OrderBy(track => track.CreatedAt)
-            .ThenBy(track => track.Id)
+        var candidates = await ReadCandidatesAsync(DateTimeOffset.UtcNow, cancellationToken);
+        var clusters = candidates.GroupBy(CreateGroupingKey)
+            .Where(cluster => cluster.Skip(1).Any(candidate => HasDistinctVersionEvidence(candidate, cluster.First())))
             .ToList();
-        var songTrackCounts = await _dbContext.SongTracks
-            .GroupBy(membership => membership.SongId)
-            .Select(group => new { SongId = group.Key, Count = group.Count() })
-            .ToDictionaryAsync(item => item.SongId, item => item.Count, cancellationToken);
-        var creditedSongIds = await _dbContext.SongCredits
-            .Select(credit => credit.SongId)
-            .Distinct()
-            .ToHashSetAsync(cancellationToken);
-
-        var existingKeys = await _dbContext.SongGroupingSuggestions
-            .Select(suggestion => new
-            {
-                suggestion.CandidateTrackId,
-                suggestion.TargetSongId
-            })
-            .ToListAsync(cancellationToken);
-        var knownKeys = existingKeys
-            .Select(item => (item.CandidateTrackId, item.TargetSongId))
-            .ToHashSet();
-        var groupingCandidates = new List<TrackGroupingCandidate>();
-        foreach (var track in tracks)
+        var songs = new Dictionary<Guid, SongGroupingState>();
+        var songIds = clusters.SelectMany(cluster => cluster).Select(candidate => candidate.SourceSongId);
+        foreach (var batch in songIds.Distinct().Chunk(ReadBatchSize))
         {
-            if (!TryDescribe(track, out var description))
+            var states = await _dbContext.Songs
+                .Where(song => batch.Contains(song.Id))
+                .Select(song => new SongGroupingState(song.Id, song.TrackMemberships.Count, song.Credits.Any()))
+                .ToListAsync(cancellationToken);
+            foreach (var state in states)
             {
-                continue;
+                songs.Add(state.SongId, state);
             }
-
-            groupingCandidates.Add(new TrackGroupingCandidate(
-                track,
-                description,
-                track.SongMemberships.Single().SongId));
         }
 
-        var validGroupedAnchorSongIds = groupingCandidates
-            .GroupBy(candidate => candidate.SourceSongId)
-            .Where(group =>
-                songTrackCounts.TryGetValue(group.Key, out var trackCount)
-                && trackCount > 1
-                && group.Count() == trackCount
-                && group.Select(CreateGroupingKey).Distinct().Count() == 1)
-            .Select(group => group.Key)
-            .ToHashSet();
-
         var created = new List<SongGroupingSuggestion>();
-        foreach (var cluster in groupingCandidates.GroupBy(CreateGroupingKey))
+        foreach (var batch in FindProposals(clusters, songs).Chunk(HistoryBatchSize))
         {
+            var existingKeys = await ReadExistingKeysAsync(batch, cancellationToken);
+            foreach (var (candidate, anchor) in batch)
+            {
+                if (existingKeys.Contains((candidate.TrackId, anchor.SourceSongId)))
+                {
+                    continue;
+                }
+
+                created.Add(new SongGroupingSuggestion
+                {
+                    Id = Guid.NewGuid(),
+                    CandidateTrackId = candidate.TrackId,
+                    SourceSongId = candidate.SourceSongId,
+                    TargetSongId = anchor.SourceSongId,
+                    AnchorTrackId = anchor.TrackId,
+                    Kind = SongGroupingSuggestionKinds.SameComposition,
+                    Confidence = 0.9m,
+                    EvidenceJson = JsonSerializer.Serialize(new
+                    {
+                        reason = "Same base title and artist credits with distinct version evidence.",
+                        candidate = Evidence(candidate),
+                        anchor = Evidence(anchor)
+                    }),
+                    Status = SongGroupingSuggestionStatuses.Pending,
+                    CreatedAt = DateTimeOffset.UtcNow
+                });
+            }
+        }
+
+        if (created.Count > 0)
+        {
+            _dbContext.SongGroupingSuggestions.AddRange(created);
+            await _dbContext.SaveChangesAsync(cancellationToken);
+        }
+
+        return created;
+    }
+
+    private async Task<List<TrackGroupingCandidate>> ReadCandidatesAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var sources = ProviderCatalogPolicy.CurrentSources(_dbContext.ProviderCatalogItems.AsNoTracking(), now)
+            .Where(source => source.Track!.SongMemberships.Count == 1)
+            .SelectMany(source => source.Track!.SongMemberships, (source, membership) => new
+            {
+                TrackId = source.TrackId!.Value,
+                SongId = membership.SongId,
+                source.Track!.CreatedAt,
+                Source = source
+            });
+        var candidates = new List<TrackGroupingCandidate>();
+        GroupingSource? cursor = null;
+        GroupingSource? preferred = null;
+        while (true)
+        {
+            var page = sources;
+            if (cursor != null)
+            {
+                var trackId = cursor.TrackId;
+                var sourceId = cursor.Item.Id;
+                page = page.Where(row => row.TrackId.CompareTo(trackId) >= 0
+                    && (row.TrackId != trackId || row.Source.Id.CompareTo(sourceId) > 0));
+            }
+
+            var rows = await page.OrderBy(row => row.TrackId)
+                .ThenBy(row => row.Source.Id)
+                .Take(ReadBatchSize)
+                .Select(row => new GroupingSource(row.TrackId, row.SongId, row.CreatedAt, new ProviderCatalogItem
+                {
+                    Id = row.Source.Id,
+                    TrackId = row.TrackId,
+                    SourceType = row.Source.SourceType,
+                    ExternalId = row.Source.ExternalId,
+                    FactsJson = row.Source.FactsJson,
+                    VerificationMethod = row.Source.VerificationMethod,
+                    VerifiedAt = row.Source.VerifiedAt,
+                    RevalidateAfter = row.Source.RevalidateAfter,
+                    VisibilityState = row.Source.VisibilityState,
+                    Revision = row.Source.Revision,
+                    AssociationFactsRevision = row.Source.AssociationFactsRevision,
+                    AssociationState = row.Source.AssociationState
+                }))
+                .ToListAsync(cancellationToken);
+
+            foreach (var row in rows)
+            {
+                if (preferred != null && preferred.TrackId != row.TrackId)
+                {
+                    AddCandidate(preferred);
+                    preferred = null;
+                }
+
+                if (ProviderCatalogPolicy.IsVerified(row.Item, now)
+                    && (preferred == null || IsPreferredSource(row.Item, preferred.Item)))
+                {
+                    preferred = row;
+                }
+            }
+
+            if (rows.Count < ReadBatchSize)
+            {
+                break;
+            }
+
+            cursor = rows[^1];
+        }
+
+        if (preferred != null)
+        {
+            AddCandidate(preferred);
+        }
+
+        return candidates;
+
+        void AddCandidate(GroupingSource source)
+        {
+            var facts = ProviderCatalogPolicy.ReadFacts(source.Item, now);
+            if (TryDescribe(facts, out var description))
+            {
+                candidates.Add(new TrackGroupingCandidate(source.TrackId, source.SongId, source.CreatedAt, description));
+            }
+        }
+    }
+
+    private static bool IsPreferredSource(ProviderCatalogItem item, ProviderCatalogItem current)
+    {
+        // Match SharedSource's ordinal precedence even when a track spans two pages.
+        var byType = string.CompareOrdinal(item.SourceType, current.SourceType);
+        return byType < 0 || (byType == 0 && string.CompareOrdinal(item.ExternalId, current.ExternalId) < 0);
+    }
+
+    private static IEnumerable<(TrackGroupingCandidate Candidate, TrackGroupingCandidate Anchor)> FindProposals(
+        IEnumerable<IGrouping<TrackGroupingKey, TrackGroupingCandidate>> clusters,
+        IReadOnlyDictionary<Guid, SongGroupingState> songs)
+    {
+        foreach (var cluster in clusters)
+        {
+            var membersBySong = cluster.ToLookup(candidate => candidate.SourceSongId);
+            // A grouped Song is eligible only when all its members describe this same cluster.
+            var groupedSongs = membersBySong
+                .Where(members => songs.TryGetValue(members.Key, out var state)
+                    && state.TrackCount > 1 && state.TrackCount == members.Count())
+                .Select(members => members.Key)
+                .ToHashSet();
             var anchor = cluster
-                .Where(candidate =>
-                    validGroupedAnchorSongIds.Contains(candidate.SourceSongId)
-                    || IsGeneratedSingletonSong(
-                        candidate.SourceSongId,
-                        songTrackCounts,
-                        creditedSongIds))
-                .OrderBy(candidate =>
-                    validGroupedAnchorSongIds.Contains(candidate.SourceSongId) ? 0 : 1)
+                .Where(candidate => groupedSongs.Contains(candidate.SourceSongId) || IsSingleton(candidate))
+                .OrderBy(candidate => groupedSongs.Contains(candidate.SourceSongId) ? 0 : 1)
                 .ThenBy(candidate => HasVersionIdentity(candidate) ? 1 : 0)
-                .ThenBy(candidate => candidate.Track.CreatedAt)
-                .ThenBy(candidate => candidate.Track.Id)
+                .ThenBy(candidate => candidate.CreatedAt)
+                .ThenBy(candidate => candidate.TrackId)
                 .FirstOrDefault();
             if (anchor == null)
             {
                 continue;
             }
 
-            foreach (var candidate in cluster.Where(candidate =>
-                         candidate.Track.Id != anchor.Track.Id
-                         && IsGeneratedSingletonSong(
-                             candidate.SourceSongId,
-                             songTrackCounts,
-                             creditedSongIds)))
+            var targetMembers = membersBySong[anchor.SourceSongId];
+            foreach (var candidate in cluster)
             {
-                var targetMembers = cluster.Where(member =>
-                    member.SourceSongId == anchor.SourceSongId);
-                if (!targetMembers.All(member =>
-                        CanSuggest(candidate.Description, member.Description)
+                if (candidate.SourceSongId != anchor.SourceSongId
+                    && IsSingleton(candidate)
+                    && targetMembers.All(member => CanSuggest(candidate.Description, member.Description)
                         && HasDistinctVersionEvidence(candidate, member)))
                 {
-                    continue;
+                    yield return (candidate, anchor);
                 }
-
-                var sourceSongId = candidate.SourceSongId;
-                var targetSongId = anchor.SourceSongId;
-                if (sourceSongId == targetSongId
-                    || !knownKeys.Add((candidate.Track.Id, targetSongId)))
-                {
-                    continue;
-                }
-
-                var suggestion = new SongGroupingSuggestion
-                {
-                    Id = Guid.NewGuid(),
-                    CandidateTrackId = candidate.Track.Id,
-                    SourceSongId = sourceSongId,
-                    TargetSongId = targetSongId,
-                    AnchorTrackId = anchor.Track.Id,
-                    Kind = SongGroupingSuggestionKinds.SameComposition,
-                    Confidence = 0.9m,
-                    EvidenceJson = JsonSerializer.Serialize(new
-                    {
-                        reason = "Same base title and artist credits with distinct version evidence.",
-                        candidate = Evidence(candidate.Track, candidate.Description),
-                        anchor = Evidence(anchor.Track, anchor.Description)
-                    }),
-                    Status = SongGroupingSuggestionStatuses.Pending,
-                    CreatedAt = DateTimeOffset.UtcNow
-                };
-
-                created.Add(suggestion);
-                _dbContext.SongGroupingSuggestions.Add(suggestion);
             }
         }
 
-        if (created.Count > 0)
+        bool IsSingleton(TrackGroupingCandidate candidate) =>
+            songs.TryGetValue(candidate.SourceSongId, out var state) && state.TrackCount == 1 && !state.HasCredits;
+    }
+
+    private async Task<HashSet<(Guid CandidateTrackId, Guid TargetSongId)>> ReadExistingKeysAsync(
+        (TrackGroupingCandidate Candidate, TrackGroupingCandidate Anchor)[] proposals,
+        CancellationToken cancellationToken)
+    {
+        var parameter = Expression.Parameter(typeof(SongGroupingSuggestion));
+        Expression? predicate = null;
+        foreach (var group in proposals.GroupBy(proposal => proposal.Anchor.SourceSongId))
         {
-            await _dbContext.SaveChangesAsync(cancellationToken);
+            var targetId = group.Key;
+            var trackIds = group.Select(proposal => proposal.Candidate.TrackId).ToArray();
+            Expression<Func<SongGroupingSuggestion, bool>> matchesTarget = suggestion =>
+                suggestion.TargetSongId == targetId && trackIds.Contains(suggestion.CandidateTrackId);
+            var clause = ReplacingExpressionVisitor.Replace(matchesTarget.Parameters[0], parameter, matchesTarget.Body);
+            predicate = predicate == null ? clause : Expression.OrElse(predicate, clause);
         }
 
-        return created;
+        // Any status for an exact pair suppresses regeneration, including a rejected review.
+        var existing = await _dbContext.SongGroupingSuggestions
+            .Where(Expression.Lambda<Func<SongGroupingSuggestion, bool>>(predicate!, parameter))
+            .Select(suggestion => new { suggestion.CandidateTrackId, suggestion.TargetSongId })
+            .ToListAsync(cancellationToken);
+        return existing.Select(key => (key.CandidateTrackId, key.TargetSongId)).ToHashSet();
     }
 
     public async Task<SongGroupingSuggestion> ReviewAsync(
@@ -231,22 +325,11 @@ public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext
     }
 
     private static bool TryDescribe(
-        Track track,
+        ProviderCatalogFacts? facts,
         out TrackGroupingDescription description)
     {
         description = default!;
-        if (track.SongMemberships.Count != 1)
-        {
-            return false;
-        }
-
-        var facts = ProviderCatalogPolicy.SharedFacts(track, DateTimeOffset.UtcNow);
         if (facts is null || (facts.VersionFlags & UnsafeAutomaticGroupingFlags) != 0)
-        {
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(facts.Title))
         {
             return false;
         }
@@ -262,7 +345,10 @@ public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext
         }
 
         description = new TrackGroupingDescription(
-            parsed,
+            parsed.DisplayTitle,
+            parsed.DisplayArtist,
+            parsed.SearchTitle,
+            parsed.VersionMarkers,
             credits,
             TrackIdentityResolver.NormalizeIsrc(facts.Isrc),
             NormalizeStableId(facts.MusicBrainzRecordingId),
@@ -270,21 +356,13 @@ public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext
         return true;
     }
 
-    private static bool IsGeneratedSingletonSong(
-        Guid songId,
-        IReadOnlyDictionary<Guid, int> songTrackCounts,
-        IReadOnlySet<Guid> creditedSongIds) =>
-        songTrackCounts.TryGetValue(songId, out var count)
-        && count == 1
-        && !creditedSongIds.Contains(songId);
-
     private static bool CanSuggest(
         TrackGroupingDescription candidate,
         TrackGroupingDescription anchor)
     {
         if (!TrackTextNormalizer.AreEquivalentTitles(
-                candidate.Metadata.SearchTitle,
-                anchor.Metadata.SearchTitle)
+                candidate.SearchTitle,
+                anchor.SearchTitle)
             || !candidate.ArtistCredits.SequenceEqual(
                 anchor.ArtistCredits,
                 StringComparer.Ordinal))
@@ -319,18 +397,16 @@ public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext
                 StringComparer.Ordinal)
             || candidate.Description.VersionFlags != anchor.Description.VersionFlags);
 
-    private static object Evidence(
-        Track track,
-        TrackGroupingDescription description) => new
+    private static object Evidence(TrackGroupingCandidate candidate) => new
     {
-        trackId = track.Id,
-        title = description.Metadata.DisplayTitle,
-        artist = description.Metadata.DisplayArtist,
-        artistCredits = description.ArtistCredits,
-        isrc = description.Isrc,
-        musicBrainzRecordingId = description.MusicBrainzRecordingId,
-        versionMarkers = description.Metadata.VersionMarkers,
-        versionFlags = description.VersionFlags.ToString()
+        trackId = candidate.TrackId,
+        title = candidate.Description.DisplayTitle,
+        artist = candidate.Description.DisplayArtist,
+        artistCredits = candidate.Description.ArtistCredits,
+        isrc = candidate.Description.Isrc,
+        musicBrainzRecordingId = candidate.Description.MusicBrainzRecordingId,
+        versionMarkers = candidate.Description.VersionMarkers,
+        versionFlags = candidate.Description.VersionFlags.ToString()
     };
 
     private static string? NormalizeStableId(string? value) =>
@@ -342,23 +418,32 @@ public sealed class SongGroupingSuggestionService(ApplicationDbContext dbContext
         TrackGroupingCandidate candidate) =>
         new(
             TrackTextNormalizer.Normalize(
-                candidate.Description.Metadata.SearchTitle),
+                candidate.Description.SearchTitle),
             string.Join('\u001F', candidate.Description.ArtistCredits));
 
+    private sealed record GroupingSource(
+        Guid TrackId,
+        Guid SongId,
+        DateTimeOffset CreatedAt,
+        ProviderCatalogItem Item);
+
+    private sealed record SongGroupingState(Guid SongId, int TrackCount, bool HasCredits);
+
     private sealed record TrackGroupingDescription(
-        ParsedTrackMetadata Metadata,
+        string DisplayTitle,
+        string? DisplayArtist,
+        string SearchTitle,
+        IReadOnlyList<string> VersionMarkers,
         IReadOnlyList<string> ArtistCredits,
         string? Isrc,
         string? MusicBrainzRecordingId,
-        TrackVersionFlags VersionFlags)
-    {
-        public IReadOnlyList<string> VersionMarkers => Metadata.VersionMarkers;
-    }
+        TrackVersionFlags VersionFlags);
 
     private sealed record TrackGroupingCandidate(
-        Track Track,
-        TrackGroupingDescription Description,
-        Guid SourceSongId);
+        Guid TrackId,
+        Guid SourceSongId,
+        DateTimeOffset CreatedAt,
+        TrackGroupingDescription Description);
 
     private sealed record TrackGroupingKey(
         string Title,

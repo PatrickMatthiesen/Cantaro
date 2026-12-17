@@ -126,6 +126,29 @@ public class MediaLibraryQueryServiceTests
         Assert.Equal("Alpha", item.CanonicalTitle);
     }
 
+    [PostgresFact]
+    public async Task GetLibraryAsync_AggregatesCanonicalDubAndSubtitleAvailability()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var user = TestUserFactory.Create(319, "release-availability@example.test");
+        user.Settings = new UserSettings { PreferredMediaReleaseTrack = "dub:en-US" };
+        var dubbed = MakeTitle("Dub available");
+        var subtitlesOnly = MakeTitle("Subtitles only");
+        db.AddRange(user, dubbed, subtitlesOnly, MakeEntry(user.Id, dubbed, 0), MakeEntry(user.Id, subtitlesOnly, 0));
+        db.MediaEpisodes.AddRange(
+            new MediaEpisode { MediaTitleId = dubbed.Id, EpisodeNumber = 2, AvailableAudioLanguageCodes = ["EN-us"] },
+            new MediaEpisode { MediaTitleId = dubbed.Id, EpisodeNumber = 9, AvailableSubtitleLanguageCodes = ["en-US"] },
+            new MediaEpisode { MediaTitleId = subtitlesOnly.Id, EpisodeNumber = 3, AvailableSubtitleLanguageCodes = ["en-us"] },
+            new MediaEpisode { MediaTitleId = subtitlesOnly.Id, EpisodeNumber = 10, AvailableAudioLanguageCodes = ["ja"] });
+        await db.SaveChangesAsync();
+
+        var page = await new MediaLibraryQueryService(db).GetLibraryAsync(user.Id, new(), default);
+
+        Assert.Equal(2, Assert.Single(page.Items, item => item.MediaTitleId == dubbed.Id).AvailableReleasedCount);
+        Assert.Equal(3, Assert.Single(page.Items, item => item.MediaTitleId == subtitlesOnly.Id).AvailableReleasedCount);
+    }
+
     [Fact]
     public async Task GetLibraryAsync_FiltersCollectionsWithoutMixingNovelsAndManga()
     {

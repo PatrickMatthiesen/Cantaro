@@ -11,6 +11,26 @@ namespace Cantaro.Api.Tests;
 public sealed class AioStreamsAnimeEnricherTests
 {
     [Fact]
+    public async Task ConcurrentColdLookupsShareARequestWhenOneWaiterCancels()
+    {
+        using var handler = new BlockingHandler();
+        var enricher = CreateEnricher(handler);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var first = enricher.LookupKitsuAsync(6448, timeout.Token);
+        await handler.Entered.Task.WaitAsync(timeout.Token);
+        var waiting = enricher.LookupKitsuAsync(6448, cancelled.Token);
+        var survivor = enricher.LookupKitsuAsync(6448, timeout.Token);
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+
+        handler.Release.TrySetResult();
+        var results = await Task.WhenAll(first, survivor);
+        Assert.All(results, result => Assert.Equal(6448, result.Entry?.Mappings?.KitsuId));
+        Assert.Equal(1, handler.CallCount);
+    }
+
+    [Fact]
     public async Task EnrichAsync_AddsIndependentKitsuAndMappedImdbTargets()
     {
         var handler = new QueueHandler(Response("""
@@ -326,6 +346,22 @@ public sealed class AioStreamsAnimeEnricherTests
         {
             RequestUris.Add(request.RequestUri!);
             return Task.FromResult(_responses.Dequeue());
+        }
+    }
+
+    private sealed class BlockingHandler : HttpMessageHandler
+    {
+        private int _callCount;
+        public int CallCount => Volatile.Read(ref _callCount);
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _callCount);
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(cancellationToken);
+            return Response("""{"success":true,"data":{"mappings":{"kitsuId":6448}}}""");
         }
     }
 

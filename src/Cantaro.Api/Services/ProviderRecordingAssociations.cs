@@ -12,6 +12,53 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
 {
     private DateTimeOffset Now => (clock ?? TimeProvider.System).GetUtcNow();
 
+    private readonly Dictionary<Guid, TrackObservation?> _supportingObservations = [];
+    private readonly Dictionary<Guid, TrackResolutionCandidate?> _acceptedCandidates = [];
+    private readonly Dictionary<Guid, ProviderCatalogItem?> _catalogEvidence = [];
+    private int? _evidenceOwner;
+
+    internal async Task LoadReuseEvidenceAsync(IEnumerable<TrackObservation> observations, int ownerId, CancellationToken ct)
+    {
+        if (_evidenceOwner != ownerId)
+        {
+            _supportingObservations.Clear();
+            _acceptedCandidates.Clear();
+            _catalogEvidence.Clear();
+            _evidenceOwner = ownerId;
+        }
+        var frontier = observations.Where(item => item.OwnerUserId == ownerId && item.TrackId is not null).ToArray();
+        var catalogIds = new HashSet<Guid>();
+        var candidateIds = new HashSet<Guid>();
+        while (frontier.Length > 0)
+        {
+            var provenance = frontier.Select(ObservationInput.ReadMatchProvenance).OfType<ObservationMatchProvenance>().ToArray();
+            catalogIds.UnionWith(provenance.Select(item => item.CatalogItemId).OfType<Guid>());
+            candidateIds.UnionWith(frontier.Select(item => item.AcceptedCandidateId).OfType<Guid>());
+            var ids = provenance.Select(item => item.ObservationId).OfType<Guid>().Distinct()
+                .Where(id => !_supportingObservations.ContainsKey(id)).ToArray();
+            if (ids.Length == 0) break;
+            frontier = await db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem)
+                .Where(item => item.OwnerUserId == ownerId && ids.Contains(item.Id)).ToArrayAsync(ct);
+            foreach (var id in ids) _supportingObservations.Add(id, null);
+            foreach (var observation in frontier) _supportingObservations[observation.Id] = observation;
+        }
+        var acceptedIds = candidateIds.Where(id => !_acceptedCandidates.ContainsKey(id)).ToArray();
+        if (acceptedIds.Length > 0)
+        {
+            var candidates = await db.TrackResolutionCandidates.AsNoTracking().Include(item => item.ProviderCatalogItem)
+                .Where(item => acceptedIds.Contains(item.Id) && item.TrackObservation!.OwnerUserId == ownerId).ToArrayAsync(ct);
+            foreach (var id in acceptedIds) _acceptedCandidates.Add(id, null);
+            foreach (var candidate in candidates) _acceptedCandidates[candidate.Id] = candidate;
+        }
+        var providerIds = catalogIds.Where(id => !_catalogEvidence.ContainsKey(id)).ToArray();
+        if (providerIds.Length > 0)
+        {
+            var sources = await db.ProviderCatalogItems.AsNoTracking().Where(item => providerIds.Contains(item.Id)).ToArrayAsync(ct);
+            foreach (var id in providerIds) _catalogEvidence.Add(id, null);
+            foreach (var source in sources) _catalogEvidence[source.Id] = source;
+        }
+    }
+
     public async Task<bool> CanReuseObservationResultAsync(TrackObservation observation, int ownerUserId,
         CancellationToken ct)
         => await CanReuseObservationResultAsync(observation, ownerUserId, [], ct);
@@ -43,9 +90,10 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
 
         if (provenance is not null ? provenance.Kind != ObservationMatchKind.Candidate : source?.TrackId is not null)
             return false;
-        var candidate = await db.TrackResolutionCandidates.AsNoTracking().Include(row => row.ProviderCatalogItem)
-            .SingleOrDefaultAsync(row => row.Id == acceptedId && row.TrackObservationId == observation.Id, ct);
-        if (candidate is not { IsAccepted: true }
+        if (_evidenceOwner != ownerUserId || !_acceptedCandidates.TryGetValue(acceptedId, out var candidate))
+            candidate = await db.TrackResolutionCandidates.AsNoTracking().Include(row => row.ProviderCatalogItem)
+                .SingleOrDefaultAsync(row => row.Id == acceptedId && row.TrackObservationId == observation.Id, ct);
+        if (candidate is not { IsAccepted: true } || candidate.TrackObservationId != observation.Id
             || TrackMatchCandidateInput.Read(candidate, now) is not { } candidateInput
             || !Matches(input, candidateInput)) return false;
 
@@ -72,15 +120,17 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
         var now = Now;
         if (provenance.CatalogItemId is { } catalogId)
         {
-            var item = await db.ProviderCatalogItems.AsNoTracking().SingleOrDefaultAsync(row => row.Id == catalogId, ct);
+            if (_evidenceOwner != ownerUserId || !_catalogEvidence.TryGetValue(catalogId, out var item))
+                item = await db.ProviderCatalogItems.AsNoTracking().SingleOrDefaultAsync(row => row.Id == catalogId, ct);
             return ProviderCatalogPolicy.IsVerified(item, now) && item!.TrackId == trackId
                 && ProviderCatalogPolicy.ReadFacts(item, now) is { } facts
                 && (item.SourceType == input.SourceType && item.ExternalId == input.ExternalId
                     || Matches(input, ProviderCatalogPolicy.Candidate(item, facts)));
         }
         if (provenance.ObservationId is not { } observationId) return false;
-        var supporting = await db.TrackObservations.AsNoTracking().Include(row => row.ProviderCatalogItem)
-            .SingleOrDefaultAsync(row => row.Id == observationId && row.OwnerUserId == ownerUserId, ct);
+        if (_evidenceOwner != ownerUserId || !_supportingObservations.TryGetValue(observationId, out var supporting))
+            supporting = await db.TrackObservations.AsNoTracking().Include(row => row.ProviderCatalogItem)
+                .SingleOrDefaultAsync(row => row.Id == observationId && row.OwnerUserId == ownerUserId, ct);
         return supporting?.TrackId == trackId
             && ObservationInput.Read(supporting, ownerUserId, now) is { } supportInput
             && (supportInput.SourceType == input.SourceType && supportInput.ExternalId == input.ExternalId
@@ -129,8 +179,23 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
         ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Invalidated));
     }
 
-    public async Task<bool> RefreshObservationResultAsync(TrackObservation observation,
+    public Task<bool> RefreshObservationResultAsync(TrackObservation observation,
         PlaylistCanonicalReconciliationService reconciler, CancellationToken ct)
+        => RefreshObservationResultCoreAsync(observation,
+            (id, trackId) => reconciler.ReconcileObservationAsync(id, trackId, ct), null, ct);
+
+    internal Task<bool> RefreshObservationResultAsync(TrackObservation observation, CancellationToken ct,
+        Action<Guid, Guid?> reconcile, ProviderCatalogItem? privateSource, bool queued)
+        => RefreshObservationResultCoreAsync(observation, (id, trackId) =>
+        {
+            reconcile(id, trackId);
+            return Task.CompletedTask;
+        }, new RefreshEvidence(privateSource, queued), ct);
+
+    private sealed record RefreshEvidence(ProviderCatalogItem? PrivateSource, bool Queued);
+
+    private async Task<bool> RefreshObservationResultCoreAsync(TrackObservation observation,
+        Func<Guid, Guid?, Task> reconcile, RefreshEvidence? evidence, CancellationToken ct)
     {
         if (observation.MatchStatus == TrackMatchingStatuses.NotMusic || ObservationInput.HasReviewedResult(observation))
             return false;
@@ -138,25 +203,27 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
 
         var source = observation.InputKind == ObservationInputKind.Public ? observation.ProviderCatalogItem : null;
         if (source is not null && !ProviderCatalogPolicy.IsVerified(source, Now)
-            && await RevalidateExactAsync(source, ct) is null)
+            && (source is not { AssociationState: RecordingAssociationState.Verified, AssociationEvidenceJson: not null }
+                || await RevalidateExactAsync(source, ct) is null))
             source = null;
         if (source is null && observation.InputKind == ObservationInputKind.Private)
-            source = await FindUsableAsync(observation.SourceType, observation.ExternalId, ct);
+            source = evidence is null ? await FindUsableAsync(observation.SourceType, observation.ExternalId, ct)
+                : ProviderCatalogPolicy.IsVerified(evidence.PrivateSource, Now) ? evidence.PrivateSource : null;
         if (source is not null)
         {
             SetExactResult(observation, source);
-            await reconciler.ReconcileObservationAsync(observation.Id, observation.TrackId, ct);
+            await reconcile(observation.Id, observation.TrackId);
             return false;
         }
 
         if (observation.TrackId is not null || observation.MatchStatus == TrackMatchingStatuses.Matched)
         {
             InvalidateResult(observation);
-            await reconciler.ReconcileObservationAsync(observation.Id, null, ct);
+            await reconcile(observation.Id, null);
             return true;
         }
         return observation.MatchStatus == TrackMatchingStatuses.Pending && observation.LastMatchAttemptedAt is null
-            && !await db.TrackMatchQueueItems.AnyAsync(row => row.TrackObservationId == observation.Id, ct);
+            && !(evidence?.Queued ?? await db.TrackMatchQueueItems.AnyAsync(row => row.TrackObservationId == observation.Id, ct));
     }
 
     public async Task<ProviderCatalogItem?> LoadCandidateAsync(TrackMatchSearchCandidate candidate, CancellationToken ct)

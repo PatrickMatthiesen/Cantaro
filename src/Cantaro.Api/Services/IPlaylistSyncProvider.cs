@@ -31,6 +31,9 @@ public interface IPlaylistSyncProvider
         PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
     Task<string?> ResolveAsync(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken);
+    Task<string?> ResolveConfirmedAsync(
+        PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+        => ResolveAsync(account, entry, cancellationToken);
     Task RenameAsync(
         PlatformAccountContext account, string playlistId, string name, CancellationToken cancellationToken);
     Task RenameAsync(

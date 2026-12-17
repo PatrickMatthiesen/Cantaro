@@ -69,25 +69,27 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
-        PrepareChanges();
-        var changedTitles = GetTitlesWithAliasChanges();
-        DetachTrackedTitleAliasProjections(changedTitles);
-        var existingTitleIds = GetExistingTitleIds(changedTitles);
-        if (existingTitleIds.Length > 0)
-        {
-            MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId)).Load();
-            MediaTitleAliasWords.AsTracking().Where(word => existingTitleIds.Contains(word.MediaTitleId)).Load();
-        }
-        UpdateTitleAliases(changedTitles);
         try
         {
-            var count = base.SaveChanges(acceptAllChangesOnSuccess);
-            ArtistReconciliationRetry.Clear();
-            return count;
+            PrepareChanges();
+            var changedTitles = GetTitlesWithAliasChanges();
+            DetachTrackedTitleAliasProjections(changedTitles);
+            var existingTitleIds = GetExistingTitleIds(changedTitles);
+            if (existingTitleIds.Length > 0)
+            {
+                MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId)).Load();
+                MediaTitleAliasWords.AsTracking().Where(word => existingTitleIds.Contains(word.MediaTitleId)).Load();
+            }
+            UpdateTitleAliases(changedTitles);
+            return base.SaveChanges(acceptAllChangesOnSuccess);
         }
         catch (DbUpdateException exception) when (IsAliasWordConcurrencyConflict(exception))
         {
             throw new DbUpdateConcurrencyException("A concurrent update changed the media title word index.", exception);
+        }
+        finally
+        {
+            ArtistReconciliationRetry.Clear();
         }
     }
 
@@ -96,34 +98,39 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
 
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            PrepareChanges();
-            var changedTitles = GetTitlesWithAliasChanges();
-            DetachTrackedTitleAliasProjections(changedTitles);
-            var existingTitleIds = GetExistingTitleIds(changedTitles);
-            if (existingTitleIds.Length > 0)
+            for (var attempt = 0; ; attempt++)
             {
-                await MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId))
-                    .LoadAsync(cancellationToken);
-                await MediaTitleAliasWords.AsTracking().Where(word => existingTitleIds.Contains(word.MediaTitleId))
-                    .LoadAsync(cancellationToken);
+                PrepareChanges();
+                var changedTitles = GetTitlesWithAliasChanges();
+                DetachTrackedTitleAliasProjections(changedTitles);
+                var existingTitleIds = GetExistingTitleIds(changedTitles);
+                if (existingTitleIds.Length > 0)
+                {
+                    await MediaTitleAliases.AsTracking().Where(alias => existingTitleIds.Contains(alias.MediaTitleId))
+                        .LoadAsync(cancellationToken);
+                    await MediaTitleAliasWords.AsTracking().Where(word => existingTitleIds.Contains(word.MediaTitleId))
+                        .LoadAsync(cancellationToken);
+                }
+                UpdateTitleAliases(changedTitles);
+                try
+                {
+                    return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+                }
+                catch (DbUpdateException exception) when (attempt < 2 && ArtistReconciliationRetry.CanRetry(exception))
+                {
+                    await ArtistReconciliationRetry.ReplayAsync(cancellationToken);
+                }
+                catch (DbUpdateException exception) when (IsAliasWordConcurrencyConflict(exception))
+                {
+                    throw new DbUpdateConcurrencyException("A concurrent update changed the media title word index.", exception);
+                }
             }
-            UpdateTitleAliases(changedTitles);
-            try
-            {
-                var count = await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
-                ArtistReconciliationRetry.Clear();
-                return count;
-            }
-            catch (DbUpdateException exception) when (attempt < 2 && ArtistReconciliationRetry.CanRetry(exception))
-            {
-                await ArtistReconciliationRetry.ReplayAsync(cancellationToken);
-            }
-            catch (DbUpdateException exception) when (IsAliasWordConcurrencyConflict(exception))
-            {
-                throw new DbUpdateConcurrencyException("A concurrent update changed the media title word index.", exception);
-            }
+        }
+        finally
+        {
+            ArtistReconciliationRetry.Clear();
         }
     }
 
@@ -871,6 +878,7 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
                 .IsUnique();
 
             entity.HasIndex(e => new { e.UserId, e.Status });
+            entity.HasIndex(e => new { e.UserId, e.UpdatedAt, e.Id });
 
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
@@ -1090,7 +1098,13 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     {
         foreach (var entry in ChangeTracker.Entries<ProviderCatalogItem>())
         {
-            if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
+            // A legacy row can have facts but no search projections until EF saves it.
+            if (entry.State != EntityState.Added
+                && (entry.State != EntityState.Modified
+                    || (entry.Entity.NormalizedTitle is not null && !entry.Property(item => item.FactsJson).IsModified)))
+            {
+                continue;
+            }
             var normalized = ProviderCatalogNormalizedFacts.FromJson(entry.Entity.FactsJson);
             entry.Entity.NormalizedTitle = normalized.Title;
             entry.Entity.NormalizedArtist = normalized.Artist;

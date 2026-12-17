@@ -17,18 +17,6 @@ namespace Cantaro.Api.Tests;
 
 public class MediaProviderOperationProcessorTests
 {
-    [Theory]
-    [InlineData("complete")]
-    [InlineData("retry")]
-    [InlineData("fail")]
-    [InlineData("cancel")]
-    [InlineData("before-dispatch")]
-    public async Task ReclaimedSqliteLease_FencesOriginalWorker(string staleOutcome)
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertReclaimedLeaseAsync(db, staleOutcome);
-    }
-
     [PostgresTheory]
     [InlineData("complete")]
     [InlineData("retry")]
@@ -189,15 +177,6 @@ public class MediaProviderOperationProcessorTests
         }
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task CancelledSqliteLease_ReleasesBinding(bool duringLoad)
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertCancelledLeaseAsync(db, duringLoad);
-    }
-
     [PostgresTheory]
     [InlineData(true)]
     [InlineData(false)]
@@ -314,6 +293,29 @@ public class MediaProviderOperationProcessorTests
     }
 
     [PostgresFact]
+    public async Task BindingAcknowledgementTakesTheSharedMappingLock()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (entry, binding) = await SeedMediaEntryAsync(db, 423, "parallel-ack@example.test");
+        var provider = new FakeMediaProvider("anilist");
+        var processor = CreateProcessor(db, provider);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var operation = await processor.EnqueueStatusUpdateAsync(entry.UserId, binding,
+            new MediaStatusUpdateRequest { ProviderMediaId = "140960", Status = entry.Status }, timeout.Token);
+
+        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
+        var commands = new List<string>();
+        await using var worker = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
+            .LogTo(commands.Add, [RelationalEventId.CommandExecuted]).Options);
+        var result = await CreateProcessor(worker, provider).ProcessOperationAsync(operation.Id, timeout.Token);
+        Assert.Equal(MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
+        Assert.False(await db.MediaProviderOperations.AnyAsync(row => row.Id == operation.Id, timeout.Token));
+        var mappingLock = Assert.Single(commands, command => command.Contains("2174315046981611"));
+        Assert.Contains("pg_advisory_xact_lock_shared", mappingLock);
+    }
+
+    [PostgresFact]
     public async Task Dispatch_FindsLegacySimklAliasOnPostgres()
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
@@ -335,17 +337,6 @@ public class MediaProviderOperationProcessorTests
         Assert.Equal(ambiguous ? MediaProviderOperationExecutionOutcome.Failed : MediaProviderOperationExecutionOutcome.Succeeded, result.Outcome);
         Assert.Equal(ambiguous ? 0 : 1, provider.WriteCallCount);
         if (ambiguous) Assert.Equal(MediaProviderIdentitySafety.IdentityConflictReason, result.LastError);
-    }
-
-    [Theory]
-    [InlineData("external-account")]
-    [InlineData("account-row")]
-    [InlineData("detached")]
-    [InlineData("title")]
-    public async Task Dispatch_RejectsChangedSqliteBindingIdentity(string change)
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertDispatchRejectsChangedBindingAsync(db, change);
     }
 
     [PostgresTheory]
@@ -767,13 +758,6 @@ public class MediaProviderOperationProcessorTests
         Assert.Empty(await dbContext.MediaProviderOperations.ToListAsync());
     }
 
-    [Fact]
-    public async Task ProcessDueOperationsAsync_ReloadsLocalStatusBetweenSqliteOperations()
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertBatchReloadsLocalStatusAsync(db);
-    }
-
     [PostgresFact]
     public async Task ProcessDueOperationsAsync_ReloadsLocalStatusBetweenPostgresOperations()
     {
@@ -908,13 +892,6 @@ public class MediaProviderOperationProcessorTests
         Assert.NotNull(persistedBinding.LastRemoteUpdateAt);
         Assert.NotNull(request.LastKnownRemoteUpdateAt);
         Assert.True(persistedBinding.LastRemoteUpdateAt.Value > request.LastKnownRemoteUpdateAt.Value);
-    }
-
-    [Fact]
-    public async Task SyncLibraryState_RechecksLocalEditAtDispatchOnSqlite()
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertSyncSkipsLocalEditAtDispatchAsync(db);
     }
 
     [PostgresFact]
@@ -1335,15 +1312,6 @@ public class MediaProviderOperationProcessorTests
         Assert.Empty(dbContext.MediaProviderOperations);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DispatchSkipsNewerRemoteVersionOnSqlite(bool startsWithoutRemoteTimestamp)
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertDispatchSkipsNewerRemoteVersionAsync(db, startsWithoutRemoteTimestamp);
-    }
-
     [PostgresTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1405,27 +1373,12 @@ public class MediaProviderOperationProcessorTests
         await AssertOrderedProgressAsync(observationsDb, options, externalRemoteUpdate, startsWithoutRemoteTimestamp);
     }
 
-    [Fact]
-    public async Task LegacyAutoProgressAcknowledgementPreservesNewerSqliteObservation()
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
-        await AssertOrderedProgressAsync(db, options, externalRemoteUpdate: false, startsWithoutRemoteTimestamp: false, legacy: true);
-    }
-
     [PostgresFact]
     public async Task LegacyAutoProgressAcknowledgementPreservesNewerPostgresObservation()
     {
         await using var schema = await PostgresTestSchema.CreateAsync();
         var options = (DbContextOptions<ApplicationDbContext>)schema.Db.GetService<IDbContextOptions>();
         await AssertOrderedProgressAsync(schema.Db, options, externalRemoteUpdate: false, startsWithoutRemoteTimestamp: false, legacy: true);
-    }
-
-    [Fact]
-    public async Task LegacyAutoProgressAcknowledgementPreservesQueuedSqliteReset()
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertLegacyAcknowledgementPreservesResetAsync(db);
     }
 
     [PostgresFact]
@@ -1512,18 +1465,6 @@ public class MediaProviderOperationProcessorTests
         await AssertOrderedProgressAsync(schema.Db, options, externalRemoteUpdate: false, startsWithoutRemoteTimestamp);
     }
 
-    [Theory]
-    [InlineData(MediaProviderOperationTypes.UpdateScore, false)]
-    [InlineData(MediaProviderOperationTypes.UpdateStatus, false)]
-    [InlineData(MediaProviderOperationTypes.UpdateScore, true)]
-    public async Task InFlightMutationAcknowledgementPreservesQueuedSqliteProgress(string mutation, bool externalRemoteUpdate)
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        var options = (DbContextOptions<ApplicationDbContext>)db.GetService<IDbContextOptions>();
-        await AssertOrderedProgressAsync(db, options, externalRemoteUpdate, startsWithoutRemoteTimestamp: false,
-            firstMutation: mutation);
-    }
-
     [PostgresTheory]
     [InlineData(MediaProviderOperationTypes.UpdateScore, false)]
     [InlineData(MediaProviderOperationTypes.UpdateStatus, false)]
@@ -1534,15 +1475,6 @@ public class MediaProviderOperationProcessorTests
         var options = (DbContextOptions<ApplicationDbContext>)schema.Db.GetService<IDbContextOptions>();
         await AssertOrderedProgressAsync(schema.Db, options, externalRemoteUpdate, startsWithoutRemoteTimestamp: false,
             firstMutation: mutation);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LaterScoreAcknowledgementPreservesRetryingSqliteProgress(bool externalRemoteUpdate)
-    {
-        await using var db = await OpenLeaseTestSqliteAsync();
-        await AssertRetryingProgressAfterScoreAsync(db, externalRemoteUpdate);
     }
 
     [PostgresTheory]

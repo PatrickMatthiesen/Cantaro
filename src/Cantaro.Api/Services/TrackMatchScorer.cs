@@ -8,23 +8,19 @@ internal static class TrackMatchScorer
         ObservationInput observation,
         TrackMatchSearchCandidate candidate,
         TrackMatchingOptions options)
-        => TrackObservationParser.ParseSearchHypotheses(observation)
-            .Select(parsed => Score(observation, candidate, options, parsed))
+        => Score(observation, candidate, options,
+            TrackObservationParser.ParseSearchHypotheses(observation), ParseCandidate(candidate));
+
+    internal static TrackMatchScoredCandidate Score(
+        ObservationInput observation, TrackMatchSearchCandidate candidate, TrackMatchingOptions options,
+        IReadOnlyList<ParsedTrackMetadata> observationHypotheses, IReadOnlyList<ParsedTrackMetadata> candidateHypotheses)
+        => observationHypotheses.SelectMany(parsedObservation => candidateHypotheses
+                .Select(parsedCandidate => Score(observation, candidate, options, parsedObservation, parsedCandidate)))
             .OrderByDescending(result => result.IsAutoMatchEligible)
             .ThenByDescending(result => result.Score)
             .First();
 
-    private static TrackMatchScoredCandidate Score(
-        ObservationInput observation,
-        TrackMatchSearchCandidate candidate,
-        TrackMatchingOptions options,
-        ParsedTrackMetadata parsedObservation)
-        => ParseCandidate(candidate)
-            .Select(parsedCandidate => Score(observation, candidate, options, parsedObservation, parsedCandidate))
-            .OrderByDescending(result => result.IsAutoMatchEligible)
-            .ThenByDescending(result => result.Score).First();
-
-    private static IReadOnlyList<ParsedTrackMetadata> ParseCandidate(TrackMatchSearchCandidate candidate)
+    internal static IReadOnlyList<ParsedTrackMetadata> ParseCandidate(TrackMatchSearchCandidate candidate)
     {
         if (candidate.CandidateSource != "youtube")
             return [TrackMetadataParser.Parse(candidate.Title, candidate.Artist, parseArtistFromTitle: false)];

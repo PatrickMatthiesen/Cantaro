@@ -96,28 +96,26 @@ public class SyncController : ControllerBase
             var userId = await GetCurrentUserIdAsync();
 
             // Get all synced playlists for this user
-            var mappings = await _dbContext.ServicePlaylistMappings
-                .Include(m => m.Playlist)
+            var playlistInfos = await _dbContext.ServicePlaylistMappings
+                .AsNoTracking()
                 .Where(m => m.Playlist!.UserId == userId && m.State != "unlinked"
                     && !m.ServicePlaylistId.StartsWith("pending:"))
                 .OrderByDescending(m => m.LastSyncedAt)
+                .Select(m => new PlaylistSyncInfo
+                {
+                    PlaylistId = m.PlaylistId.ToString(),
+                    Name = m.Playlist!.Name,
+                    Service = m.Service,
+                    ServicePlaylistId = m.ServicePlaylistId,
+                    LastSyncedAt = m.LastSyncedAt,
+                    LastSyncStatus = m.LastSyncStatus,
+                    SyncMode = m.SyncMode
+                })
                 .ToListAsync(cancellationToken);
 
-            var playlistInfos = mappings.Select(m => new PlaylistSyncInfo
-            {
-                PlaylistId = m.PlaylistId.ToString(),
-                Name = m.Playlist?.Name ?? "Unknown",
-                Service = m.Service,
-                ServicePlaylistId = m.ServicePlaylistId,
-                LastSyncedAt = m.LastSyncedAt,
-                LastSyncStatus = m.LastSyncStatus,
-                SyncMode = m.SyncMode
-            }).ToList();
-
-            // Calculate overall status
-            var lastSync = mappings.MaxBy(m => m.LastSyncedAt)?.LastSyncedAt;
+            var lastSync = playlistInfos.Max(item => item.LastSyncedAt);
             var now = DateTimeOffset.UtcNow;
-            var resolvedService = ResolveServiceForStatus(service, mappings.Select(m => m.Service));
+            var resolvedService = ResolveServiceForStatus(service, playlistInfos.Select(item => item.Service));
             var throttleStatus = resolvedService is null
                 ? new MusicSyncThrottleStatus(
                     0,

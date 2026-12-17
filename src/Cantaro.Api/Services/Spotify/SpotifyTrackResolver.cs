@@ -23,7 +23,8 @@ public sealed class SpotifyTrackResolver
         => (await ResolveWithEvidenceAsync(snapshot, now, cancellationToken, ownerUserId)).Track;
 
     internal async Task<(Track Track, TrackIdentityMatch? Identity)> ResolveWithEvidenceAsync(
-        SpotifyTrackSnapshot snapshot, DateTimeOffset now, CancellationToken cancellationToken, int? ownerUserId)
+        SpotifyTrackSnapshot snapshot, DateTimeOffset now, CancellationToken cancellationToken, int? ownerUserId,
+        TrackIdentityResolver.OwnerObservationBatch? batch = null)
     {
         var associations = new ProviderRecordingAssociations(_dbContext);
         var verified = await associations.FindUsableAsync(SpotifyService.ServiceName, snapshot.Id, cancellationToken);
@@ -48,7 +49,7 @@ public sealed class SpotifyTrackResolver
             facts is null ? snapshot.Isrc : facts.Isrc,
             MusicBrainzRecordingId: facts?.MusicBrainzRecordingId,
             ArtistCredits: facts is null ? snapshot.ArtistNames : facts.ArtistCredits.Select(credit => credit.Name).ToArray(),
-            OwnerUserId: ownerUserId), cancellationToken);
+            OwnerUserId: ownerUserId), cancellationToken, batch);
         var track = existing?.Track;
         if (track is null)
         {
@@ -76,7 +77,7 @@ public sealed class SpotifyTrackResolver
         new(track, TrackIdentityMatchKind.ExactSource, "Matched a current verified public provider association.", item);
 
     private async Task<Track> LoadTrackAsync(Guid id, CancellationToken ct) =>
-        _dbContext.Tracks.Local.FirstOrDefault(track => track.Id == id)
+        _dbContext.Tracks.Local.FindEntry(id)?.Entity
         ?? await _dbContext.Tracks.Include(track => track.ProviderItems)
             .Include(track => track.ArtistCredits).SingleAsync(track => track.Id == id, ct);
 }

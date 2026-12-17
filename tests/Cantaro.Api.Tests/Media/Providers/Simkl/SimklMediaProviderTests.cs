@@ -6,7 +6,6 @@ using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -15,7 +14,7 @@ namespace Cantaro.Api.Tests;
 
 public sealed class SimklMediaProviderTests
 {
-    [Fact]
+    [PostgresFact]
     public async Task AccountActivityDoesNotChangeAnUnrelatedItemsRemoteTimestamp()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -33,7 +32,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(DateTimeOffset.Parse("2021-01-01T00:00:00Z"), movie.LastRemoteUpdateAt);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UnversionedSnapshotIsRebuiltEvenWhenActivityCursorIsUnchanged()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -69,7 +68,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal("/sync/activities", fixture.Handler.Paths.Last());
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task FreshSyncReadRecoversFromSameTimestampHistoryConflictWithoutUpdatingSnapshot()
     {
         var episode = 1;
@@ -104,6 +103,7 @@ public sealed class SimklMediaProviderTests
             () => fixture.Provider.SyncLibraryStateAsync(1, request, default));
         Assert.Equal("platform_sync_conflict", conflict.Code);
         Assert.Equal(["/sync/all-items/anime"], fixture.Handler.Paths.Skip(callsBeforeConflict));
+        Assert.Contains("date_from=", fixture.Handler.Uris[callsBeforeConflict].Query);
 
         var callsBeforePreview = fixture.Handler.Paths.Count;
         var fresh = Assert.Single((await fixture.Provider.ReadLibraryForSyncAsync(1, default)).Items);
@@ -127,7 +127,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(original.UpdatedAt, persisted.UpdatedAt);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ImportUsesActivitiesAndMergesDeltaWithoutLosingOtherTitles()
     {
         var revision = 1;
@@ -185,7 +185,40 @@ public sealed class SimklMediaProviderTests
         Assert.Contains(fixture.Handler.Uris, x => x.AbsolutePath == "/sync/all-items" && x.Query.Contains("simkl_ids_only"));
     }
 
-    [Fact]
+    [PostgresFact]
+    public async Task FreshReadsReuseKnownCatalogsAndRefreshUnknownEpisodes()
+    {
+        using var cache = new SimklEpisodeCatalogCache();
+        var firstShowWatched = 1;
+        await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/sync/all-items/shows" => Json($$$"""
+                {"shows":[
+                  {"status":"watching","watched_episodes_count":{{{firstShowWatched}}},"show":{"title":"First","ids":{"simkl":123}},
+                   "seasons":[{"number":1,"episodes":[{"number":1}{{{(firstShowWatched == 2 ? ",{\"number\":2}" : "")}}}]}]},
+                  {"status":"watching","watched_episodes_count":1,"show":{"title":"Second","ids":{"simkl":456}},
+                   "seasons":[{"number":1,"episodes":[{"number":1}]}]}
+                ]}
+                """),
+            "/sync/all-items/movies" or "/sync/all-items/anime" => Json("{}"),
+            "/tv/episodes/123" when firstShowWatched == 2 => Json("""[{"season":1,"episode":1},{"season":1,"episode":2}]"""),
+            "/tv/episodes/123" or "/tv/episodes/456" => Json("""[{"season":1,"episode":1}]"""),
+            _ => throw new InvalidOperationException(request.RequestUri!.AbsolutePath)
+        }, episodeCatalogCache: cache);
+
+        await fixture.Provider.ReadLibraryForSyncAsync(1, default);
+        await fixture.Provider.ReadLibraryForSyncAsync(1, default);
+        Assert.Single(fixture.Handler.Paths, path => path == "/tv/episodes/123");
+        Assert.Single(fixture.Handler.Paths, path => path == "/tv/episodes/456");
+
+        firstShowWatched = 2;
+        var updated = await fixture.Provider.ReadLibraryForSyncAsync(1, default);
+        Assert.Equal(2, Assert.Single(updated.Items, item => item.ProviderMediaId == "tv:123").ProgressEpisodes);
+        Assert.Equal(2, fixture.Handler.Paths.Count(path => path == "/tv/episodes/123"));
+        Assert.Single(fixture.Handler.Paths, path => path == "/tv/episodes/456");
+    }
+
+    [PostgresFact]
     public async Task ProgressAddsNextEpisodeWithoutRemovingWatchedEpisodeAhead()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -216,7 +249,7 @@ public sealed class SimklMediaProviderTests
         Assert.DoesNotContain("\"number\":3", body);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task TitleDetailsUsesConnectedBearerToken()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -237,7 +270,7 @@ public sealed class SimklMediaProviderTests
         Assert.All(fixture.Handler.Authorizations, authorization => Assert.Equal("Bearer access-token", authorization));
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task TitleDetailsRemainAvailableWhenEpisodeCatalogRefreshFails()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -254,7 +287,7 @@ public sealed class SimklMediaProviderTests
         Assert.Null(details?.SpecialEpisodeCatalog);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task AnimeTitleDetailsUseAccountIndependentAniListAvailability()
     {
         var enricher = new StubAniListAvailabilityEnricher
@@ -288,7 +321,7 @@ public sealed class SimklMediaProviderTests
             && reference.ProviderMediaId == "1");
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task HeldAnimeTitleDetailsSkipAniListAvailability()
     {
         var enricher = new StubAniListAvailabilityEnricher { Availability = [] };
@@ -309,7 +342,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(0, enricher.CallCount);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task AnimeAvailabilityFailurePreservesCachedSnapshot()
     {
         var enricher = new StubAniListAvailabilityEnricher
@@ -357,7 +390,7 @@ public sealed class SimklMediaProviderTests
         Assert.False(details.AvailabilityRefreshSucceeded);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ReleaseMetadataDoesNotCallOptionalAvailabilityEnrichment()
     {
         var enricher = new StubAniListAvailabilityEnricher();
@@ -373,7 +406,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(0, enricher.CallCount);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task CompletedWriteRecordsProviderResolvedWatchingStatus()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath == "/sync/add-to-list"
@@ -386,7 +419,7 @@ public sealed class SimklMediaProviderTests
         Assert.Contains("\"to\":\"completed\"", Assert.Single(fixture.Handler.Bodies));
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task WholeStateSyncDoesNotOverwriteHistoryResolvedWatchingStatus()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -413,7 +446,7 @@ public sealed class SimklMediaProviderTests
         Assert.DoesNotContain("/sync/add-to-list", fixture.Handler.Paths);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task SyncExpectingMissingAliasRejectsExistingCanonicalItemBeforeMutation()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath switch
@@ -444,7 +477,7 @@ public sealed class SimklMediaProviderTests
         Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData("anime:123", "episode-added")]
     [InlineData("anime:00123", "episode-added")]
     [InlineData("anime:123", "count-mismatch")]
@@ -505,11 +538,16 @@ public sealed class SimklMediaProviderTests
 
         Assert.Equal("platform_sync_conflict", exception.Code);
         Assert.Equal(409, exception.StatusCode);
-        Assert.Equal(2, animeReads);
+        Assert.Equal(change == "item-removed" ? 3 : 2, animeReads);
+        if (change == "item-removed")
+        {
+            Assert.Contains("date_from=", fixture.Handler.Uris[^2].Query);
+            Assert.DoesNotContain("date_from=", fixture.Handler.Uris[^1].Query);
+        }
         Assert.All(fixture.Handler.Methods, method => Assert.Equal(HttpMethod.Get, method));
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData("unchanged")]
     [InlineData("same-timestamp-edit")]
     [InlineData("legacy")]
@@ -558,7 +596,7 @@ public sealed class SimklMediaProviderTests
         Assert.Single(fixture.Handler.Paths, path => path == "/sync/all-items/anime");
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData("movie:123", false)]
     [InlineData("movie:00123", false)]
     [InlineData("movie:123", true)]
@@ -604,7 +642,7 @@ public sealed class SimklMediaProviderTests
         Assert.Contains("\"to\":\"plantowatch\"", fixture.Handler.Bodies[^1]);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData("anime:123", "retry")]
     [InlineData("anime:00123", "retry")]
     [InlineData("anime:123", "changed-before-retry")]
@@ -696,7 +734,7 @@ public sealed class SimklMediaProviderTests
             "/sync/activities" or "/sync/all-items" or "/sync/all-items/shows" or "/sync/all-items/movies");
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ScoreOnlySyncDoesNotRewriteStatusOrHistory()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath == "/sync/ratings/remove"
@@ -710,7 +748,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(["/sync/ratings/remove"], fixture.Handler.Paths);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UnauthorizedReadRefreshesAndRetriesOnce()
     {
         var activities = 0;
@@ -730,7 +768,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(1, fixture.Handler.Paths.Count(x => x == "/oauth2/token"));
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task UnauthorizedWrite_DoesNotReplayAgainstReplacementAccount()
     {
         Fixture? current = null;
@@ -756,7 +794,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(["Bearer access-token"], fixture.Handler.Authorizations);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ExpiredWrite_CannotSaveRefreshResponseOverReplacementAccount()
     {
         Fixture? current = null;
@@ -787,7 +825,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(replacementCredential, account.EncryptedAccessToken);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task LibraryStateWrite_DoesNotSendScoreAfterAccountReplacement()
     {
         Fixture? current = null;
@@ -813,7 +851,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal(["/sync/add-to-list"], fixture.Handler.Paths);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData(true, "/sync/activities")]
     [InlineData(false, "/sync/activities")]
     [InlineData(true, "/sync/all-items")]
@@ -877,7 +915,7 @@ public sealed class SimklMediaProviderTests
             .SetProperty(item => item.TokenVersion, item => item.TokenVersion + 1));
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData(1)]
     [InlineData(2)]
     public async Task ReconnectingOnlyDetachesBindingsAndCancelsQueuedWritesOnAccountSwitch(int externalAccountId)
@@ -934,7 +972,7 @@ public sealed class SimklMediaProviderTests
         }
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RejectedRefreshMarksAccountForReconnect()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath == "/oauth2/token"
@@ -949,7 +987,7 @@ public sealed class SimklMediaProviderTests
         Assert.Equal("token_refresh_rejected", account.ReconnectReason);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ReadOnlyGrantCannotConnect()
     {
         await using var fixture = await Fixture.CreateAsync(request => request.RequestUri!.AbsolutePath == "/oauth2/token"
@@ -968,25 +1006,22 @@ public sealed class SimklMediaProviderTests
 
     private sealed class Fixture : IAsyncDisposable
     {
-        private readonly SqliteConnection _connection;
-        private readonly string _directory;
+        private readonly PostgresTestSchema _schema;
         public ApplicationDbContext Db { get; }
         public SimklMediaProvider Provider { get; }
         public Handler Handler { get; }
 
-        private Fixture(SqliteConnection connection, string directory, ApplicationDbContext db, SimklMediaProvider provider, Handler handler)
-        { _connection = connection; _directory = directory; Db = db; Provider = provider; Handler = handler; }
+        private Fixture(PostgresTestSchema schema, ApplicationDbContext db, SimklMediaProvider provider, Handler handler)
+        { _schema = schema; Db = db; Provider = provider; Handler = handler; }
 
         public static async Task<Fixture> CreateAsync(
             Func<HttpRequestMessage, HttpResponseMessage> respond,
-            IAniListAvailabilityEnricher? availabilityEnricher = null)
+            IAniListAvailabilityEnricher? availabilityEnricher = null,
+            SimklEpisodeCatalogCache? episodeCatalogCache = null)
         {
-            var connection = new SqliteConnection("Data Source=:memory:");
-            await connection.OpenAsync();
-            var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options);
-            await db.Database.EnsureCreatedAsync();
-            var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
-            var encryption = new TokenEncryptionService(DataProtectionProvider.Create(new DirectoryInfo(directory)));
+            var schema = await PostgresTestSchema.CreateAsync();
+            var db = schema.Db;
+            var encryption = new TokenEncryptionService(new EphemeralDataProtectionProvider());
             db.Users.Add(TestUserFactory.Create(1, "simkl-1@example.com"));
             db.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
             {
@@ -1000,8 +1035,7 @@ public sealed class SimklMediaProviderTests
             var handler = new Handler(respond);
             var api = new SimklApiClient(new HttpClient(handler), Options.Create(new SimklOptions { ClientId = "client" }));
             return new Fixture(
-                connection,
-                directory,
+                schema,
                 db,
                 new SimklMediaProvider(
                     db,
@@ -1009,16 +1043,12 @@ public sealed class SimklMediaProviderTests
                     encryption,
                     new SimklTokenRefreshGate(),
                     new SimklImportGate(),
-                    availabilityEnricher ?? new StubAniListAvailabilityEnricher()),
+                    availabilityEnricher ?? new StubAniListAvailabilityEnricher(),
+                    episodeCatalogCache),
                 handler);
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            await Db.DisposeAsync();
-            await _connection.DisposeAsync();
-            if (Directory.Exists(_directory)) Directory.Delete(_directory, true);
-        }
+        public ValueTask DisposeAsync() => _schema.DisposeAsync();
     }
 
     private sealed class StubAniListAvailabilityEnricher : IAniListAvailabilityEnricher
@@ -1048,11 +1078,15 @@ public sealed class SimklMediaProviderTests
         public List<string?> Authorizations { get; } = [];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Methods.Add(request.Method);
-            Paths.Add(request.RequestUri!.AbsolutePath);
-            Uris.Add(request.RequestUri);
-            Bodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken));
-            Authorizations.Add(request.Headers.Authorization?.ToString());
+            var body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            lock (Paths)
+            {
+                Methods.Add(request.Method);
+                Paths.Add(request.RequestUri!.AbsolutePath);
+                Uris.Add(request.RequestUri);
+                Bodies.Add(body);
+                Authorizations.Add(request.Headers.Authorization?.ToString());
+            }
             return respond(request);
         }
     }

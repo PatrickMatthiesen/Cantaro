@@ -18,21 +18,13 @@ public interface IPlaylistWriter
         string playlistId,
         CancellationToken cancellationToken);
 
-    // Re-read provider state on every attempt and converge on this exact ordered list.
-    Task ReconcileAsync(
-        PlatformAccountContext account,
-        string playlistId,
-        IReadOnlyList<string> trackIds,
-        CancellationToken cancellationToken);
-
     // Validate the caller's snapshot before mutating. The caller verifies the result.
     Task ReconcileAsync(
         PlatformAccountContext account,
         string playlistId,
         IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected,
-        CancellationToken cancellationToken)
-        => ReconcileAsync(account, playlistId, trackIds, cancellationToken);
+        CancellationToken cancellationToken);
 }
 
 internal static class PlaylistWritePreflight

@@ -38,12 +38,15 @@ public sealed class SyncJobsControllerTests
         await db.SaveChangesAsync();
 
         var services = new ServiceCollection().BuildServiceProvider();
+        var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
         var controller = new SyncJobsController(
             db,
             userManager,
             new PlatformRegistry([]),
             new MusicSyncThrottleService(),
-            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, []))
+            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator),
+            new MusicSyncJobEvents())
         {
             ControllerContext = new ControllerContext
             {
@@ -65,6 +68,50 @@ public sealed class SyncJobsControllerTests
         var secondPage = Assert.IsType<MusicSyncJobPageResponse>(Assert.IsType<OkObjectResult>(secondResult.Result).Value);
         Assert.Equal(older.Id, Assert.Single(secondPage.Items).Id);
         Assert.Null(secondPage.NextCursor);
+    }
+
+    [Fact]
+    public async Task StreamEvents_PublishesSavedProgressAndClosesAtCompletion()
+    {
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase($"sync-job-events-{Guid.NewGuid()}").Options;
+        await using var services = new ServiceCollection()
+            .AddSingleton(options)
+            .AddScoped<ApplicationDbContext>()
+            .BuildServiceProvider();
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var userManager = CreateUserManager(db);
+        var job = CreateJob(801, Guid.NewGuid(), DateTimeOffset.UtcNow);
+        job.Status = MusicSyncJobStatuses.Queued;
+        db.MusicSyncJobs.Add(job);
+        await db.SaveChangesAsync();
+
+        var events = new MusicSyncJobEvents();
+        var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var controller = new SyncJobsController(db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
+            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator), events);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var denied = controller.StreamEvents(job.Id, 802, timeout.Token).GetAsyncEnumerator();
+        Assert.False(await denied.MoveNextAsync());
+
+        await using var stream = controller.StreamEvents(job.Id, 801, timeout.Token).GetAsyncEnumerator();
+        Assert.True(await stream.MoveNextAsync());
+        Assert.Equal(MusicSyncJobStatuses.Queued, stream.Current.Data.Status);
+        var next = stream.MoveNextAsync().AsTask();
+
+        // A notification for a different job does not change this stream.
+        events.Publish(Guid.NewGuid());
+        Assert.False(next.IsCompleted);
+        job.Status = MusicSyncJobStatuses.Completed;
+        job.UpdatedAt = job.CreatedAt.AddSeconds(1);
+        await db.SaveChangesAsync();
+        events.Publish(job.Id);
+
+        Assert.True(await next);
+        Assert.Equal(MusicSyncJobStatuses.Completed, stream.Current.Data.Status);
+        Assert.False(await stream.MoveNextAsync());
     }
 
     [Fact]

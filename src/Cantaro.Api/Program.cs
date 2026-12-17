@@ -115,11 +115,14 @@ builder.Services.AddScoped<IAniListAvailabilityEnricher, AniListAvailabilityEnri
 builder.Services.AddMyAnimeListApiClient();
 builder.Services.AddSimklApiClient();
 builder.Services.AddMemoryCache();
-builder.Services.AddHttpClient(AioStreamsAnimeEnricher.HttpClientName, client =>
+var aioStreamsHttpClient = builder.Services.AddHttpClient(AioStreamsAnimeEnricher.HttpClientName, client =>
 {
     client.Timeout = AioStreamsAnimeEnricher.RequestTimeout;
     client.DefaultRequestHeaders.UserAgent.ParseAdd("Cantaro/1.0 (+https://github.com/PatrickMatthiesen/Cantaro)");
 });
+#pragma warning disable EXTEXP0001 // Use the enricher's shared deadline without the default retries.
+aioStreamsHttpClient.RemoveAllResilienceHandlers();
+#pragma warning restore EXTEXP0001
 builder.Services.AddSingleton<AioStreamsAnimeEnricher>();
 builder.Services.AddSingleton<IAioStreamsAnimeEnricher>(services => services.GetRequiredService<AioStreamsAnimeEnricher>());
 builder.Services.AddHttpClient<AnimeScheduleApiClient>();
@@ -167,6 +170,7 @@ builder.Services.AddScoped<SongGroupingSuggestionService>();
 builder.Services.AddScoped<TrackMatchQueue>();
 builder.Services.AddSingleton<MusicSyncThrottleService>();
 builder.Services.AddScoped<MusicSyncJobProcessor>();
+builder.Services.AddSingleton<MusicSyncJobEvents>();
 builder.Services.AddScoped<OutboundPlaylistSyncService>();
 builder.Services.AddScoped<PlaylistSyncCoordinator>();
 builder.Services.AddScoped<PlaylistLinkLifecycleService>();
@@ -340,10 +344,10 @@ builder.Services.AddCors(options =>
             }
         }
 
-        if (allowedOrigins.Count > 0)
+        if (allowedOrigins.Count > 0 || frontendOptions.TrustLoopbackOrigins
+            || frontendOptions.TrustedHostSuffixes.Any(suffix => !string.IsNullOrWhiteSpace(suffix)))
         {
-            policy.WithOrigins(allowedOrigins.ToArray())
-                .SetIsOriginAllowed(origin => IsTrustedFrontendOrigin(origin, frontendOptions))
+            policy.SetIsOriginAllowed(origin => IsTrustedFrontendOrigin(origin, allowedOrigins, frontendOptions))
                 .AllowAnyMethod()
                 .AllowAnyHeader()
                 .AllowCredentials();
@@ -352,7 +356,7 @@ builder.Services.AddCors(options =>
 
         if (!builder.Environment.IsDevelopment())
         {
-            Console.WriteLine("WARNING: No explicit frontend origin configured. Same-origin requests will still work, but cross-origin frontend access requires Aspire service references or Frontend:BaseUrl.");
+            Console.WriteLine("WARNING: No trusted frontend origin configured. Same-origin requests will still work, but cross-origin frontend access requires Aspire service references or Frontend:BaseUrl.");
         }
 
         policy.AllowAnyMethod()
@@ -398,120 +402,14 @@ if (hasWebRoot)
 
 if (app.Environment.IsDevelopment())
 {
-    await SeedDevUserAsync(app.Services, app.Environment, app.Configuration, app.Logger);
+    using var scope = app.Services.CreateScope();
+    var userManager = scope.ServiceProvider.GetRequiredService<UserManager<User>>();
+    await DevelopmentUserSeeder.SeedAsync(userManager, app.Environment, app.Configuration, app.Logger);
 }
-
-//     // Apply migrations on startup in development
-// if (app.Environment.IsDevelopment())
-// {
-//     using var scope = app.Services.CreateScope();
-//     var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-//     var logger = scope.ServiceProvider.GetRequiredService<ILogger<ApplicationDbContext>>();
-//     logger.LogWarning("Applying EF Core migrations automatically on startup (development mode). " +
-//         "This is intended for local development only. " +
-//         "If multiple instances start simultaneously or if migrations fail, the database may become inconsistent. " +
-//         "See the developer setup guide for details.");
-//     await dbContext.Database.MigrateAsync();
-// }
 
 app.Run();
 
-static async Task SeedDevUserAsync(
-    IServiceProvider serviceProvider,
-    IHostEnvironment hostEnvironment,
-    IConfiguration configuration,
-    ILogger logger)
-{
-    if (!hostEnvironment.IsDevelopment())
-    {
-        return;
-    }
-
-    var enabled = configuration.GetValue("SeedUser:Enabled", false);
-    if (!enabled)
-    {
-        return;
-    }
-
-    var email = configuration["SeedUser:Email"]?.Trim();
-    var password = configuration["SeedUser:Password"];
-
-    if (string.IsNullOrWhiteSpace(email))
-    {
-        throw new InvalidOperationException("SeedUser:Email must be configured when SeedUser:Enabled is true.");
-    }
-
-    if (string.IsNullOrWhiteSpace(password))
-    {
-        throw new InvalidOperationException("SeedUser:Password must be configured when SeedUser:Enabled is true.");
-    }
-
-    using var scope = serviceProvider.CreateScope();
-    var userManager = scope.ServiceProvider.GetRequiredService<UserManager<User>>();
-
-    var user = await userManager.FindByEmailAsync(email);
-    if (user is null)
-    {
-        user = new User
-        {
-            UserName = email,
-            Email = email,
-            EmailConfirmed = true
-        };
-
-        var createResult = await userManager.CreateAsync(user, password);
-        EnsureIdentitySuccess(createResult, $"Creating seeded test user '{email}'");
-        logger.LogInformation("Seeded test user {Email}.", email);
-        return;
-    }
-
-    var needsUserUpdate = false;
-    if (!string.Equals(user.UserName, email, StringComparison.OrdinalIgnoreCase))
-    {
-        user.UserName = email;
-        needsUserUpdate = true;
-    }
-
-    if (!string.Equals(user.Email, email, StringComparison.OrdinalIgnoreCase))
-    {
-        user.Email = email;
-        needsUserUpdate = true;
-    }
-
-    if (!user.EmailConfirmed)
-    {
-        user.EmailConfirmed = true;
-        needsUserUpdate = true;
-    }
-
-    if (needsUserUpdate)
-    {
-        var updateResult = await userManager.UpdateAsync(user);
-        EnsureIdentitySuccess(updateResult, $"Updating seeded test user '{email}'");
-    }
-
-    if (await userManager.CheckPasswordAsync(user, password))
-    {
-        logger.LogInformation("Seeded test user {Email} already exists.", email);
-        return;
-    }
-
-    IdentityResult passwordResult;
-    if (await userManager.HasPasswordAsync(user))
-    {
-        var resetToken = await userManager.GeneratePasswordResetTokenAsync(user);
-        passwordResult = await userManager.ResetPasswordAsync(user, resetToken, password);
-    }
-    else
-    {
-        passwordResult = await userManager.AddPasswordAsync(user, password);
-    }
-
-    EnsureIdentitySuccess(passwordResult, $"Setting password for seeded test user '{email}'");
-    logger.LogInformation("Reset seeded test user password for {Email}.", email);
-}
-
-static bool IsTrustedFrontendOrigin(string origin, FrontendUrlOptions options)
+static bool IsTrustedFrontendOrigin(string origin, IReadOnlySet<string> allowedOrigins, FrontendUrlOptions options)
 {
     if (string.IsNullOrWhiteSpace(origin) || !Uri.TryCreate(origin, UriKind.Absolute, out var uri))
     {
@@ -524,7 +422,7 @@ static bool IsTrustedFrontendOrigin(string origin, FrontendUrlOptions options)
         return false;
     }
 
-    if (options.TrustLoopbackOrigins && uri.IsLoopback)
+    if (allowedOrigins.Contains(origin) || (options.TrustLoopbackOrigins && uri.IsLoopback))
     {
         return true;
     }
@@ -545,23 +443,14 @@ static bool IsTrustedFrontendOrigin(string origin, FrontendUrlOptions options)
     foreach (var suffix in options.TrustedHostSuffixes)
     {
         var normalizedSuffix = suffix.Trim();
-        if (!string.IsNullOrWhiteSpace(normalizedSuffix)
-            && uri.Host.EndsWith(normalizedSuffix, StringComparison.OrdinalIgnoreCase))
+        if (normalizedSuffix.StartsWith('.')
+            ? uri.Host.EndsWith(normalizedSuffix, StringComparison.OrdinalIgnoreCase)
+            : normalizedSuffix.Length > 0 && (uri.Host.Equals(normalizedSuffix, StringComparison.OrdinalIgnoreCase)
+                || uri.Host.EndsWith($".{normalizedSuffix}", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }
     }
 
     return false;
-}
-
-static void EnsureIdentitySuccess(IdentityResult result, string operation)
-{
-    if (result.Succeeded)
-    {
-        return;
-    }
-
-    throw new InvalidOperationException(
-        $"{operation} failed: {string.Join("; ", result.Errors.Select(error => error.Description))}");
 }

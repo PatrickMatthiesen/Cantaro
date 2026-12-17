@@ -13,11 +13,12 @@ namespace Cantaro.Api.Services.Spotify;
 /// </summary>
 public sealed class SpotifyCooldown
 {
-    private static readonly TimeSpan DatabasePollInterval = TimeSpan.FromMilliseconds(250);
     private readonly IServiceScopeFactory? _scopeFactory;
     private readonly TimeProvider _timeProvider;
     private readonly SpotifyRequestGateOptions _options;
     private readonly Lock _memoryLock = new();
+    private readonly SemaphoreSlim _pacingWaiter = new(1, 1);
+    private DateTimeOffset _localNextRequestAt;
     private DateTimeOffset _memoryNotBefore = DateTimeOffset.MinValue;
     private bool _memoryQuotaCooldown;
 
@@ -72,54 +73,63 @@ public sealed class SpotifyCooldown
     /// <summary>
     /// Waits only for the small request-pacing interval. An active Spotify cooldown
     /// fails immediately so a worker can persist and schedule the retry.
+    /// Returns whether a successful request should clear expired rate-limit history.
     /// </summary>
-    public async Task AcquireAsync(CancellationToken cancellationToken)
+    public async Task<bool> AcquireAsync(CancellationToken cancellationToken)
     {
         ThrowIfLocallyActive();
-        if (_scopeFactory is null)
+        if (_scopeFactory is null) return false;
+
+        await _pacingWaiter.WaitAsync(cancellationToken);
+        try
         {
-            return;
-        }
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var now = _timeProvider.GetUtcNow();
-            var state = await ReadStateAsync(cancellationToken);
-            RememberDeadline(state.NotBefore, state.NotBeforeIsQuotaExceeded);
-            ThrowIfLocallyActive();
-            var cooldownRemaining = state.NotBefore - now;
-            if (cooldownRemaining > TimeSpan.Zero)
-                throw CreateRateLimitException(cooldownRemaining, state.NotBeforeIsQuotaExceeded);
-
-            var pacingRemaining = state.NextRequestAt - now;
-            if (pacingRemaining > TimeSpan.Zero)
-            {
-                await Task.Delay(
-                    pacingRemaining < DatabasePollInterval ? pacingRemaining : DatabasePollInterval,
-                    _timeProvider,
-                    cancellationToken);
-                continue; // Re-read cooldown after the wait; another request may have received a 429.
-            }
-
-            await using var scope = _scopeFactory.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var interval = _options.RequestInterval > TimeSpan.Zero
                 ? _options.RequestInterval
                 : TimeSpan.FromSeconds(1);
-            var affected = await db.SpotifyApiGateStates
-                .Where(row => row.Id == 1
-                    && row.Version == state.Version
-                    && row.NotBefore <= now
-                    && row.NextRequestAt <= now)
-                .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(row => row.NextRequestAt, now + interval)
-                    .SetProperty(row => row.UpdatedAt, now)
-                    .SetProperty(row => row.Version, row => row.Version + 1), cancellationToken);
+            while (true)
+            {
+                ThrowIfLocallyActive();
+                var now = _timeProvider.GetUtcNow();
+                var remaining = _localNextRequestAt - now;
+                if (remaining > TimeSpan.Zero)
+                {
+                    await Task.Delay(remaining, _timeProvider, cancellationToken);
+                    continue;
+                }
 
-            if (affected == 1) return;
-            await Task.Delay(DatabasePollInterval, _timeProvider, cancellationToken);
+                var nextRequestAt = AddSaturating(now, interval);
+                var needsSuccessRecord = await TryClaimAsync(now, nextRequestAt, cancellationToken);
+                if (needsSuccessRecord is { } hasRateLimitHistory)
+                {
+                    _localNextRequestAt = nextRequestAt;
+                    return hasRateLimitHistory;
+                }
+
+                var state = await ReadStateAsync(cancellationToken);
+                RememberDeadline(state.NotBefore, state.NotBeforeIsQuotaExceeded);
+                _localNextRequestAt = state.NextRequestAt;
+            }
         }
+        finally
+        {
+            _pacingWaiter.Release();
+        }
+    }
+
+    private async Task<bool?> TryClaimAsync(DateTimeOffset now, DateTimeOffset nextRequestAt, CancellationToken ct)
+    {
+        await using var scope = _scopeFactory!.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var quotaResetBefore = Math.Max(0, now.UtcTicks - NonNegative(_options.BackoffResetQuietPeriod).Ticks);
+        // The gate stores UTC ticks in both supported relational providers.
+        var claimed = await db.Database.SqlQuery<bool>($"""
+            UPDATE "SpotifyApiGateStates"
+            SET "NextRequestAt" = {nextRequestAt.UtcTicks}, "UpdatedAt" = {now.UtcTicks}, "Version" = "Version" + 1
+            WHERE "Id" = 1 AND "NotBefore" <= {now.UtcTicks} AND "NextRequestAt" <= {now.UtcTicks}
+            RETURNING ("NormalMissingRetryAfterCount" <> 0 OR "NormalLastRateLimitAt" IS NOT NULL
+                OR COALESCE("QuotaLastRateLimitAt" <= {quotaResetBefore}, FALSE)) AS "Value"
+            """).ToListAsync(ct);
+        return claimed.Count == 0 ? null : claimed[0];
     }
 
     public async Task<SpotifyCooldownResult> RecordAsync(

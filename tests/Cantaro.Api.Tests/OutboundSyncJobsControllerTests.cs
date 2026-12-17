@@ -121,8 +121,10 @@ public sealed class OutboundSyncJobsControllerTests
         var source = fixture.AddPlaylist();
         fixture.Db.ServicePlaylistMappings.Add(new ServicePlaylistMapping
         {
-            Id = Guid.NewGuid(), PlaylistId = source.Id, ConnectedServiceAccountId = fixture.AccountId,
-            Service = "youtube", ServicePlaylistId = "linked-playlist", SyncMode = "from_cantaro"
+            Id = Guid.NewGuid(), PlaylistId = source.Id, UserId = fixture.UserId,
+            ConnectedServiceAccountId = fixture.AccountId, ExternalAccountId = "channel",
+            Service = "youtube", ServicePlaylistId = "linked-playlist", SyncMode = "from_cantaro",
+            State = "active"
         });
         await fixture.Db.SaveChangesAsync();
 
@@ -149,9 +151,11 @@ public sealed class OutboundSyncJobsControllerTests
             _services = services;
             _userManager = userManager;
             Writer = writer;
+            var coordinator = new PlaylistSyncCoordinator(db, [], [writer], TimeProvider.System,
+                NullLogger<PlaylistSyncCoordinator>.Instance);
             Controller = new SyncJobsController(db, userManager, new PlatformRegistry([platform]),
                 new MusicSyncThrottleService(), services.GetRequiredService<IServiceScopeFactory>(),
-                new OutboundPlaylistSyncService(db, [writer]))
+                new OutboundPlaylistSyncService(db, [writer], coordinator), new MusicSyncJobEvents())
             {
                 ControllerContext = new ControllerContext
                 {
@@ -250,7 +254,7 @@ public sealed class OutboundSyncJobsControllerTests
         }
 
         public Task ReconcileAsync(PlatformAccountContext account, string playlistId,
-            IReadOnlyList<string> trackIds, CancellationToken cancellationToken)
+            IReadOnlyList<string> trackIds, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
         {
             WriteCount++;
             return Task.CompletedTask;

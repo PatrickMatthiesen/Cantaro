@@ -741,7 +741,7 @@ public sealed class PlaylistLinkLifecycleService(
         Playlist playlist, string name, CancellationToken ct)
     {
         await RequireAllLinksReadyForRenameAsync(playlist.UserId, playlist.Id, ct);
-        await coordinator.ReadLinkedPlaylistsUnderLeaseAsync(playlist, ct);
+        var snapshots = await coordinator.ReadLinkedPlaylistsUnderLeaseAsync(playlist, ct);
         var links = await db.ServicePlaylistMappings
             .Where(link => link.PlaylistId == playlist.Id && link.UserId == playlist.UserId && link.State == "active")
             .OrderBy(link => link.Service).ThenBy(link => link.Id).ToListAsync(ct);
@@ -754,9 +754,7 @@ public sealed class PlaylistLinkLifecycleService(
             var account = await RequireAccountAsync(playlist.UserId, link.Service, ct);
             if (account.Id != link.ConnectedServiceAccountId || account.ExternalAccountId != link.ExternalAccountId)
                 throw new PlatformApiException("account_changed", "Reconnect the original linked account before renaming.", 409);
-            var remote = await Provider(link.Service).ReadAsync(new(playlist.UserId, account.Id, account.ExternalAccountId),
-                link.ServicePlaylistId, ct);
-            if (!remote.IsComplete) throw StalePreview();
+            if (!snapshots.TryGetValue(link.Id, out var remote) || !remote.IsComplete) throw StalePreview();
             names.Add(new LinkName(link, remote.Name));
         }
         var fingerprint = Fingerprint(JsonSerializer.Serialize(new

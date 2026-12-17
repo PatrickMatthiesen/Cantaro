@@ -404,10 +404,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken ct) => inner.ValidateCreationAsync(account, ct);
         public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken ct) => inner.CreatePlaylistAsync(account, name, ct);
         public Task ValidateDestinationAsync(PlatformAccountContext account, string id, CancellationToken ct) => inner.ValidateDestinationAsync(account, id, ct);
-        public async Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids, CancellationToken ct)
+        public async Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids,
+            PlaylistRemoteSnapshot expected, CancellationToken ct)
         {
             await before(ids);
-            await inner.ReconcileAsync(account, id, ids, ct);
+            await inner.ReconcileAsync(account, id, ids, expected, ct);
             after();
         }
     }

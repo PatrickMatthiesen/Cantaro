@@ -8,11 +8,8 @@ internal interface IYouTubePlaylistClient
     Task ValidatePlaylistCreationAsync(PlatformAccountContext account, CancellationToken cancellationToken);
     Task<string> CreatePrivatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken cancellationToken);
     Task ValidateWritablePlaylistAsync(PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
-    Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetRawPlaylistItemsAsync(
-        PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
     Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
-        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
-        => throw new NotSupportedException();
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken);
     Task<string> InsertPlaylistItemAsync(
         PlatformAccountContext account, string playlistId, string videoId, long position, CancellationToken cancellationToken);
     Task MovePlaylistItemAsync(
@@ -135,21 +132,11 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         }
     }
 
-    public Task ReconcileAsync(
-        PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-        CancellationToken cancellationToken)
-        => ReconcileWithProviderErrorsAsync(account, playlistId, trackIds, null, cancellationToken);
-
-    public Task ReconcileAsync(
+    public async Task ReconcileAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
-        => ReconcileWithProviderErrorsAsync(account, playlistId, trackIds,
-            expected ?? throw new ArgumentNullException(nameof(expected)), cancellationToken);
-
-    private async Task ReconcileWithProviderErrorsAsync(
-        PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-        PlaylistRemoteSnapshot? expected, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(expected);
         try
         {
             await ReconcileCoreAsync(account, playlistId, trackIds, expected, cancellationToken);
@@ -166,35 +153,27 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
 
     private async Task ReconcileCoreAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-        PlaylistRemoteSnapshot? expected, CancellationToken cancellationToken)
+        PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
         ArgumentNullException.ThrowIfNull(trackIds);
         if (trackIds.Any(string.IsNullOrWhiteSpace))
             throw new ArgumentException("YouTube video IDs cannot be empty.", nameof(trackIds));
 
+        if (!expected.IsComplete || expected.Id != playlistId)
+            throw PlaylistWritePreflight.RemoteChanged();
         List<YouTubeWritablePlaylistItem> current;
-        if (expected is null)
+        try
         {
-            await ValidateDestinationAsync(account, playlistId, cancellationToken);
-            current = (await _client.GetRawPlaylistItemsAsync(account, playlistId, cancellationToken)).ToList();
+            current = (await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, cancellationToken)).ToList();
         }
-        else
+        catch (InvalidOperationException ex)
         {
-            if (!expected.IsComplete || expected.Id != playlistId)
-                throw PlaylistWritePreflight.RemoteChanged();
-            try
-            {
-                current = (await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, cancellationToken)).ToList();
-            }
-            catch (InvalidOperationException ex)
-            {
-                throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
-            }
-            if (!current.Select(item => (ExternalId: item.VideoId ?? $"!unavailable:{item.Id}", item.IsAvailable, item.Position))
-                .SequenceEqual(expected.Tracks.Select(item => (item.ExternalId, item.IsAvailable, (long?)item.Position))))
-                throw PlaylistWritePreflight.RemoteChanged();
+            throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
         }
+        if (!current.Select(item => (ExternalId: item.VideoId ?? $"!unavailable:{item.Id}", item.IsAvailable, item.Position))
+            .SequenceEqual(expected.Tracks.Select(item => (item.ExternalId, item.IsAvailable, (long?)item.Position))))
+            throw PlaylistWritePreflight.RemoteChanged();
         var protectedItemIds = current.Where(item => !item.IsAvailable).Select(item => item.Id).ToArray();
         var protectedVideoIds = current.Where(item => !item.IsAvailable && item.VideoId is not null)
             .Select(item => item.VideoId!).ToHashSet(StringComparer.Ordinal);
@@ -261,15 +240,6 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
             || !current.Where(item => !item.IsAvailable).Select(item => item.Id)
                 .SequenceEqual(protectedItemIds, StringComparer.Ordinal))
             throw new InvalidOperationException("The YouTube playlist could not be reconciled.");
-        if (expected is not null) return;
-
-        var actual = await _client.GetRawPlaylistItemsAsync(account, playlistId, cancellationToken);
-        if (!actual.Where(item => item.IsAvailable).Select(item => item.VideoId)
-                .SequenceEqual(desiredVideoIds, StringComparer.Ordinal)
-            || !actual.Where(item => !item.IsAvailable).Select(item => item.Id)
-                .SequenceEqual(protectedItemIds, StringComparer.Ordinal))
-            throw new PlatformApiException("youtube_order_changed",
-                "YouTube did not retain the requested playlist order and unavailable entries. Retry synchronization.", 503);
     }
 
     private static PlatformApiException CreationOutcomeUnknown(Exception? ex = null) => new(

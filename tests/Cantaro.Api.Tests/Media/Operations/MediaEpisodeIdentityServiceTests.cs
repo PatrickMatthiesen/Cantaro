@@ -1,7 +1,6 @@
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -10,7 +9,7 @@ namespace Cantaro.Api.Tests;
 
 public class MediaEpisodeIdentityServiceTests
 {
-    [Fact]
+    [PostgresFact]
     public async Task CacheProviderEpisodeCatalog_PersistsSeasonMetadataAndSpecialsWithoutChangingProgress()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(
@@ -122,7 +121,7 @@ public class MediaEpisodeIdentityServiceTests
                 .ToListAsync());
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task CacheProviderEpisodeCatalog_FillsMissingTitlesWithoutReplacingLocalTitles()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(episodeCount: 2);
@@ -161,7 +160,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal("Second title", refreshed[1].Title);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordObservation_CreatesCurrentAndRenderedNextDestination()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(progressEpisodes: 7);
@@ -181,7 +180,7 @@ public class MediaEpisodeIdentityServiceTests
     }
 
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordObservation_RepeatedIdentityIncrementsSeenCount()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync();
@@ -194,7 +193,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal(2, identity.SeenCount);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordObservation_GroupsLocalizedCrunchyrollVariantsByContentKey()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync();
@@ -214,7 +213,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal(2, Assert.Single(catalog!.Episodes).Destinations.Count);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ResolveContinueWatching_PrefersObservedEnglishDubOverMoreSeenJapaneseVariant()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(progressEpisodes: 2);
@@ -242,7 +241,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal("https://www.crunchyroll.com/watch/GE00374382ENUS", destination.Url);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ResolveContinueWatching_PrefersObservedJapaneseVariantForEnglishSubtitles()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(progressEpisodes: 2);
@@ -270,7 +269,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal("https://www.crunchyroll.com/watch/GE00374382JAJP", destination.Url);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordObservation_GroupsOpaqueCrunchyrollVariantsByCanonicalEpisode()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync();
@@ -287,7 +286,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal(2, Assert.Single(catalog!.Episodes).Destinations.Count);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ResolveContinueWatching_UsesObservedReleaseTrackForOpaqueCrunchyrollIds()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(progressEpisodes: 2);
@@ -330,7 +329,7 @@ public class MediaEpisodeIdentityServiceTests
                 .Episodes.Single().Destinations.OrderBy(item => item.ReleaseTrack).Select(item => item.ReleaseTrack));
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData("dub:en", true)]
     [InlineData("sub:en", false)]
     public async Task PlaybackPrefersLanguageAvailabilityForOpaqueCrunchyrollIds(string preferredTrack, bool dubbed)
@@ -380,7 +379,7 @@ public class MediaEpisodeIdentityServiceTests
         static string WatchUrl(string id) => $"https://www.crunchyroll.com/watch/{id}";
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task ResolveContinueWatching_FallsBackToCrunchyrollSeriesWhenNextEpisodeIsUnknown()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(progressEpisodes: 7);
@@ -399,7 +398,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal("https://www.crunchyroll.com/series/SERIES1", destination.Url);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task GetEpisodeCatalog_ReturnsKnownEpisodesAndSeriesDestination()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync();
@@ -432,7 +431,7 @@ public class MediaEpisodeIdentityServiceTests
     }
 
 
-    [Fact]
+    [PostgresFact]
     public async Task NextEpisodeBeyondCanonicalCountStaysInRawCatalog()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(episodeCount: 12);
@@ -450,7 +449,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal(12, Assert.Single(catalog!.Episodes).EpisodeNumber);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordObservation_CreatesRenderedSeasonDestinationsInOneBatch()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(episodeCount: 12);
@@ -478,7 +477,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Equal("One", rows[0].EpisodeTitle);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordCatalogObservation_KeepsRawEpisodesPastCanonicalCount()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(episodeCount: 12);
@@ -537,7 +536,7 @@ public class MediaEpisodeIdentityServiceTests
         Assert.Contains(fixture.Db.MediaProviderEpisodes, episode => episode.ProviderEpisodeNumber == 15);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecordObservation_KeepsRawNumberAndRejectsUnsafeRenderedUrls()
     {
         await using var fixture = await EpisodeIdentityFixture.CreateAsync(episodeCount: 24);
@@ -597,17 +596,17 @@ public class MediaEpisodeIdentityServiceTests
 
     private sealed class EpisodeIdentityFixture : IAsyncDisposable
     {
-        private readonly SqliteConnection _connection;
+        private readonly PostgresTestSchema _schema;
 
         private EpisodeIdentityFixture(
-            SqliteConnection connection,
+            PostgresTestSchema schema,
             ApplicationDbContext db,
             MediaEpisodeIdentityService service,
             int userId,
             Guid titleId,
             Guid libraryEntryId)
         {
-            _connection = connection;
+            _schema = schema;
             Db = db;
             Service = service;
             UserId = userId;
@@ -626,13 +625,8 @@ public class MediaEpisodeIdentityServiceTests
             int? progressEpisodes = 0)
         {
             const int userId = 901;
-            var connection = new SqliteConnection("Data Source=:memory:");
-            await connection.OpenAsync();
-            var db = new ApplicationDbContext(
-                new DbContextOptionsBuilder<ApplicationDbContext>()
-                    .UseSqlite(connection)
-                    .Options);
-            await db.Database.EnsureCreatedAsync();
+            var schema = await PostgresTestSchema.CreateAsync();
+            var db = schema.Db;
 
             var now = DateTimeOffset.UtcNow;
             var title = new MediaTitle
@@ -668,7 +662,7 @@ public class MediaEpisodeIdentityServiceTests
                 MediaProviderSeasonMappingSources.Manual, 1m, CancellationToken.None);
 
             return new EpisodeIdentityFixture(
-                connection,
+                schema,
                 db,
                 new MediaEpisodeIdentityService(
                     db,
@@ -788,10 +782,6 @@ public class MediaEpisodeIdentityServiceTests
             await Db.SaveChangesAsync();
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            await Db.DisposeAsync();
-            await _connection.DisposeAsync();
-        }
+        public ValueTask DisposeAsync() => _schema.DisposeAsync();
     }
 }

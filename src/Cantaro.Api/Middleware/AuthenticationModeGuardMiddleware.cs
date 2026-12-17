@@ -46,9 +46,3 @@ public sealed class AuthenticationModeGuardMiddleware(
         return false;
     }
 }
-
-public static class AuthenticationModeGuardApplicationBuilderExtensions
-{
-    public static IApplicationBuilder UseAuthenticationModeGuard(this IApplicationBuilder app) =>
-        app.UseMiddleware<AuthenticationModeGuardMiddleware>();
-}

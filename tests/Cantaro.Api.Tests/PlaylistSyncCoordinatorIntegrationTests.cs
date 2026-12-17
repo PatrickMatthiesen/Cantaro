@@ -1529,11 +1529,6 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
             IReadOnlyList<string> trackIds, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
         {
             Expected = expected;
-            return ReconcileAsync(account, playlistId, trackIds, cancellationToken);
-        }
-        public Task ReconcileAsync(PlatformAccountContext account, string playlistId,
-            IReadOnlyList<string> trackIds, CancellationToken cancellationToken)
-        {
             ReconcileCount++;
             Requested = trackIds.ToArray();
             OnReconcile?.Invoke();

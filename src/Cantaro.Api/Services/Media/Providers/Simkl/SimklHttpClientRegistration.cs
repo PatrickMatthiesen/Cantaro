@@ -9,6 +9,7 @@ public static class SimklHttpClientRegistration
     {
         services.TryAddSingleton<SimklTokenRefreshGate>();
         services.TryAddSingleton<SimklImportGate>();
+        services.TryAddSingleton<SimklEpisodeCatalogCache>();
         var builder = services.AddHttpClient<SimklApiClient>(client =>
         {
             client.Timeout = TimeSpan.FromSeconds(60);
@@ -23,31 +24,14 @@ public static class SimklHttpClientRegistration
 
 public sealed class SimklImportGate
 {
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, SemaphoreSlim> _gates = new();
-    public async Task<IDisposable> AcquireAsync(int userId, CancellationToken cancellationToken)
-    {
-        var gate = _gates.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken);
-        return new Lease(gate);
-    }
-    private sealed class Lease(SemaphoreSlim gate) : IDisposable
-    {
-        public void Dispose() => gate.Release();
-    }
+    private readonly MediaKeyedGate<int> _gate = new();
+    public Task<IDisposable> AcquireAsync(int userId, CancellationToken cancellationToken) =>
+        _gate.AcquireAsync(userId, cancellationToken);
 }
 
 public sealed class SimklTokenRefreshGate
 {
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, SemaphoreSlim> _gates = new();
-    public async Task<IDisposable> AcquireAsync(int accountId, CancellationToken cancellationToken)
-    {
-        var gate = _gates.GetOrAdd(accountId, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken);
-        return new Lease(gate);
-    }
-
-    private sealed class Lease(SemaphoreSlim gate) : IDisposable
-    {
-        public void Dispose() => gate.Release();
-    }
+    private readonly MediaKeyedGate<int> _gate = new();
+    public Task<IDisposable> AcquireAsync(int accountId, CancellationToken cancellationToken) =>
+        _gate.AcquireAsync(accountId, cancellationToken);
 }

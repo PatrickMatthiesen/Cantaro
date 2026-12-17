@@ -15,6 +15,7 @@ public sealed class AioStreamsAnimeEnricher(
     TimeProvider timeProvider) : IAioStreamsAnimeEnricher
 {
     internal const string HttpClientName = "aiostreams-anime";
+    internal const int MaxConcurrentLookups = 8;
     internal static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
     internal static readonly TimeSpan FreshDuration = TimeSpan.FromHours(24);
     internal static readonly TimeSpan StaleDuration = TimeSpan.FromDays(7);
@@ -22,6 +23,8 @@ public sealed class AioStreamsAnimeEnricher(
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly AioStreamsOptions _options = options.Value;
+    private readonly MediaKeyedGate<string> _lookupGates = new();
+    private readonly SemaphoreSlim _requestSlots = new(MaxConcurrentLookups, MaxConcurrentLookups);
 
     public async Task EnrichAsync(MediaProviderTitleDetails details, CancellationToken cancellationToken)
     {
@@ -112,74 +115,65 @@ public sealed class AioStreamsAnimeEnricher(
         var failureKey = cacheKey + ":failure";
         if (cache.TryGetValue(failureKey, out bool unavailable)) return (stale, unavailable, true);
 
-        var gateKey = cacheKey + ":gate";
-        var gate = cache.GetOrCreate(gateKey, cacheEntry =>
+        using var lease = await _lookupGates.AcquireAsync(cacheKey, cancellationToken);
+        now = timeProvider.GetUtcNow();
+        if (cache.TryGetValue<CacheEntry>(cacheKey, out cached)
+            && cached is not null
+            && now - cached.FetchedAt < FreshDuration)
         {
-            cacheEntry.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(1);
-            return new SemaphoreSlim(1, 1);
-        })!;
+            return (cached.Entry, false, false);
+        }
 
-        await gate.WaitAsync(cancellationToken);
+        stale = cached is not null && now - cached.FetchedAt <= StaleDuration
+            ? cached.Entry
+            : null;
+        if (cache.TryGetValue(failureKey, out unavailable)) return (stale, unavailable, true);
+
+        await _requestSlots.WaitAsync(cancellationToken);
         try
         {
-            now = timeProvider.GetUtcNow();
-            if (cache.TryGetValue<CacheEntry>(cacheKey, out cached)
-                && cached is not null
-                && now - cached.FetchedAt < FreshDuration)
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(RequestTimeout);
+            var requestUri = new Uri(
+                baseUri,
+                $"api/v1/anime?idType={source.IdType}&idValue={source.IdValue.ToString(CultureInfo.InvariantCulture)}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
+            using var response = await httpClientFactory.CreateClient(HttpClientName)
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutSource.Token);
+            response.EnsureSuccessStatusCode();
+            var envelope = await response.Content.ReadFromJsonAsync<AioStreamsResponse>(
+                JsonOptions,
+                timeoutSource.Token);
+            if (envelope?.Success != true || envelope.Data is null)
             {
-                return (cached.Entry, false, false);
+                unavailable = envelope?.Success != true;
+                RecordFailure(failureKey, unavailable);
+                return (stale, unavailable, true);
             }
 
-            stale = cached is not null && now - cached.FetchedAt <= StaleDuration
-                ? cached.Entry
-                : null;
-            if (cache.TryGetValue(failureKey, out unavailable)) return (stale, unavailable, true);
-
-            try
-            {
-                using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutSource.CancelAfter(RequestTimeout);
-                var requestUri = new Uri(
-                    baseUri,
-                    $"api/v1/anime?idType={source.IdType}&idValue={source.IdValue.ToString(CultureInfo.InvariantCulture)}");
-                using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
-                using var response = await httpClientFactory.CreateClient(HttpClientName)
-                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutSource.Token);
-                response.EnsureSuccessStatusCode();
-                var envelope = await response.Content.ReadFromJsonAsync<AioStreamsResponse>(
-                    JsonOptions,
-                    timeoutSource.Token);
-                if (envelope?.Success != true || envelope.Data is null)
-                {
-                    unavailable = envelope?.Success != true;
-                    RecordFailure(failureKey, unavailable);
-                    return (stale, unavailable, true);
-                }
-
-                var refreshed = new CacheEntry(envelope.Data, now);
-                cache.Set(
-                    cacheKey,
-                    refreshed,
-                    new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = StaleDuration });
-                cache.Remove(failureKey);
-                return (refreshed.Entry, false, false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception) when (exception is HttpRequestException
-                                              or OperationCanceledException
-                                              or JsonException
-                                              or NotSupportedException)
-            {
-                RecordFailure(failureKey, unavailable: true);
-                return (stale, true, true);
-            }
+            var refreshed = new CacheEntry(envelope.Data, now);
+            cache.Set(
+                cacheKey,
+                refreshed,
+                new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = StaleDuration });
+            cache.Remove(failureKey);
+            return (refreshed.Entry, false, false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is HttpRequestException
+                                          or OperationCanceledException
+                                          or JsonException
+                                          or NotSupportedException)
+        {
+            RecordFailure(failureKey, unavailable: true);
+            return (stale, true, true);
         }
         finally
         {
-            gate.Release();
+            _requestSlots.Release();
         }
     }
 

@@ -31,10 +31,6 @@ public sealed record SpotifyTrackSnapshot(
     public long? ProviderCatalogRevision { get; init; }
 }
 
-public sealed record SpotifyPlaylistImportSnapshot(
-    SpotifyPlaylistSnapshot Playlist,
-    IReadOnlyList<SpotifyTrackSnapshot> Tracks);
-
 public sealed class SpotifyTokenResponse
 {
     [JsonPropertyName("access_token")]

@@ -161,6 +161,7 @@ public class MediaProvidersController(
             var redirectUri = provider.ResolveRedirectUri(
                 _urlResolver.GetCallbackUrls($"api/media/providers/{normalizedProviderId}/callback"));
             await provider.ExchangeCodeAndSaveAsync(payload.UserId, code, redirectUri, payload.CodeVerifier, cancellationToken);
+            _mediaLibraryImportQueue.ResumeAfterReconnect(payload.UserId, provider.ProviderId);
 
             var separator = payload.ReturnUrl.Contains('?') ? '&' : '?';
             return Redirect($"{frontendUrl}{payload.ReturnUrl}{separator}connected=true&provider={normalizedProviderId}&trigger={Uri.EscapeDataString(payload.Trigger)}");
@@ -239,22 +240,10 @@ public class MediaProvidersController(
         Guid? importId,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var reader = _mediaLibraryImportQueue.Subscribe(userId, out var subscriptionId);
+        var reader = _mediaLibraryImportQueue.Subscribe(userId, out var subscriptionId, importId);
 
         try
         {
-            if (importId.HasValue
-                && _mediaLibraryImportQueue.TryGetLatestEvent(importId.Value, out var latestEvent)
-                && latestEvent is not null
-                && string.Equals(latestEvent.ProviderId, providerId, StringComparison.OrdinalIgnoreCase))
-            {
-                yield return new SseItem<MediaLibraryImportEventDto>(latestEvent);
-                if (IsTerminalImportStatus(latestEvent.Status))
-                {
-                    yield break;
-                }
-            }
-
             await foreach (var importEvent in reader.ReadAllAsync(cancellationToken))
             {
                 if (!string.Equals(importEvent.ProviderId, providerId, StringComparison.OrdinalIgnoreCase))

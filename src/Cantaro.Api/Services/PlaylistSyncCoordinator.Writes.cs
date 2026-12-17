@@ -130,7 +130,9 @@ public sealed partial class PlaylistSyncCoordinator
             .Include(item => item.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem)
             .OrderBy(item => item.Position).ToListAsync(ct);
         var resolutions = new Dictionary<Guid, string?>();
-        var available = read.Items.ToList();
+        var available = read.Items.Select((item, index) => (Item: item, Index: index))
+            .ToLookup(item => item.Item.Identity);
+        var consumed = new HashSet<int>();
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
         var entriesById = entries.ToDictionary(entry => entry.Id);
         var unavailable = read.Link.Service == "youtube" ? UnavailableTrackIds(read.Snapshot).ToHashSet(StringComparer.Ordinal) : [];
@@ -142,7 +144,7 @@ public sealed partial class PlaylistSyncCoordinator
         foreach (var obsolete in progress.Keys.Where(id => !entriesById.ContainsKey(id)).ToList()) progress.Remove(obsolete);
         var savedIds = progress.Values.Select(saved => saved.ExternalId).OfType<string>().Distinct().ToArray();
         var rejectedIds = await FindRejectedDestinationIdsAsync(
-            savedIds.Concat(available.Select(item => item.ExternalId).OfType<string>()));
+            savedIds.Concat(read.Items.Select(item => item.ExternalId).OfType<string>()));
         // An owner rejection or a verified assignment to another track invalidates the scoped choice.
         if (savedIds.Length > 0)
         {
@@ -171,6 +173,7 @@ public sealed partial class PlaylistSyncCoordinator
         var excludedEntries = new HashSet<Guid>();
         var retainedExcluded = new Dictionary<Guid, PlaylistSyncItem>();
         var associations = new ProviderRecordingAssociations(db);
+        await LoadReuseEvidenceAsync(entries);
         try
         {
             foreach (var entry in entries)
@@ -188,12 +191,8 @@ public sealed partial class PlaylistSyncCoordinator
                     {
                         // Preserve any separate readable occurrence. The unavailable slot
                         // supplies no permission to refresh a match or export.
-                        var readable = FindOccurrence();
-                        if (readable is not null)
-                        {
-                            available.Remove(readable);
-                            retainedExcluded.Add(entry.Id, readable);
-                        }
+                        var readable = TakeOccurrence();
+                        if (readable is not null) retainedExcluded.Add(entry.Id, readable);
                         deferredEntries.Add(entry.Id);
                         resolutions[entry.Id] = readable?.ExternalId;
                         completed.Add(entry.Id);
@@ -201,15 +200,16 @@ public sealed partial class PlaylistSyncCoordinator
                         continue;
                     }
                     var exportEligible = await CanExportFromObservationAsync(entry);
-                    // Revalidate durable choices through the resolver before any read/attached
-                    // shortcut. An automatic search checkpoint has no such precedence.
+                    // Revalidate durable choices through the resolver before a read or attached shortcut.
                     var manualChoice = exportEligible && progress.TryGetValue(entry.Id, out var confirmed)
                         && confirmed.ManualConfirmation && PlaylistMatchingProgress.CanReuse(confirmed, entry, link);
-                    var confirmedId = manualChoice ? await provider.ResolveAsync(read.Account, entry, ct) : null;
-                    // A different ID's occurrence belongs to a later duplicate entry.
-                    // Consume a matching occurrence when the manual choice is already present.
-                    var occurrence = FindOccurrence(manualChoice, confirmedId);
-                    if (occurrence is not null) available.Remove(occurrence);
+                    var confirmedId = manualChoice ? await provider.ResolveConfirmedAsync(read.Account, entry, ct) : null;
+                    if (manualChoice && confirmedId is null)
+                    {
+                        progress.Remove(entry.Id);
+                        manualChoice = false;
+                    }
+                    var occurrence = TakeOccurrence(manualChoice, confirmedId);
                     if (!exportEligible || occurrence?.ExternalId is { } occurrenceId && rejectedIds.Contains(occurrenceId))
                     {
                         // Keep an observed occurrence, but do not derive fresh
@@ -253,16 +253,18 @@ public sealed partial class PlaylistSyncCoordinator
                         id = await provider.ResolveAsync(read.Account, entry, ct);
                     }
 
-                    PlaylistSyncItem? FindOccurrence(bool requireId = false, string? requiredId = null)
+                    PlaylistSyncItem? TakeOccurrence(bool requireId = false, string? requiredId = null)
                     {
-                        var candidates = available.Where(item => item.Identity == identity
-                            && (!requireId || item.ExternalId == requiredId));
+                        var candidates = available[identity].Where(item => !consumed.Contains(item.Index)
+                            && (!requireId || item.Item.ExternalId == requiredId));
                         bool CanConsume(PlaylistSyncItem item) => item.DestinationBinding is not { } binding
                             || binding.EntryId == entry.Id || !remainingEntries.Contains(binding.EntryId);
-                        return candidates.FirstOrDefault(item => item.DestinationBinding?.EntryId == entry.Id)
-                            ?? candidates.FirstOrDefault(item => CanConsume(item)
-                                && entry.TrackObservationId is { } observationId && item.ObservationId == observationId)
-                            ?? candidates.FirstOrDefault(CanConsume);
+                        var match = candidates.FirstOrDefault(item => item.Item.DestinationBinding?.EntryId == entry.Id);
+                        if (match.Item is null && entry.TrackObservationId is { } observationId)
+                            match = candidates.FirstOrDefault(item => CanConsume(item.Item) && item.Item.ObservationId == observationId);
+                        if (match.Item is null) match = candidates.FirstOrDefault(item => CanConsume(item.Item));
+                        if (match.Item is not null) consumed.Add(match.Index);
+                        return match.Item;
                     }
                 }
                 catch (PlatformApiException ex) when (ex.Code is "no_match" or "ambiguous_match") { id = null; }
@@ -360,6 +362,8 @@ public sealed partial class PlaylistSyncCoordinator
             .Include(item => item.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem)
             .Include(item => item.Track).ThenInclude(track => track!.ProviderItems)
             .ToListAsync(ct);
+        associations = new ProviderRecordingAssociations(db);
+        await LoadReuseEvidenceAsync(finalEntries);
         foreach (var entry in finalEntries)
         {
             if (resolutions.GetValueOrDefault(entry.Id) is null || excludedEntries.Contains(entry.Id)
@@ -463,6 +467,10 @@ public sealed partial class PlaylistSyncCoordinator
                 throw new PlatformApiException("playlist_verification_failed",
                     "The platform did not retain the requested tracks. Cantaro will retry from fresh state.", 502);
         }
+
+        Task LoadReuseEvidenceAsync(IEnumerable<PlaylistEntry> batch)
+            => associations.LoadReuseEvidenceAsync(batch.Select(entry => entry.TrackObservation)
+                .OfType<TrackObservation>(), playlist.UserId, ct);
 
         async Task<bool> CanExportFromObservationAsync(PlaylistEntry entry)
         {

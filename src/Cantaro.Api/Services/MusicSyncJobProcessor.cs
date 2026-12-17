@@ -12,7 +12,8 @@ public sealed class MusicSyncJobProcessor(
     IPlatformRegistry platformRegistry,
     MusicSyncThrottleService throttleService,
     ILogger<MusicSyncJobProcessor> logger,
-    OutboundPlaylistSyncService outboundSync)
+    OutboundPlaylistSyncService outboundSync,
+    MusicSyncJobEvents? events = null)
 {
     private readonly ApplicationDbContext _dbContext = dbContext;
     private readonly IPlatformRegistry _platformRegistry = platformRegistry;
@@ -31,17 +32,36 @@ public sealed class MusicSyncJobProcessor(
             .Where(item => item.Status == MusicSyncJobStatuses.Queued || item.Status == MusicSyncJobStatuses.Running)
             .Where(item => !_dbContext.ConnectedServiceAccounts.Any(account =>
                 account.Id == item.ConnectedServiceAccountId && account.ConnectionState == "reconnect_required"));
-        var ids = await candidates
+        var checkpoints = await candidates
             .OrderBy(item => item.CreatedAt)
             .ThenBy(item => item.Id)
-            .Select(item => item.Id).ToListAsync(cancellationToken);
-        if (ids.Count == 0) return false;
+            .Select(item => new
+            {
+                item.Id, item.UserId, item.Service, item.ConnectedServiceAccountId,
+                item.ProcessedPlaylistCount, item.PlaylistsJson,
+                CurrentExternalAccountId = _dbContext.ConnectedServiceAccounts
+                    .Where(account => account.Id == item.ConnectedServiceAccountId
+                        && account.UserId == item.UserId && account.Service == item.Service
+                        && account.ConnectionState == "connected")
+                    .Select(account => account.ExternalAccountId).FirstOrDefault()
+            }).ToListAsync(cancellationToken);
 
-        // A dedicated session keeps the claim across EF transactions and provider calls.
-        // PostgreSQL releases the lock when the session ends, including on process exit.
-        await using var claim = await OpenClaimConnectionAsync(cancellationToken);
-        foreach (var id in ids)
+        foreach (var checkpoint in checkpoints)
         {
+            // Revalidate after taking the claim. Another worker may have changed the checkpoint.
+            var next = ReadNextPlaylist(checkpoint.PlaylistsJson, checkpoint.ProcessedPlaylistCount);
+            if (next?.RetryAt > DateTimeOffset.UtcNow) continue;
+            if (next?.MappingId is { } mappingId && checkpoint.ConnectedServiceAccountId is { } accountId
+                && !string.IsNullOrWhiteSpace(next.ExternalAccountId)
+                && next.ExternalAccountId == checkpoint.CurrentExternalAccountId
+                && await outboundSync.IsJobLinkAwaitingSyncAsync(
+                    new(checkpoint.UserId, accountId, next.ExternalAccountId), checkpoint.Service, mappingId,
+                    next.CantaroPlaylistId, DestinationId(next), IncompatibleMode(next), cancellationToken))
+                continue;
+
+            var id = checkpoint.Id;
+            // A dedicated session keeps the claim across EF transactions and provider calls.
+            await using var claim = await OpenClaimConnectionAsync(cancellationToken);
             if (claim is not null && !await SetClaimAsync(claim, id, acquire: true, cancellationToken))
                 continue;
             try
@@ -60,14 +80,27 @@ public sealed class MusicSyncJobProcessor(
         return false;
     }
 
+    private static JobPlaylist? ReadNextPlaylist(string json, int index)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<List<JobPlaylist>>(json)?.ElementAtOrDefault(index);
+        }
+        catch (JsonException)
+        {
+            // Let the claimed job report the invalid checkpoint as a failure.
+            return null;
+        }
+    }
+
     private async Task<NpgsqlConnection?> OpenClaimConnectionAsync(CancellationToken cancellationToken)
     {
         if (!_dbContext.Database.IsNpgsql()) return null;
         var source = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
         var settings = new NpgsqlConnectionStringBuilder(source.ConnectionString)
         {
-            Pooling = false,
-            Multiplexing = false
+            Multiplexing = false,
+            NoResetOnClose = false
         };
         var connection = await source.CloneWithAsync(settings.ConnectionString, cancellationToken);
         try
@@ -137,114 +170,45 @@ public sealed class MusicSyncJobProcessor(
                     dispatchAccount = account with { ExpectedExternalAccountId = expected };
                 }
                 ServicePlaylistMapping? link = null;
-                if (playlist.MappingId is { } mappingId)
+                if (playlist.MappingId is not null)
                 {
-                    link = await outboundSync.FindJobLinkAsync(dispatchAccount, job.Service,
-                        mappingId, playlist.CantaroPlaylistId, DestinationId(playlist), cancellationToken);
-                    if (playlist.CantaroPlaylistId.HasValue ? link?.SyncMode == "import_only" : link?.SyncMode == "from_cantaro")
-                        link = null;
+                    link = await FindCheckpointLinkAsync(dispatchAccount, job.Service, playlist, cancellationToken);
                     if (OutboundPlaylistSyncService.IsAwaitingSync(link)) return didWork;
                 }
 
-                var lastPersistedSongCount = -1;
-                string? lastPersistedSongName = null;
-                var lastProgressWriteAt = DateTimeOffset.MinValue;
                 if (!didWork)
                 {
                     job.Status = MusicSyncJobStatuses.Running;
                     job.StartedAt ??= DateTimeOffset.UtcNow;
-                    job.UpdatedAt = DateTimeOffset.UtcNow;
-                    await _dbContext.SaveChangesAsync(cancellationToken);
                 }
                 didWork = true;
                 job.CurrentPlaylistName = playlist.Name;
                 job.CurrentSongName = null;
                 job.UpdatedAt = DateTimeOffset.UtcNow;
-                await _dbContext.SaveChangesAsync(cancellationToken);
+                await SaveProgressAsync(job, cancellationToken);
 
                 BatchSyncResult result;
                 try
                 {
-                    Guid cantaroPlaylistId;
-                    var servicePlaylistId = playlist.Id;
-                    if (outboundSync.UsesCoordinator && job.Service is ("youtube" or "spotify"))
-                    {
-                        if (playlist.MappingId is null)
-                            link = await DispatchLinkedAsync(platform, dispatchAccount, job, playlist, recordedId =>
-                            {
-                                playlists[index] = playlist with { MappingId = recordedId, RetryAt = null };
-                                job.PlaylistsJson = JsonSerializer.Serialize(playlists);
-                            }, cancellationToken);
-
-                        if (OutboundPlaylistSyncService.IsAwaitingSync(link))
+                    if (playlist.MappingId is null)
+                        link = await DispatchLinkedAsync(platform, dispatchAccount, job, playlist, recordedId =>
                         {
-                            await PauseJobAsync(jobId, cancellationToken);
-                            return true;
-                        }
-                        link = OutboundPlaylistSyncService.RequireSyncSuccess(link);
-                        cantaroPlaylistId = link.PlaylistId;
-                        servicePlaylistId = link.ServicePlaylistId;
-                    }
-                    else if (playlist.CantaroPlaylistId is { } sourcePlaylistId)
-                    {
-                        cantaroPlaylistId = await outboundSync.SyncAsync(
-                            dispatchAccount,
-                            job.Service,
-                            sourcePlaylistId,
-                            DestinationId(playlist),
-                            cancellationToken);
-                        servicePlaylistId = await _dbContext.ServicePlaylistMappings.AsNoTracking()
-                            .Where(mapping => mapping.PlaylistId == sourcePlaylistId
-                                && mapping.ConnectedServiceAccountId == connectedServiceAccountId
-                                && mapping.Service == job.Service && mapping.State == "active"
-                                && mapping.ExternalAccountId == dispatchAccount.ExpectedExternalAccountId
-                                && mapping.SyncMode != "import_only")
-                            .Select(mapping => mapping.ServicePlaylistId)
-                            .SingleAsync(cancellationToken);
-                    }
-                    else
-                    {
-                        cantaroPlaylistId = await platform.SyncPlaylistAsync(
-                            dispatchAccount,
-                            playlist.Id,
-                            async (progress, progressCancellationToken) =>
-                            {
-                                var boundedCount = Math.Clamp(progress.ProcessedSongCount, 0, playlist.SongCount);
-                                if (boundedCount == lastPersistedSongCount
-                                    && string.Equals(
-                                        progress.CurrentSongName,
-                                        lastPersistedSongName,
-                                        StringComparison.Ordinal))
-                                {
-                                    return;
-                                }
+                            playlists[index] = playlist with { MappingId = recordedId, RetryAt = null };
+                            job.PlaylistsJson = JsonSerializer.Serialize(playlists);
+                        }, cancellationToken);
 
-                                var now = DateTimeOffset.UtcNow;
-                                var isFinalUpdate = boundedCount == playlist.SongCount
-                                    && progress.CurrentSongName == null;
-                                if (!isFinalUpdate && now - lastProgressWriteAt < TimeSpan.FromSeconds(1))
-                                {
-                                    return;
-                                }
-
-                                job.ProcessedSongCount = Math.Min(
-                                    job.SongCount,
-                                    processedBeforePlaylist + boundedCount);
-                                job.CurrentSongName = progress.CurrentSongName;
-                                job.UpdatedAt = now;
-                                lastPersistedSongCount = boundedCount;
-                                lastPersistedSongName = progress.CurrentSongName;
-                                lastProgressWriteAt = now;
-                                await _dbContext.SaveChangesAsync(progressCancellationToken);
-                            },
-                            cancellationToken);
+                    if (OutboundPlaylistSyncService.IsAwaitingSync(link))
+                    {
+                        await PauseJobAsync(jobId, cancellationToken);
+                        return true;
                     }
+                    link = OutboundPlaylistSyncService.RequireSyncSuccess(link);
                     result = new BatchSyncResult
                     {
-                        ServicePlaylistId = servicePlaylistId,
+                        ServicePlaylistId = link.ServicePlaylistId,
                         PlaylistName = playlist.Name,
                         Success = true,
-                        CantaroPlaylistId = cantaroPlaylistId.ToString()
+                        CantaroPlaylistId = link.PlaylistId.ToString()
                     };
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -301,7 +265,7 @@ public sealed class MusicSyncJobProcessor(
                 job.CurrentSongName = null;
                 job.ResultsJson = JsonSerializer.Serialize(results);
                 job.UpdatedAt = DateTimeOffset.UtcNow;
-                await _dbContext.SaveChangesAsync(cancellationToken);
+                await SaveProgressAsync(job, cancellationToken);
             }
 
             job.StartedAt ??= DateTimeOffset.UtcNow;
@@ -312,7 +276,7 @@ public sealed class MusicSyncJobProcessor(
             job.CompletedAt = DateTimeOffset.UtcNow;
             job.UpdatedAt = job.CompletedAt.Value;
             _throttleService.AddUsage(job.UserId, job.Service, job.EstimatedNewSongCount, job.CompletedAt.Value);
-            await _dbContext.SaveChangesAsync(cancellationToken);
+            await SaveProgressAsync(job, cancellationToken);
 
             _logger.LogInformation(
                 "Music sync job {JobId} completed: {SuccessCount} succeeded, {FailureCount} failed",
@@ -327,7 +291,7 @@ public sealed class MusicSyncJobProcessor(
             job.CurrentPlaylistName = null;
             job.CurrentSongName = null;
             job.UpdatedAt = DateTimeOffset.UtcNow;
-            await _dbContext.SaveChangesAsync(CancellationToken.None);
+            await SaveProgressAsync(job, CancellationToken.None);
             throw;
         }
         catch (PlatformReconnectRequiredException)
@@ -343,7 +307,7 @@ public sealed class MusicSyncJobProcessor(
             job.CurrentSongName = null;
             job.CompletedAt = DateTimeOffset.UtcNow;
             job.UpdatedAt = job.CompletedAt.Value;
-            await _dbContext.SaveChangesAsync(CancellationToken.None);
+            await SaveProgressAsync(job, CancellationToken.None);
             _logger.LogError(ex, "Music sync job {JobId} failed", jobId);
         }
         return true;
@@ -379,6 +343,17 @@ public sealed class MusicSyncJobProcessor(
     private static string? DestinationId(JobPlaylist playlist)
         => string.IsNullOrWhiteSpace(playlist.Id) ? null : playlist.Id;
 
+    private async Task<ServicePlaylistMapping?> FindCheckpointLinkAsync(
+        PlatformAccountContext account, string service, JobPlaylist playlist, CancellationToken ct)
+    {
+        var link = await outboundSync.FindJobLinkAsync(account, service, playlist.MappingId,
+            playlist.CantaroPlaylistId, DestinationId(playlist), ct);
+        return link?.SyncMode == IncompatibleMode(playlist) ? null : link;
+    }
+
+    private static string IncompatibleMode(JobPlaylist playlist)
+        => playlist.CantaroPlaylistId.HasValue ? "import_only" : "from_cantaro";
+
     private async Task PauseJobAsync(Guid jobId, CancellationToken cancellationToken)
         => await PauseJobAsync(await ReloadJobAsync(jobId, cancellationToken), cancellationToken);
 
@@ -387,7 +362,13 @@ public sealed class MusicSyncJobProcessor(
         job.Status = MusicSyncJobStatuses.Queued;
         job.CurrentSongName = null;
         job.UpdatedAt = DateTimeOffset.UtcNow;
+        await SaveProgressAsync(job, cancellationToken);
+    }
+
+    private async Task SaveProgressAsync(MusicSyncJob job, CancellationToken cancellationToken)
+    {
         await _dbContext.SaveChangesAsync(cancellationToken);
+        events?.Publish(job.Id);
     }
 
     private async Task<MusicSyncJob> ReloadJobAsync(Guid jobId, CancellationToken cancellationToken)

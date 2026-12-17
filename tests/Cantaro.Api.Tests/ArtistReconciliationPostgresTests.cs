@@ -12,9 +12,9 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-[Collection("Artist reconciliation PostgreSQL")]
 public sealed class ArtistReconciliationPostgresTests
 {
+    private const int ObservationOwnerId = 9002;
     private const string Mbid = "0d5f4b04-3be8-427a-8c24-23b1454b2f31";
 
     [PostgresTheory]
@@ -25,13 +25,16 @@ public sealed class ArtistReconciliationPostgresTests
     public async Task ExistingCreditlessTrackRace_ReloadsWinningCreditWithoutLosingPendingImport(
         bool distinctIdentity, bool explicitTransaction)
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
+        schema.Db.Users.Add(TestUserFactory.Create(ObservationOwnerId, "artist-observation@example.test"));
+        await schema.Db.SaveChangesAsync();
         Guid trackId;
         Guid observationId;
         Guid artistId;
         var incoming = Identity() with { Role = TrackArtistRole.Featured, JoinPhrase = " feat. " };
         var alternative = incoming with { ExternalId = "different", ProfileUrl = "https://open.spotify.com/artist/different" };
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             var track = await ResolvePublicAsync(setup,Snapshot("existing") with {
                 ArtistIdentities = [incoming], Isrc = "USABC2400001" }, DateTimeOffset.UtcNow, default);
@@ -50,8 +53,8 @@ public sealed class ArtistReconciliationPostgresTests
         }
 
         var failures = new IdentityFailures();
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options).AddInterceptors(failures).Options;
-        await using var winner = new ApplicationDbContext(schema.Options);
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schemaOptions).AddInterceptors(failures).Options;
+        await using var winner = new ApplicationDbContext(schemaOptions);
         await using var loser = new ApplicationDbContext(options);
         await using var transaction = explicitTransaction ? await loser.Database.BeginTransactionAsync() : null;
         TrackObservation? precedingObservation = null;
@@ -88,12 +91,12 @@ public sealed class ArtistReconciliationPostgresTests
             // and leave the outer transaction active and uncommitted.
             Assert.Same(transaction, loser.Database.CurrentTransaction);
             Assert.True(await loser.TrackObservations.AnyAsync(o => o.Id == precedingObservation!.Id));
-            await using var outside = new ApplicationDbContext(schema.Options);
+            await using var outside = new ApplicationDbContext(schemaOptions);
             Assert.False(await outside.TrackObservations.AnyAsync(o => o.Id == precedingObservation!.Id));
             await transaction.CommitAsync();
         }
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         var credit = await verify.TrackArtistCredits.SingleAsync(c => c.TrackId == trackId);
         Assert.Equal(winningCreditId, credit.Id);
         Assert.NotEqual(tentativeCreditId, credit.Id);
@@ -106,8 +109,10 @@ public sealed class ArtistReconciliationPostgresTests
         Assert.Equal(0, credit.SourceCreditPosition);
         Assert.Equal(winningCreditId, loser.TrackArtistCredits.Local.Single(credit => credit.TrackId == trackId).Id);
         Assert.Equal(previousAttempts + 2, failures.Attempts);
-        Assert.Equal([distinctIdentity ? "IX_TrackArtistCredits_TrackId_Position"
-            : "IX_TrackArtistCredits_TrackId_ArtistId_Role"], failures.Constraints);
+        var constraint = Assert.Single(failures.Constraints);
+        // The same artist and role can violate both indexes. PostgreSQL reports the first one it checks.
+        Assert.True(constraint == "IX_TrackArtistCredits_TrackId_Position"
+            || (!distinctIdentity && constraint == "IX_TrackArtistCredits_TrackId_ArtistId_Role"), constraint);
         var conflicts = await verify.ArtistReconciliationConflicts.ToArrayAsync();
         if (distinctIdentity)
         {
@@ -150,10 +155,13 @@ public sealed class ArtistReconciliationPostgresTests
     [InlineData(true, true)]
     public async Task SpotifyImports_SeparateContextsRetryRealIdentityCollisionWithoutLosingPendingImport(bool explicitTransaction, bool withMbid)
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
+        schema.Db.Users.Add(TestUserFactory.Create(ObservationOwnerId, "artist-observation@example.test"));
+        await schema.Db.SaveChangesAsync();
         var failures = new IdentityFailures();
-        var loserOptions = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options).AddInterceptors(failures).Options;
-        await using var first = new ApplicationDbContext(schema.Options);
+        var loserOptions = new DbContextOptionsBuilder<ApplicationDbContext>(schemaOptions).AddInterceptors(failures).Options;
+        await using var first = new ApplicationDbContext(schemaOptions);
         await using var second = new ApplicationDbContext(loserOptions);
         await using var transaction = explicitTransaction ? await second.Database.BeginTransactionAsync() : null;
         var now = DateTimeOffset.UtcNow;
@@ -162,7 +170,7 @@ public sealed class ArtistReconciliationPostgresTests
         var firstTrack = await ResolvePublicAsync(first,Snapshot("one") with { ArtistIdentities = [identity] }, now, default);
         var secondTrack = await ResolvePublicAsync(second,Snapshot("two") with { ArtistIdentities = [identity] }, now, default);
         var thirdTrack = await ResolvePublicAsync(second,Snapshot("three") with { ArtistIdentities = [identity] }, now, default);
-        var observation = new TrackObservation { InputKind = ObservationInputKind.Private, Id = Guid.NewGuid(), OwnerUserId = 9002, SourceType = "spotify", ExternalId = "two",
+        var observation = new TrackObservation { InputKind = ObservationInputKind.Private, Id = Guid.NewGuid(), OwnerUserId = ObservationOwnerId, SourceType = "spotify", ExternalId = "two",
             Title = "Song two", Artist = "Shared artist", TrackId = secondTrack.Id, MatchStatus = TrackMatchingStatuses.Matched };
         second.TrackObservations.Add(observation);
         await first.SaveChangesAsync();
@@ -171,7 +179,7 @@ public sealed class ArtistReconciliationPostgresTests
         else await second.SaveChangesAsync();
         if (transaction != null) await transaction.CommitAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         var artist = await verify.Artists.SingleAsync();
         var links = await verify.ArtistProviderLinks.ToArrayAsync();
         Assert.Equal(withMbid ? 2 : 1, links.Length);
@@ -208,10 +216,11 @@ public sealed class ArtistReconciliationPostgresTests
     [PostgresFact]
     public async Task MusicBrainzCatalogMatch_RetriesArtistIdentityCollisionThroughActualMatchingSave()
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
         Guid observationId;
         TrackMatchSearchCandidate candidate;
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             const int ownerUserId = 9001;
             setup.Users.Add(TestUserFactory.Create(ownerUserId, "artist-catalog-match@example.com"));
@@ -243,7 +252,7 @@ public sealed class ArtistReconciliationPostgresTests
         }
         var failures = new IdentityFailures(async () =>
         {
-            await using var winner = new ApplicationDbContext(schema.Options);
+            await using var winner = new ApplicationDbContext(schemaOptions);
             var track = new Track { Id = Guid.NewGuid() };
             winner.Tracks.Add(track);
             var item = await winner.ProviderCatalogItems.SingleAsync(row => row.ExternalId == "winner-recording");
@@ -251,12 +260,12 @@ public sealed class ArtistReconciliationPostgresTests
                 providerOrigin: true, default);
             await winner.SaveChangesAsync();
         });
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options).AddInterceptors(failures).Options;
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schemaOptions).AddInterceptors(failures).Options;
         await using var db = new ApplicationDbContext(options);
         var matcher = new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance);
         await matcher.CreateTrackFromMatchAsync(observationId, candidate, default);
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         var artist = await verify.Artists.SingleAsync();
         Assert.Equal(Mbid, (await verify.ArtistProviderLinks.SingleAsync(l => l.ArtistId == artist.Id && l.Provider == "musicbrainz")).ExternalId);
         Assert.Equal(2, await verify.TrackArtistCredits.CountAsync());
@@ -272,9 +281,10 @@ public sealed class ArtistReconciliationPostgresTests
     [PostgresFact]
     public async Task IdentityRace_WithConflictingWinnerRemainsReviewableWithoutMerging()
     {
-        await using var schema = await Schema.CreateAsync();
-        await using var winner = new ApplicationDbContext(schema.Options);
-        await using var loser = new ApplicationDbContext(schema.Options);
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
+        await using var winner = new ApplicationDbContext(schemaOptions);
+        await using var loser = new ApplicationDbContext(schemaOptions);
         var firstTrack = await ResolvePublicAsync(winner,Snapshot("one") with {
             ArtistIdentities = [Identity() with { MusicBrainzArtistId = Mbid }] }, DateTimeOffset.UtcNow, default);
         var secondTrack = await ResolvePublicAsync(loser,Snapshot("two") with {
@@ -283,7 +293,7 @@ public sealed class ArtistReconciliationPostgresTests
         await winner.SaveChangesAsync();
         await loser.SaveChangesAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         Assert.Equal(Mbid, (await verify.ArtistProviderLinks.SingleAsync(l => l.Provider == "musicbrainz")).ExternalId);
         Assert.Equal(firstTrack.Id, (await verify.TrackArtistCredits.SingleAsync()).TrackId);
         Assert.Empty(secondTrack.ArtistCredits);
@@ -299,10 +309,11 @@ public sealed class ArtistReconciliationPostgresTests
     [InlineData(true)]
     public async Task ExistingCreditPromotionRace_ReplaysOriginalCreditWithoutMergingIdentifiedArtists(bool identified)
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
         Guid trackId;
         Guid originalArtistId;
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             var originalIdentity = new ArtistCreditMetadata { Name = "Shared artist", Provider = "spotify",
                 ExternalId = "shared", ProfileUrl = "https://open.spotify.com/artist/shared",
@@ -317,11 +328,11 @@ public sealed class ArtistReconciliationPostgresTests
             trackId = original.Id;
             originalArtistId = original.ArtistCredits.Single().ArtistId;
         }
-        await using var loser = new ApplicationDbContext(schema.Options);
+        await using var loser = new ApplicationDbContext(schemaOptions);
         var incomingIdentity = Identity() with { MusicBrainzArtistId = identified ? "82e3e1de-9243-4e58-b2d2-796c64f76c82" : null };
         await ResolvePublicAsync(loser,Snapshot("two-loser") with { Isrc = "USABC2400001", Name = "Shared recording",
             ArtistIdentities = [incomingIdentity] }, DateTimeOffset.UtcNow, default);
-        await using (var winner = new ApplicationDbContext(schema.Options))
+        await using (var winner = new ApplicationDbContext(schemaOptions))
         {
             await ResolvePublicAsync(winner,Snapshot("one") with { Isrc = "USABC2400001", Name = "Shared recording",
                 ArtistIdentities = [incomingIdentity] }, DateTimeOffset.UtcNow, default);
@@ -329,7 +340,7 @@ public sealed class ArtistReconciliationPostgresTests
         }
         await loser.SaveChangesAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         var providerArtist = (await verify.ArtistProviderLinks.SingleAsync(l => l.Provider == "spotify")).ArtistId;
         var credit = await verify.TrackArtistCredits.SingleAsync(c => c.TrackId == trackId);
         Assert.Equal(identified ? originalArtistId : providerArtist, credit.ArtistId);
@@ -342,9 +353,10 @@ public sealed class ArtistReconciliationPostgresTests
     [PostgresFact]
     public async Task ConcurrentDifferentIdsOnSameAnonymousArtist_PreserveWinningLinkAndRecordConflict()
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
         Guid trackId;
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             var track = await ResolvePublicAsync(setup,Snapshot("initial") with {
                 ArtistIdentities = [new ArtistCreditMetadata { Name = "Shared artist" }], Isrc = "USABC2400001",
@@ -353,8 +365,8 @@ public sealed class ArtistReconciliationPostgresTests
             trackId = track.Id;
         }
         var failures = new IdentityFailures();
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options).AddInterceptors(failures).Options;
-        await using var winner = new ApplicationDbContext(schema.Options);
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schemaOptions).AddInterceptors(failures).Options;
+        await using var winner = new ApplicationDbContext(schemaOptions);
         await using var loser = new ApplicationDbContext(options);
         await ResolvePublicAsync(winner,Snapshot("winner") with { Isrc = "USABC2400001", Name = "Shared recording" }, DateTimeOffset.UtcNow, default);
         await ResolvePublicAsync(loser,Snapshot("loser") with { Isrc = "USABC2400001", Name = "Shared recording",
@@ -362,7 +374,7 @@ public sealed class ArtistReconciliationPostgresTests
         await winner.SaveChangesAsync();
         await loser.SaveChangesAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         Assert.Single(await verify.Artists.ToArrayAsync());
         Assert.Equal("shared", (await verify.ArtistProviderLinks.SingleAsync()).ExternalId);
         Assert.Equal(trackId, (await verify.TrackArtistCredits.SingleAsync()).TrackId);
@@ -375,8 +387,9 @@ public sealed class ArtistReconciliationPostgresTests
     [PostgresFact]
     public async Task LegacyAggregateReplacementRace_ReplaysDeletedAndAddedCreditsAsOneCollaboration()
     {
-        await using var schema = await Schema.CreateAsync();
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             await ResolvePublicAsync(setup,Snapshot("two") with {
                 Artist = "Alpha feat. Beta", ArtistNames = ["Alpha feat. Beta"],
@@ -384,8 +397,8 @@ public sealed class ArtistReconciliationPostgresTests
                 Name = "Shared recording" }, DateTimeOffset.UtcNow, default);
             await setup.SaveChangesAsync();
         }
-        await using var winner = new ApplicationDbContext(schema.Options);
-        await using var loser = new ApplicationDbContext(schema.Options);
+        await using var winner = new ApplicationDbContext(schemaOptions);
+        await using var loser = new ApplicationDbContext(schemaOptions);
         var alpha = Identity() with { Name = "Alpha", ExternalId = "alpha", MusicBrainzArtistId = Mbid };
         var beta = Identity() with { Name = "Beta", ExternalId = "beta", MusicBrainzArtistId = "82e3e1de-9243-4e58-b2d2-796c64f76c82" };
         await ResolvePublicAsync(winner,Snapshot("one") with {
@@ -397,7 +410,7 @@ public sealed class ArtistReconciliationPostgresTests
         await winner.SaveChangesAsync();
         await loser.SaveChangesAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         var credits = await verify.TrackArtistCredits.Where(c => c.TrackId == track.Id).OrderBy(c => c.Position).ToArrayAsync();
         Assert.Equal(["Alpha", "Beta"], credits.Select(c => c.CreditedName));
         Assert.Equal(3, await verify.Artists.CountAsync()); // Original anonymous row is retained for other references.
@@ -412,7 +425,10 @@ public sealed class ArtistReconciliationPostgresTests
     [InlineData(true, true)]
     public async Task ConcurrentConflictEvidence_DeduplicatesWithoutLosingPendingImport(bool reordered, bool explicitTransaction)
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
+        schema.Db.Users.Add(TestUserFactory.Create(ObservationOwnerId, "artist-observation@example.test"));
+        await schema.Db.SaveChangesAsync();
         var alpha = Identity() with { Name = "Alpha", ExternalId = "alpha", MusicBrainzArtistId = Mbid };
         var beta = Identity() with { Name = "Beta", ExternalId = "beta", MusicBrainzArtistId = "82e3e1de-9243-4e58-b2d2-796c64f76c82" };
         var original = Snapshot("existing") with {
@@ -421,7 +437,7 @@ public sealed class ArtistReconciliationPostgresTests
         Guid observationId;
         Guid[] canonicalArtists;
         DateTimeOffset originalMappingAssociationVerifiedAt;
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             var track = await ResolvePublicAsync(setup,original, DateTimeOffset.UtcNow, default);
             var observation = Observation("existing", track.Id);
@@ -435,8 +451,8 @@ public sealed class ArtistReconciliationPostgresTests
         }
 
         var failures = new IdentityFailures();
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options).AddInterceptors(failures).Options;
-        await using var winner = new ApplicationDbContext(schema.Options);
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schemaOptions).AddInterceptors(failures).Options;
+        await using var winner = new ApplicationDbContext(schemaOptions);
         await using var loser = new ApplicationDbContext(options);
         await using var transaction = explicitTransaction ? await loser.Database.BeginTransactionAsync() : null;
         TrackObservation? precedingObservation = null;
@@ -472,7 +488,7 @@ public sealed class ArtistReconciliationPostgresTests
         await loser.SaveChangesAsync();
         if (transaction != null) await transaction.CommitAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         var conflicts = await verify.ArtistReconciliationConflicts.ToArrayAsync();
         Assert.Equal(winningConflictIds, conflicts.Select(c => c.Id).Order());
         Assert.Equal(evidence, conflicts.Select(c => c.IdentityConflictJson).Order());
@@ -508,11 +524,14 @@ public sealed class ArtistReconciliationPostgresTests
     [InlineData(true, true)]
     public async Task EvidenceAndIdentityCollisions_InEitherOrderPreservePendingImport(bool identityFirst, bool explicitTransaction)
     {
-        await using var schema = await Schema.CreateAsync();
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var schemaOptions = CreateContextOptions(schema);
+        schema.Db.Users.Add(TestUserFactory.Create(ObservationOwnerId, "artist-observation@example.test"));
+        await schema.Db.SaveChangesAsync();
         var original = Snapshot("existing") with { Isrc = "USABC2400001",
             ArtistIdentities = [Identity() with { MusicBrainzArtistId = Mbid }] };
         Guid trackId;
-        await using (var setup = new ApplicationDbContext(schema.Options))
+        await using (var setup = new ApplicationDbContext(schemaOptions))
         {
             var track = await ResolvePublicAsync(setup,original, DateTimeOffset.UtcNow, default);
             await setup.SaveChangesAsync();
@@ -522,8 +541,8 @@ public sealed class ArtistReconciliationPostgresTests
         var conflicting = original with { Id = "conflicting-existing", ArtistIdentities = [Identity() with { ExternalId = "conflicting" }] };
         var pending = Snapshot("pending") with { Artist = "New artist", ArtistNames = ["New artist"],
             ArtistIdentities = [Identity() with { Name = "New artist", ExternalId = "new-artist" }] };
-        await using var evidenceWinner = new ApplicationDbContext(schema.Options);
-        await using var identityWinner = new ApplicationDbContext(schema.Options);
+        await using var evidenceWinner = new ApplicationDbContext(schemaOptions);
+        await using var identityWinner = new ApplicationDbContext(schemaOptions);
         var conflictItem = await SeedPublicCatalogItemAsync(evidenceWinner, conflicting, now, default);
         await ReconcilePublicCatalogCreditsAsync(evidenceWinner, trackId, conflictItem.Id, now, default);
         var winningTrack = await ResolvePublicAsync(identityWinner,pending with {
@@ -536,7 +555,7 @@ public sealed class ArtistReconciliationPostgresTests
             if (identityFirst) await evidenceWinner.SaveChangesAsync();
             else await identityWinner.SaveChangesAsync();
         });
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schema.Options).AddInterceptors(failures).Options;
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>(schemaOptions).AddInterceptors(failures).Options;
         await using var loser = new ApplicationDbContext(options);
         await using var transaction = explicitTransaction ? await loser.Database.BeginTransactionAsync() : null;
         await ReconcilePublicCatalogCreditsAsync(loser, trackId, conflictItem.Id, now, default);
@@ -549,7 +568,7 @@ public sealed class ArtistReconciliationPostgresTests
         await loser.SaveChangesAsync();
         if (transaction != null) await transaction.CommitAsync();
 
-        await using var verify = new ApplicationDbContext(schema.Options);
+        await using var verify = new ApplicationDbContext(schemaOptions);
         Assert.Equal(3, failures.Attempts);
         string evidenceConstraint = "IX_ArtistReconciliationConflicts_TrackId_EvidenceKey";
         string identityConstraint = "IX_ArtistProviderLinks_Provider_ExternalId";
@@ -570,6 +589,11 @@ public sealed class ArtistReconciliationPostgresTests
         Assert.Equal(4, await verify.ProviderCatalogItems.CountAsync());
         Assert.DoesNotContain(loser.ChangeTracker.Entries(), e => e.State == EntityState.Added);
     }
+
+    private static DbContextOptions<ApplicationDbContext> CreateContextOptions(PostgresTestSchema schema) =>
+        new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(schema.Db.Database.GetConnectionString())
+            .Options;
 
     private static async Task<Track> ResolvePublicAsync(ApplicationDbContext db, SpotifyTrackSnapshot snapshot,
         DateTimeOffset now, CancellationToken cancellationToken)
@@ -667,7 +691,7 @@ public sealed class ArtistReconciliationPostgresTests
     }
 
     private static TrackObservation Observation(string externalId, Guid trackId) => new() {
-        InputKind = ObservationInputKind.Private, Id = Guid.NewGuid(), OwnerUserId = 9002, SourceType = "spotify", ExternalId = externalId, Title = $"Observation {externalId}",
+        InputKind = ObservationInputKind.Private, Id = Guid.NewGuid(), OwnerUserId = ObservationOwnerId, SourceType = "spotify", ExternalId = externalId, Title = $"Observation {externalId}",
         Artist = "Shared artist", TrackId = trackId, MatchStatus = TrackMatchingStatuses.Matched };
 
     private static ArtistCreditMetadata Identity() => new() { Name = "Shared artist", Provider = "spotify",
@@ -695,63 +719,4 @@ public sealed class ArtistReconciliationPostgresTests
             return Task.CompletedTask;
         }
     }
-
-    private sealed class Schema(string connectionString, string name, DbContextOptions<ApplicationDbContext> options) : IAsyncDisposable
-    {
-        public DbContextOptions<ApplicationDbContext> Options { get; } = options;
-        public static async Task<Schema> CreateAsync()
-        {
-            var connection = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES"));
-            if (connection.Host is not ("localhost" or "127.0.0.1" or "::1")
-                || connection.Database?.Contains("test", StringComparison.OrdinalIgnoreCase) != true)
-                throw new InvalidOperationException("CANTARO_TEST_POSTGRES must be a loopback test database.");
-            var schemaName = $"cantaro_artist_test_{Guid.NewGuid():N}";
-            await using var admin = new NpgsqlConnection(connection.ConnectionString);
-            await admin.OpenAsync();
-            await using var command = admin.CreateCommand();
-            command.CommandText = $"CREATE SCHEMA \"{schemaName}\"";
-            await command.ExecuteNonQueryAsync();
-            var scoped = new NpgsqlConnectionStringBuilder(connection.ConnectionString) { SearchPath = schemaName };
-            var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(scoped.ConnectionString).Options;
-            var schema = new Schema(connection.ConnectionString, schemaName, options);
-            try
-            {
-                await using var db = new ApplicationDbContext(options);
-                await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
-                db.Users.Add(TestUserFactory.Create(9002, "artist-reconciliation-owner@example.test"));
-                await db.SaveChangesAsync();
-                return schema;
-            }
-            catch { await schema.DisposeAsync(); throw; }
-        }
-        public async ValueTask DisposeAsync()
-        {
-            await using var admin = new NpgsqlConnection(connectionString);
-            await admin.OpenAsync();
-            await using var command = admin.CreateCommand();
-            command.CommandText = $"DROP SCHEMA IF EXISTS \"{name}\" CASCADE";
-            await command.ExecuteNonQueryAsync();
-        }
-    }
-    private sealed class PostgresFactAttribute : FactAttribute
-    {
-        public PostgresFactAttribute()
-        {
-            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES")))
-                Skip = "Set CANTARO_TEST_POSTGRES to a loopback test database.";
-        }
-    }
-    private sealed class PostgresTheoryAttribute : TheoryAttribute
-    {
-        public PostgresTheoryAttribute()
-        {
-            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES")))
-                Skip = "Set CANTARO_TEST_POSTGRES to a loopback test database.";
-        }
-    }
 }
-
-// Other PostgreSQL fixtures use database-wide EnsureCreated checks. Avoid
-// overlapping their setup while these tests create temporary schemas.
-[CollectionDefinition("Artist reconciliation PostgreSQL", DisableParallelization = true)]
-public sealed class ArtistReconciliationPostgresCollection;

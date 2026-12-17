@@ -47,7 +47,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [PostgresFact]
     public async Task RetainedYouTubeRead_PostgresLegitimateAdditionCommitsObservationAndMatchingWork()
     {
-        await using var scope = await Scope.CreateAsync("youtube", postgres: true, reusableSchema: false);
+        await using var scope = await Scope.CreateAsync("youtube", postgres: true);
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
         await InitializeYouTubeReadAsync(scope, handler);
         handler.RemoteIds.Add("fresh-id");
@@ -65,7 +65,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [PostgresFact]
     public async Task RejectedYouTubeRead_PostgresRejectsAfterQueueInsertAndRollsBackEveryWrite()
     {
-        await using var scope = await Scope.CreateAsync("youtube", postgres: true, reusableSchema: false);
+        await using var scope = await Scope.CreateAsync("youtube", postgres: true);
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
         await InitializeYouTubeReadAsync(scope, handler);
         handler.RemoteIds.Add("fresh-id");
@@ -86,12 +86,6 @@ public sealed partial class PlaylistUnmatchedReviewTests
 
     private static async Task InitializeYouTubeReadAsync(Scope scope, ProductionYouTubeReadHandler handler, bool export = true)
     {
-        if (scope.Db.Database.IsNpgsql())
-        {
-            // CreateTablesAsync omits this migration-only default. Match the
-            // production AddTrackMatchRetryCycleCount migration for raw enqueue.
-            await scope.Db.Database.ExecuteSqlRawAsync("ALTER TABLE \"TrackMatchQueueItems\" ALTER COLUMN \"RetryCount\" SET DEFAULT 0");
-        }
         scope.Db.ChangeTracker.Clear();
         await scope.Review.ConfirmAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, scope.Entry.Id,
             scope.Token(new TrackMatchSearchCandidate { CandidateSource = "youtube", ExternalId = "chosen-id",

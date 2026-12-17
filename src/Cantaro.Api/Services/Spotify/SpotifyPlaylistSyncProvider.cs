@@ -37,11 +37,12 @@ public sealed class SpotifyPlaylistSyncProvider(
         if (!raw.IsComplete)
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
         var readAccount = new PlaylistReadAccount(account, PlatformId, validated.ExternalAccountId, validated.TokenVersion);
-        _ = await RequireAccountAsync(account, cancellationToken);
         Func<Task>? validateProvenance = null;
         return await PlaylistReadIngestion.RunAsync(dbContext, readAccount, async readDb =>
         {
-            var trackResolver = new SpotifyTrackResolver(readDb);
+            var identityResolver = new TrackIdentityResolver(readDb);
+            var trackResolver = new SpotifyTrackResolver(readDb, identityResolver);
+            var identityBatch = identityResolver.CreateOwnerBatch(account.UserId);
             var bound = await PlaylistDestinationReadBindings.BindReadAsync(readDb, account, PlatformId, playlistId,
                 raw.Items.Select(item => new PlaylistRemoteTrack(item.Track?.Id ?? $"!unavailable:{item.Position}",
                     null, null, item.Track?.Name ?? "Unavailable Spotify item", item.Position)).ToArray(), cancellationToken);
@@ -99,11 +100,12 @@ public sealed class SpotifyPlaylistSyncProvider(
                             {
                                 ArtistIdentities = snapshot.ArtistIdentities, Isrc = snapshot.Isrc, Album = snapshot.AlbumName
                             });
+                    identityBatch.Refresh(observation);
                     if (observation.MatchStatus != TrackMatchingStatuses.NotMusic
                         && !ObservationInput.HasReviewedResult(observation))
                     {
                         var (canonical, identity) = await trackResolver.ResolveWithEvidenceAsync(
-                            verifiedSnapshot, now, cancellationToken, account.UserId);
+                            verifiedSnapshot, now, cancellationToken, account.UserId, identityBatch);
                         if (identity?.SupportingObservationId != observation.Id)
                         {
                             var provenance = identity?.Provenance(identity.Kind == TrackIdentityMatchKind.ExactSource
@@ -116,19 +118,27 @@ public sealed class SpotifyPlaylistSyncProvider(
                         observation.MatchStatus = TrackMatchingStatuses.Matched;
                     }
                     observation.UpdatedAt = now;
+                    identityBatch.Refresh(observation);
                     ids = (observation.TrackId, observation.Id);
                     cache.Add(snapshot.Id, ids);
                 }
                 tracks.Add(new PlaylistRemoteTrack(snapshot.Id, ids.TrackId, ids.ObservationId,
                     snapshot.Name, item.Position));
             }
-            _ = await RequireAccountAsync(account, cancellationToken);
             return new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.SnapshotId, raw.IsComplete);
         }, cancellationToken, () => validateProvenance!());
     }
 
-    public async Task<string?> ResolveAsync(
+    public Task<string?> ResolveAsync(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+        => ResolveCoreAsync(account, entry, allowSearch: true, cancellationToken);
+
+    public Task<string?> ResolveConfirmedAsync(
+        PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+        => ResolveCoreAsync(account, entry, allowSearch: false, cancellationToken);
+
+    private async Task<string?> ResolveCoreAsync(
+        PlatformAccountContext account, PlaylistEntry entry, bool allowSearch, CancellationToken cancellationToken)
     {
         _ = await RequireAccountAsync(account, cancellationToken);
         var searchProvider = searchProviders.OfType<SpotifySearchProvider>().Single();
@@ -140,7 +150,7 @@ public sealed class SpotifyPlaylistSyncProvider(
             {
                 _ = await RequireAccountAsync(account, ct);
                 return await searchProvider.SearchForPlaylistAsync(observation, ct);
-            }, cancellationToken);
+            }, cancellationToken, allowSearch);
     }
 
     public Task RenameAsync(

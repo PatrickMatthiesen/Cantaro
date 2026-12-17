@@ -197,7 +197,7 @@ internal static class PlaylistDestinationReadBindings
                 || observation.TrackId != item.ReadScope!.ObservationTrackId
                 || observation.OwnerUserId != account.UserId)) throw ChangedBinding();
         var trackIds = choices.Select(item => item.TrackId).OfType<Guid>().Distinct().ToArray();
-        var tracks = await db.Tracks.AsNoTracking().Where(item => trackIds.Contains(item.Id)).Select(item => item.Id).ToListAsync(ct);
+        var tracks = await db.Tracks.AsNoTracking().Where(item => trackIds.Contains(item.Id)).Select(item => item.Id).ToHashSetAsync(ct);
         var independentIds = membership.Where(item => item.ObservationId is { } id
             && observations.TryGetValue(id, out var observation) && observation.SourceType == link.Service
             && observation.OwnerUserId == account.UserId && ObservationInput.Read(observation, account.UserId, DateTimeOffset.UtcNow) is not null

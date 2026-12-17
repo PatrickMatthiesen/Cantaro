@@ -20,31 +20,45 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
     internal async Task<ProviderCatalogItem> RecordVerifiedAsync(
         string sourceType, string externalId, string verificationMethod,
         ProviderCatalogFacts facts, CancellationToken ct)
+        => (await RecordVerifiedBatchAsync(sourceType, verificationMethod, [(externalId, facts)], [], ct)).Single();
+
+    internal async Task<IReadOnlyList<ProviderCatalogItem>> RecordVerifiedBatchAsync(
+        string sourceType, string verificationMethod,
+        IReadOnlyCollection<(string ExternalId, ProviderCatalogFacts Facts)> verified,
+        IReadOnlyCollection<string> withdrawn, CancellationToken ct)
     {
         if (!CatalogVerificationMethods.Matches(sourceType, verificationMethod))
             throw new ArgumentException("The verification method does not match the provider.", nameof(verificationMethod));
-        if (string.IsNullOrWhiteSpace(externalId) || string.IsNullOrWhiteSpace(facts.Title))
-            throw new ArgumentException("A provider item needs an ID and title.");
+        if (verified.Any(item => string.IsNullOrWhiteSpace(item.ExternalId) || string.IsNullOrWhiteSpace(item.Facts.Title)))
+            throw new ArgumentException("A provider item needs an ID and title.", nameof(verified));
 
-        var sanitizedFacts = Sanitize(facts);
-        var json = JsonSerializer.Serialize(sanitizedFacts);
-        var normalized = ProviderCatalogNormalizedFacts.FromFacts(sanitizedFacts);
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var sqlite = db.Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite";
         var now = clock.GetUtcNow();
         var expires = now + Freshness[sourceType];
-
-        // The dedicated scope avoids saving any caller-owned playlist changes.
-        // PostgreSQL and SQLite both support this conflict-safe upsert syntax.
-        await using (var scope = scopes.CreateAsyncScope())
+        object verifiedAt = sqlite ? now.UtcTicks : now;
+        object revalidateAfter = sqlite ? expires.UtcTicks : expires;
+        var results = new List<ProviderCatalogItem>(verified.Count);
+        foreach (var batch in verified.OrderBy(item => item.ExternalId, StringComparer.Ordinal).Chunk(50))
         {
-            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            var sqlite = db.Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite";
-            object verifiedAt = sqlite ? now.UtcTicks : now;
-            object revalidateAfter = sqlite ? expires.UtcTicks : expires;
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
+            var args = new List<object?> { sourceType, verificationMethod, verifiedAt, revalidateAfter };
+            var values = new List<string>(batch.Length);
+            foreach (var (externalId, facts) in batch)
+            {
+                var sanitized = Sanitize(facts);
+                var normalized = ProviderCatalogNormalizedFacts.FromFacts(sanitized);
+                var offset = args.Count;
+                args.AddRange([Guid.NewGuid(), externalId, JsonSerializer.Serialize(sanitized), normalized.Title,
+                    normalized.Artist, normalized.Isrc, normalized.MusicBrainzRecordingId]);
+                // FromSqlRaw binds each placeholder as a parameter. Only the placeholder indexes are generated.
+                values.Add($"({{{offset}}}, {{0}}, {{{offset + 1}}}, {{{offset + 2}}}, {{{offset + 3}}}, {{{offset + 4}}}, {{{offset + 5}}}, {{{offset + 6}}}, {{1}}, {{2}}, {{3}}, {(int)CatalogVisibility.Public}, 1, {(int)RecordingAssociationState.Unknown}, 0, {(int)TrackSourcePresentationKind.Unknown})");
+            }
+            var sql = """
                 INSERT INTO "ProviderCatalogItems"
                     ("Id", "SourceType", "ExternalId", "FactsJson", "NormalizedTitle", "NormalizedArtist", "NormalizedIsrc", "NormalizedMusicBrainzRecordingId", "VerificationMethod", "VerifiedAt", "RevalidateAfter", "VisibilityState", "Revision", "AssociationState", "AssociationRevision", "PresentationKind")
                 VALUES
-                    ({Guid.NewGuid()}, {sourceType}, {externalId}, {json}, {normalized.Title}, {normalized.Artist}, {normalized.Isrc}, {normalized.MusicBrainzRecordingId}, {verificationMethod}, {verifiedAt}, {revalidateAfter}, {(int)CatalogVisibility.Public}, {1L}, {(int)RecordingAssociationState.Unknown}, {0L}, {(int)TrackSourcePresentationKind.Unknown})
+                """ + " " + string.Join(", ", values) + "\n" + """
                 ON CONFLICT ("SourceType", "ExternalId") DO UPDATE SET
                     "Revision" = CASE
                         WHEN "ProviderCatalogItems"."FactsJson" <> EXCLUDED."FactsJson"
@@ -61,13 +75,13 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
                     "VerifiedAt" = EXCLUDED."VerifiedAt",
                     "RevalidateAfter" = EXCLUDED."RevalidateAfter",
                     "VisibilityState" = EXCLUDED."VisibilityState"
-                """, ct);
+                RETURNING *
+                """;
+            results.AddRange(await db.ProviderCatalogItems.FromSqlRaw(sql, args.ToArray()!)
+                .AsNoTracking().ToListAsync(ct));
         }
-
-        await using var readScope = scopes.CreateAsyncScope();
-        var readDb = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        return await readDb.ProviderCatalogItems.AsNoTracking()
-            .SingleAsync(item => item.SourceType == sourceType && item.ExternalId == externalId, ct);
+        await WithdrawAsync(db, sourceType, withdrawn, now, ct);
+        return results;
     }
 
     internal async Task<ProviderCatalogItem?> FindAsync(string sourceType, string externalId, CancellationToken ct)
@@ -93,15 +107,19 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var now = clock.GetUtcNow();
-        object revalidateAfter = db.Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite" ? now.UtcTicks : now;
-        await db.Database.ExecuteSqlInterpolatedAsync($"""
-            UPDATE "ProviderCatalogItems"
-            SET "VisibilityState" = {(int)CatalogVisibility.Withdrawn},
-                "RevalidateAfter" = {revalidateAfter},
-                "Revision" = "Revision" + CASE WHEN "VisibilityState" <> {(int)CatalogVisibility.Withdrawn} THEN 1 ELSE 0 END
-            WHERE "SourceType" = {sourceType} AND "ExternalId" = {externalId}
-            """, ct);
+        await WithdrawAsync(db, sourceType, [externalId], clock.GetUtcNow(), ct);
+    }
+
+    private static async Task WithdrawAsync(ApplicationDbContext db, string sourceType,
+        IReadOnlyCollection<string> externalIds, DateTimeOffset now, CancellationToken ct)
+    {
+        foreach (var ids in externalIds.Chunk(256))
+            await db.ProviderCatalogItems.Where(item => item.SourceType == sourceType && ids.Contains(item.ExternalId))
+                .ExecuteUpdateAsync(set => set
+                    .SetProperty(item => item.Revision,
+                        item => item.VisibilityState == CatalogVisibility.Withdrawn ? item.Revision : item.Revision + 1)
+                    .SetProperty(item => item.VisibilityState, CatalogVisibility.Withdrawn)
+                    .SetProperty(item => item.RevalidateAfter, now), ct);
     }
 
     private static ProviderCatalogFacts Sanitize(ProviderCatalogFacts facts) => new()

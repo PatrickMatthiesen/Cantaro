@@ -83,8 +83,6 @@ public sealed class MediaFranchiseGraphService(ApplicationDbContext dbContext)
             var frontierIds = frontier.ToArray();
             var relations = await _dbContext.MediaTitleRelations
                 .AsNoTracking()
-                .Include(relation => relation.MediaTitle)
-                .Include(relation => relation.RelatedMediaTitle)
                 .Where(relation => relation.SourceProvider == AniListProvider
                     && FranchiseTraversalRelationTypes.Contains(relation.RelationType)
                     && (frontierIds.Contains(relation.MediaTitleId)
@@ -114,8 +112,6 @@ public sealed class MediaFranchiseGraphService(ApplicationDbContext dbContext)
         var continuityIds = continuityIdSet.ToArray();
         var directRelations = await _dbContext.MediaTitleRelations
             .AsNoTracking()
-            .Include(relation => relation.MediaTitle)
-            .Include(relation => relation.RelatedMediaTitle)
             .Where(relation => relation.SourceProvider == AniListProvider
                 && (continuityIds.Contains(relation.MediaTitleId)
                     || continuityIds.Contains(relation.RelatedMediaTitleId)))

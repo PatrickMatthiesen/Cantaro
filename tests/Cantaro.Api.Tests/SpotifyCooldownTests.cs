@@ -6,12 +6,38 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
 
 public sealed class SpotifyCooldownTests
 {
+    [PostgresFact]
+    public async Task AcquireAsync_IndicatesWhenSuccessfulRequestMustResetSharedHistory()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<ApplicationDbContext>(options => options.UseNpgsql(schema.Db.Database.GetConnectionString()))
+            .BuildServiceProvider();
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var first = new SpotifyCooldown(services.GetRequiredService<IServiceScopeFactory>(), time,
+            Options.Create(new SpotifyRequestGateOptions()));
+        var second = new SpotifyCooldown(services.GetRequiredService<IServiceScopeFactory>(), time,
+            Options.Create(new SpotifyRequestGateOptions()));
+
+        Assert.False(await first.AcquireAsync(default));
+        var limit = await first.RecordAsync(null, "RATE_LIMITED", default);
+        Assert.True(limit.Persisted);
+        await Assert.ThrowsAsync<Cantaro.Api.Services.PlatformApiException>(() => second.AcquireAsync(default));
+
+        time.Advance(limit.RetryAfter);
+        Assert.True(await second.AcquireAsync(default));
+        await second.RecordSuccessAsync(default);
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.False(await first.AcquireAsync(default));
+    }
+
     [Fact]
     public async Task RecordAsync_PersistsExplicitCooldownAcrossInstances_AndAcquireFailsFast()
     {
@@ -99,7 +125,7 @@ public sealed class SpotifyCooldownTests
     public async Task RecordAsync_CapsFallbackAtOneHourButHonorsLongerExplicitRetryAfter()
     {
         await using var fixture = await GateFixture.CreateAsync();
-        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 12, 0, 0, TimeSpan.Zero));
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 12, 0, 0, TimeSpan.Zero));
         var gate = fixture.CreateGate(new SpotifyRequestGateOptions(), clock);
         SpotifyCooldownResult? result = null;
 
@@ -122,7 +148,7 @@ public sealed class SpotifyCooldownTests
     public async Task RecordSuccess_ResetsNormalFallbackAfterCooldownButPreservesQuotaUntilQuietPeriod()
     {
         await using var fixture = await GateFixture.CreateAsync();
-        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 12, 0, 0, TimeSpan.Zero));
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 12, 0, 0, TimeSpan.Zero));
         var gate = fixture.CreateGate(new SpotifyRequestGateOptions(), clock);
         await gate.RecordAsync(null, "RATE_LIMITED", CancellationToken.None);
         await gate.RecordAsync(null, "QUOTA_EXCEEDED", CancellationToken.None);
@@ -170,15 +196,21 @@ public sealed class SpotifyCooldownTests
     {
         await using var fixture = await GateFixture.CreateAsync();
         var options = new SpotifyRequestGateOptions { RequestInterval = TimeSpan.FromMilliseconds(50) };
-        var first = fixture.CreateGate(options);
-        var second = fixture.CreateGate(options);
-        var acquiredAt = new DateTimeOffset[2];
+        var clock = new PacingClock();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var first = fixture.CreateGate(options, clock);
+        var second = fixture.CreateGate(options, clock);
 
-        await Task.WhenAll(
-            Task.Run(async () => { await first.AcquireAsync(CancellationToken.None); acquiredAt[0] = DateTimeOffset.UtcNow; }),
-            Task.Run(async () => { await second.AcquireAsync(CancellationToken.None); acquiredAt[1] = DateTimeOffset.UtcNow; }));
+        await first.AcquireAsync(timeout.Token);
+        var secondRequest = second.AcquireAsync(timeout.Token);
+        Assert.Equal(options.RequestInterval, await clock.TimerScheduled.Task.WaitAsync(timeout.Token));
+        Assert.False(secondRequest.IsCompleted);
 
-        Assert.True(Math.Abs((acquiredAt[0] - acquiredAt[1]).TotalMilliseconds) >= 35);
+        clock.Advance(options.RequestInterval);
+        await secondRequest.WaitAsync(timeout.Token);
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var state = await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().SpotifyApiGateStates.SingleAsync();
+        Assert.Equal(clock.GetUtcNow() + options.RequestInterval, state.NextRequestAt);
     }
 
     [Fact]
@@ -186,24 +218,40 @@ public sealed class SpotifyCooldownTests
     {
         await using var fixture = await GateFixture.CreateAsync();
         var options = new SpotifyRequestGateOptions { RequestInterval = TimeSpan.FromSeconds(1) };
-        var first = fixture.CreateGate(options);
-        var queued = fixture.CreateGate(options);
-        var rateLimited = fixture.CreateGate(options);
-        await first.AcquireAsync(CancellationToken.None);
+        var clock = new PacingClock();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var first = fixture.CreateGate(options, clock);
+        var queued = fixture.CreateGate(options, clock);
+        var rateLimited = fixture.CreateGate(options, clock);
+        await first.AcquireAsync(timeout.Token);
 
-        var queuedRequest = queued.AcquireAsync(CancellationToken.None);
-        await Task.Delay(50);
+        var queuedRequest = queued.AcquireAsync(timeout.Token);
+        var delay = await clock.TimerScheduled.Task.WaitAsync(timeout.Token);
         await rateLimited.RecordAsync(
             new RetryConditionHeaderValue(TimeSpan.FromMinutes(10)),
             "RATE_LIMITED",
-            CancellationToken.None);
-
-        var exception = await Assert.ThrowsAsync<Cantaro.Api.Services.PlatformApiException>(() => queuedRequest);
+            timeout.Token);
+        clock.Advance(delay);
+        var exception = await Assert.ThrowsAsync<Cantaro.Api.Services.PlatformApiException>(
+            () => queuedRequest.WaitAsync(timeout.Token));
         Assert.Equal("spotify_rate_limited", exception.Code);
         Assert.True(exception.RetryAfter > TimeSpan.FromMinutes(9));
     }
 
-    private sealed class GateFixture(string databasePath, ServiceProvider services) : IAsyncDisposable
+    private sealed class PacingClock : FakeTimeProvider
+    {
+        public TaskCompletionSource<TimeSpan> TimerScheduled { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            TimerScheduled.TrySetResult(dueTime);
+            return timer;
+        }
+    }
+
+    private sealed class GateFixture(SqliteConnection keeper, ServiceProvider services) : IAsyncDisposable
     {
         public ServiceProvider Services { get; } = services;
 
@@ -217,34 +265,31 @@ public sealed class SpotifyCooldownTests
 
         public static async Task<GateFixture> CreateAsync()
         {
-            var databasePath = Path.Combine(Path.GetTempPath(), $"cantaro-spotify-gate-{Guid.NewGuid():N}.db");
-            var services = new ServiceCollection();
-            services.AddDbContext<ApplicationDbContext>(options => options.UseSqlite($"Data Source={databasePath}"));
-            var provider = services.BuildServiceProvider();
-            await using (var scope = provider.CreateAsyncScope())
+            var connectionString = $"Data Source=cantaro-spotify-gate-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
+            var keeper = new SqliteConnection(connectionString);
+            var provider = new ServiceCollection()
+                .AddDbContext<ApplicationDbContext>(options => options.UseSqlite(connectionString))
+                .BuildServiceProvider();
+            var fixture = new GateFixture(keeper, provider);
+            try
             {
-                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-                await db.Database.EnsureCreatedAsync();
+                await keeper.OpenAsync();
+                await using var scope = provider.CreateAsyncScope();
+                await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.EnsureCreatedAsync();
+                return fixture;
             }
-            return new GateFixture(databasePath, provider);
+            catch
+            {
+                await fixture.DisposeAsync();
+                throw;
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
             await Services.DisposeAsync();
-            SqliteConnection.ClearAllPools();
-            if (File.Exists(databasePath)) File.Delete(databasePath);
-            if (File.Exists(databasePath + "-shm")) File.Delete(databasePath + "-shm");
-            if (File.Exists(databasePath + "-wal")) File.Delete(databasePath + "-wal");
+            await keeper.DisposeAsync();
         }
     }
 
-    private sealed class MutableTimeProvider(DateTimeOffset currentTime) : TimeProvider
-    {
-        private DateTimeOffset _currentTime = currentTime;
-
-        public override DateTimeOffset GetUtcNow() => _currentTime;
-
-        public void Advance(TimeSpan amount) => _currentTime += amount;
-    }
 }

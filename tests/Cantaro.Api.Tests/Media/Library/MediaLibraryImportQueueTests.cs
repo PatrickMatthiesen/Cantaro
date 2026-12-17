@@ -13,11 +13,17 @@ public class MediaLibraryImportQueueTests
 
         var workItem = await queue.EnqueueAsync(123, "AniList", CancellationToken.None);
 
-        Assert.True(queue.TryGetLatestEvent(workItem.ImportId, out var queuedEvent));
+        Assert.True(queue.TryGetLatestEvent(123, workItem.ImportId, out var queuedEvent));
+        Assert.False(queue.TryGetLatestEvent(124, workItem.ImportId, out _));
         Assert.NotNull(queuedEvent);
         Assert.Equal("AniList", queuedEvent.ProviderId);
         Assert.Equal(workItem.ImportId, queuedEvent.ImportId);
         Assert.Equal("queued", queuedEvent.Status);
+        var owner = queue.Subscribe(123, out _, workItem.ImportId);
+        var otherUser = queue.Subscribe(124, out _, workItem.ImportId);
+        Assert.True(owner.TryRead(out var replayed));
+        Assert.Same(queuedEvent, replayed);
+        Assert.False(otherUser.TryRead(out _));
     }
 
     [Fact]
@@ -37,7 +43,7 @@ public class MediaLibraryImportQueueTests
             OccurredAt = completedAt
         });
 
-        Assert.True(queue.TryGetLatestEvent(workItem.ImportId, out var latestEvent));
+        Assert.True(queue.TryGetLatestEvent(123, workItem.ImportId, out var latestEvent));
         Assert.NotNull(latestEvent);
         Assert.Equal("completed", latestEvent.Status);
         Assert.Equal(2, latestEvent.CreatedEntries);
@@ -64,21 +70,36 @@ public class MediaLibraryImportQueueTests
         var first = await queue.EnqueueAsync(123, "myanimelist", timeout.Token);
         await using var queued = queue.ReadAllAsync(timeout.Token).GetAsyncEnumerator();
         Assert.True(await queued.MoveNextAsync());
-        queue.Pause(queued.Current);
-        queue.Publish(123, new MediaLibraryImportEventDto
-        {
-            ProviderId = first.ProviderId,
-            ImportId = first.ImportId,
-            Status = "reconnect_required",
-            OccurredAt = DateTimeOffset.UtcNow
-        });
+        queue.Pause(queued.Current, queue.GetReconnectVersion(first));
 
         var resumed = await queue.EnqueueAsync(123, "myanimelist", timeout.Token);
 
         Assert.Same(first, resumed);
-        Assert.True(queue.TryGetLatestEvent(first.ImportId, out var latestEvent));
+        Assert.True(queue.TryGetLatestEvent(123, first.ImportId, out var latestEvent));
         Assert.Equal("queued", latestEvent?.Status);
         Assert.True(await queued.MoveNextAsync());
         Assert.Same(first, queued.Current);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReconnectResumesAnImportWithTheSameId(bool reconnectBeforePause)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var queue = new MediaLibraryImportQueue();
+        var first = await queue.EnqueueAsync(123, "simkl", timeout.Token);
+        await using var queued = queue.ReadAllAsync(timeout.Token).GetAsyncEnumerator();
+        Assert.True(await queued.MoveNextAsync());
+        var version = queue.GetReconnectVersion(first);
+
+        if (reconnectBeforePause) queue.ResumeAfterReconnect(123, "simkl");
+        queue.Pause(first, version);
+        if (!reconnectBeforePause) queue.ResumeAfterReconnect(123, "simkl");
+
+        Assert.True(await queued.MoveNextAsync());
+        Assert.Same(first, queued.Current);
+        Assert.True(queue.TryGetLatestEvent(123, first.ImportId, out var latestEvent));
+        Assert.Equal("queued", latestEvent?.Status);
     }
 }

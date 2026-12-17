@@ -140,26 +140,38 @@ public sealed partial class PlaylistSyncCoordinator
         var normalized = PlaylistSyncMerge.Normalize(target, playlist.AllowDuplicateTracks);
         var entries = await db.PlaylistEntries.Include(item => item.TrackObservation)
             .Where(item => item.PlaylistId == playlist.Id).OrderBy(item => item.Position).ToListAsync(ct);
-        var available = entries.Select(entry => (Entry: entry, Item: PlaylistSyncItem.From(entry))).ToList();
+        var existing = entries.Select(entry => (Entry: entry, Item: PlaylistSyncItem.From(entry))).ToArray();
+        var byIdentity = existing.GroupBy(candidate => candidate.Item.Identity)
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
+        var byObservation = existing.Where(candidate => candidate.Entry.TrackObservationId is not null)
+            .GroupBy(candidate => (candidate.Item.Identity, candidate.Entry.TrackObservationId!.Value))
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
+        var bySource = existing.Where(candidate => candidate.Item.ExternalId is not null)
+            .GroupBy(candidate => (candidate.Item.Identity, candidate.Item.Service, candidate.Item.ExternalId!))
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
+        var consumed = new HashSet<Guid>();
         var retained = new PlaylistEntry?[normalized.Count];
         for (var index = 0; index < normalized.Count; index++)
         {
             var item = normalized[index];
-            var match = item.ObservationId is { } observationId
-                ? available.FindIndex(candidate => candidate.Item.Identity == item.Identity
-                    && candidate.Entry.TrackObservationId == observationId)
-                : -1;
-            if (match < 0 && item.ExternalId is not null)
-                match = available.FindIndex(candidate => candidate.Item.Identity == item.Identity
-                    && candidate.Item.Service == item.Service && candidate.Item.ExternalId == item.ExternalId);
-            if (match < 0)
-                match = available.FindIndex(candidate => candidate.Item.Identity == item.Identity);
-            if (match < 0) continue;
-            retained[index] = available[match].Entry;
-            available.RemoveAt(match);
+            var match = (item.ObservationId is { } observationId
+                    ? Consume(byObservation.GetValueOrDefault((item.Identity, observationId))) : null)
+                ?? (item.ExternalId is { } externalId
+                    ? Consume(bySource.GetValueOrDefault((item.Identity, item.Service, externalId))) : null)
+                ?? Consume(byIdentity.GetValueOrDefault(item.Identity));
+            retained[index] = match;
         }
 
-        var changed = available.Count > 0 || retained.Any(entry => entry is null);
+        PlaylistEntry? Consume(Queue<PlaylistEntry>? candidates)
+        {
+            if (candidates is null) return null;
+            while (candidates.TryDequeue(out var candidate))
+                if (consumed.Add(candidate.Id)) return candidate;
+            return null;
+        }
+
+        var available = entries.Where(entry => !consumed.Contains(entry.Id)).ToArray();
+        var changed = available.Length > 0 || retained.Any(entry => entry is null);
         var positionsChanged = false;
         for (var index = 0; index < normalized.Count; index++)
         {
@@ -176,7 +188,7 @@ public sealed partial class PlaylistSyncCoordinator
         }
         if (!changed) return;
 
-        db.PlaylistEntries.RemoveRange(available.Select(candidate => candidate.Entry));
+        db.PlaylistEntries.RemoveRange(available);
         // PostgreSQL checks the unique (PlaylistId, Position) index for each row update.
         // Move survivors above both the old and final ranges before assigning final positions.
         if (positionsChanged)
@@ -186,7 +198,7 @@ public sealed partial class PlaylistSyncCoordinator
                 if (entry is not null) entry.Position = checked(temporaryPosition++);
             await db.SaveChangesAsync(ct);
         }
-        else if (available.Count > 0)
+        else if (available.Length > 0)
             await db.SaveChangesAsync(ct);
 
         for (var index = 0; index < normalized.Count; index++)

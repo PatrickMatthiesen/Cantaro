@@ -125,6 +125,35 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
         Assert.Contains("week=", handler.Requests[^1]);
     }
 
+    [PostgresFact]
+    public async Task SyncUserLibraryAsync_CapsMissingHistoryAndFillsGapsFromExistingCounts()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (user, title) = await SeedLibraryAsync(db, 12);
+        db.MediaEpisodes.Add(new MediaEpisode
+        {
+            Id = Guid.NewGuid(), MediaTitleId = title.Id, EpisodeNumber = 3,
+            AvailableSubtitleLanguageCodes = ["EN"], AvailableAudioLanguageCodes = ["ja"]
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var handler = new StubAnimeScheduleHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/anime", StringComparison.Ordinal)
+                ? AnimePageJson("Ongoing", 12, hasSub: true, hasDub: true)
+                : "[]");
+
+        var changed = await CreateService(db, handler).SyncUserLibraryAsync(user.Id, CancellationToken.None);
+
+        Assert.Equal(2, changed);
+        Assert.Equal(27, handler.Requests.Count(request => request.Contains("/timetables/")));
+        Assert.Equal([1, 2], db.ChangeTracker.Entries<MediaEpisode>()
+            .Select(entry => entry.Entity.EpisodeNumber).Order().ToArray());
+        var latest = await db.MediaEpisodes.AsNoTracking().SingleAsync(episode => episode.EpisodeNumber == 3);
+        Assert.Equal(["EN"], latest.AvailableSubtitleLanguageCodes);
+        Assert.Equal(["ja"], latest.AvailableAudioLanguageCodes);
+    }
+
     private static AnimeScheduleAvailabilitySyncService CreateService(
         ApplicationDbContext db,
         StubAnimeScheduleHandler handler)
@@ -148,7 +177,12 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
             .Options;
         var db = new ApplicationDbContext(options);
         await db.Database.EnsureCreatedAsync();
+        var (user, title) = await SeedLibraryAsync(db, episodeCount);
+        return (db, connection, user, title);
+    }
 
+    private static async Task<(User User, MediaTitle Title)> SeedLibraryAsync(ApplicationDbContext db, int episodeCount)
+    {
         var now = DateTimeOffset.UtcNow;
         var user = TestUserFactory.Create(900, "availability@example.com");
         var title = new MediaTitle
@@ -177,7 +211,7 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
             CreatedAt = now, UpdatedAt = now
         });
         await db.SaveChangesAsync();
-        return (db, connection, user, title);
+        return (user, title);
     }
 
     private static string AnimePageJson(

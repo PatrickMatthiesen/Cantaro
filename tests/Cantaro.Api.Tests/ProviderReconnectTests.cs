@@ -165,8 +165,10 @@ public sealed class ProviderReconnectTests
             new TokenEncryptionService(new EphemeralDataProtectionProvider()), NullLogger<YouTubeService>.Instance);
         var failure = await Assert.ThrowsAsync<PlatformApiException>(() => service.CreateYouTubeServiceAsync(account));
         Assert.Equal("platform_account_changed", failure.Code);
-        Assert.Equal("other-channel", account.ExternalAccountId);
-        Assert.Equal("connected", account.ConnectionState);
+        var stored = await replacement.ConnectedServiceAccounts.AsNoTracking().SingleAsync();
+        Assert.Equal("other-channel", stored.ExternalAccountId);
+        Assert.Equal("new-refresh", stored.EncryptedRefreshToken);
+        Assert.Equal("connected", stored.ConnectionState);
     }
 
     private static YouTubeService Service(ApplicationDbContext db,

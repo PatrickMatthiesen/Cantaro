@@ -324,7 +324,10 @@ public sealed class MediaTitleRelationSyncService(
         title.CanonicalTitle = node.Title;
         title.SortTitle = node.Title;
         title.OriginalTitle = node.NativeTitle ?? title.OriginalTitle;
-        title.Synonyms = [.. node.Synonyms];
+        if (!title.Synonyms.SequenceEqual(node.Synonyms, StringComparer.Ordinal))
+        {
+            title.Synonyms = [.. node.Synonyms];
+        }
         title.MediaKind = node.MediaKind;
         title.Format = node.Format ?? title.Format;
         title.Synopsis = node.Synopsis ?? title.Synopsis;

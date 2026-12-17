@@ -120,12 +120,12 @@ public sealed class SpotifyApiClient
 
         // The server may create the playlist before a response is lost. Do not retry
         // this POST; the caller reports an unknown outcome instead.
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
             throw await CreateApiExceptionAsync(response, cancellationToken);
 
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
         var created = await DeserializeAsync<SpotifyPlaylistResponse>(response, cancellationToken);
         return created is null
             ? throw new PlatformApiException("spotify_playlist_creation_unknown",
@@ -240,55 +240,6 @@ public sealed class SpotifyApiClient
         }
     }
 
-    internal async Task<IReadOnlyList<string>> GetPlaylistWriteTrackIdsAsync(
-        string accessToken,
-        string playlistId,
-        CancellationToken cancellationToken)
-    {
-        var trackIds = new List<string>();
-        var offset = 0;
-        while (true)
-        {
-            if (offset >= PageSize * 120)
-                throw new PlatformApiException("spotify_playlist_incomplete_response",
-                    "Spotify playlist has too many pages to read completely.", StatusCodes.Status502BadGateway);
-            var page = await GetAsync<SpotifyPlaylistWritePage>(
-                $"/v1/playlists/{Uri.EscapeDataString(playlistId)}/items?limit={PageSize}&offset={offset}&additional_types=episode",
-                accessToken,
-                cancellationToken);
-            if (page.Items is null || page.Total is null || page.Total < 0
-                || (page.Items.Count == 0 && !string.IsNullOrWhiteSpace(page.Next)))
-            {
-                throw new PlatformApiException(
-                    "spotify_playlist_invalid_response",
-                    "Spotify returned an invalid playlist page. Try syncing again.",
-                    StatusCodes.Status502BadGateway);
-            }
-            foreach (var envelope in page.Items)
-            {
-                // Unsupported items must still cause a mismatch so a replacement removes them.
-                trackIds.Add(envelope is { IsLocal: false, Item: { Type: "track", Id: { Length: > 0 } id } }
-                    ? id
-                    : $"!unsupported:{trackIds.Count}");
-            }
-
-            if (string.IsNullOrWhiteSpace(page.Next))
-            {
-                if (trackIds.Count != page.Total)
-                {
-                    throw new PlatformApiException(
-                        "spotify_playlist_incomplete_response",
-                        "Spotify returned an incomplete playlist. Try syncing again.",
-                        StatusCodes.Status502BadGateway);
-                }
-
-                return trackIds;
-            }
-
-            offset += PageSize;
-        }
-    }
-
     internal async Task<SpotifyPlaylistResponse> GetPlaylistWriteMetadataAsync(
         string accessToken, string playlistId, CancellationToken cancellationToken)
     {
@@ -392,11 +343,11 @@ public sealed class SpotifyApiClient
             $"/v1/playlists/{Uri.EscapeDataString(playlistId)}");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Content = new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json");
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
             throw await CreateApiExceptionAsync(response, cancellationToken);
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
     }
 
     private async Task SendPlaylistMutationAsync(
@@ -420,13 +371,13 @@ public sealed class SpotifyApiClient
             Encoding.UTF8,
             "application/json");
         // Mutations are not retried here. A job retry starts with a fresh playlist read.
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, cancellationToken);
         }
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
     }
 
     private static SpotifyTrackSnapshot? ToTrackSnapshot(SpotifyItemResponse? item, DateTimeOffset? addedAt, int position)
@@ -544,7 +495,7 @@ public sealed class SpotifyApiClient
 
     private async Task<T> GetAsync<T>(string requestUri, string accessToken, CancellationToken cancellationToken)
     {
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
@@ -554,7 +505,7 @@ public sealed class SpotifyApiClient
             throw await CreateApiExceptionAsync(response, cancellationToken);
         }
 
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken)
             ?? throw new PlatformApiException(

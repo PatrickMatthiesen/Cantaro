@@ -115,7 +115,7 @@ public sealed partial class PlaylistSyncCoordinator(
         }, ct);
     }
 
-    private async Task RunCoreAsync(Playlist playlist, string? service, bool readOnly, CancellationToken ct,
+    private async Task<IReadOnlyList<LinkRead>> RunCoreAsync(Playlist playlist, string? service, bool readOnly, CancellationToken ct,
         bool createMissingLinks = true)
     {
         var links = await db.ServicePlaylistMappings.Include(link => link.ConnectedServiceAccount).Where(link => link.PlaylistId == playlist.Id
@@ -130,7 +130,7 @@ public sealed partial class PlaylistSyncCoordinator(
                 playlist.NextSyncAt = cooldown;
                 await db.SaveChangesAsync(ct);
             }
-            return;
+            return [];
         }
         var reads = new List<LinkRead>();
         var confirmedEntries = new HashSet<Guid>();
@@ -168,7 +168,7 @@ public sealed partial class PlaylistSyncCoordinator(
                 playlist.NextSyncAt = retryAt ?? now.AddDays(1);
             }
             await db.SaveChangesAsync(ct);
-            return;
+            return [];
         }
 
         // Read every selected copy before writing any. Each baseline reflects that copy's acknowledged subset.
@@ -213,7 +213,7 @@ public sealed partial class PlaylistSyncCoordinator(
             await db.SaveChangesAsync(ct);
         }, ct);
 
-        if (readOnly) return;
+        if (readOnly) return reads;
         if (service is null && playlist.SyncEnabled && createMissingLinks)
             await CreateMissingLinksAsync(playlist, reads, ct);
 
@@ -239,6 +239,7 @@ public sealed partial class PlaylistSyncCoordinator(
         }
         if (service is null) playlist.NextSyncAt = clock.GetUtcNow().AddDays(1);
         await db.SaveChangesAsync(ct);
+        return reads;
     }
 
     private async Task<Playlist> RequirePlaylistAsync(int userId, Guid id, CancellationToken ct)

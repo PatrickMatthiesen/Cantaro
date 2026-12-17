@@ -52,12 +52,14 @@ public sealed partial class PlaylistSyncCoordinator
             }
         }, ct);
 
-    internal async Task ReadLinkedPlaylistsUnderLeaseAsync(Playlist playlist, CancellationToken ct)
+    internal async Task<IReadOnlyDictionary<Guid, PlaylistRemoteSnapshot>> ReadLinkedPlaylistsUnderLeaseAsync(
+        Playlist playlist, CancellationToken ct)
     {
         var links = await db.ServicePlaylistMappings.AsNoTracking()
             .Where(link => link.PlaylistId == playlist.Id && link.State == "active").ToListAsync(ct);
         RequireNoLinkBackoff(links);
-        await RunCoreAsync(playlist, null, readOnly: true, ct);
+        var reads = await RunCoreAsync(playlist, null, readOnly: true, ct);
+        return reads.ToDictionary(read => read.Link.Id, read => read.Snapshot);
     }
 
     internal void RequireNoLinkBackoff(IEnumerable<ServicePlaylistMapping> links)

@@ -607,11 +607,15 @@ public class MediaProviderOperationProcessor(
     {
         var accountId = mutation.Target.ConnectedServiceAccountId!.Value;
         var postgres = _dbContext.Database.IsNpgsql();
+        var legacyAutoProgress = autoProgress is { LocalProgressCommitted: false } ? autoProgress : null;
         while (true)
         {
             try
             {
-                return await MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, AcknowledgeAsync, cancellationToken);
+                // Binding row locks serialize writes to the same binding. The shared advisory lock
+                // keeps acknowledgements ordered with imports and identity changes.
+                return await MediaProviderSeasonMappingService.WithWriteAsync(
+                    _dbContext, AcknowledgeAsync, cancellationToken, readOnlyMapping: legacyAutoProgress is null);
             }
             catch (DispatchAccountBusyException)
             {
@@ -627,7 +631,6 @@ public class MediaProviderOperationProcessor(
         {
             var binding = operation.MediaLibraryProviderBinding!;
             var entry = binding.MediaLibraryEntry!;
-            var legacyAutoProgress = autoProgress is { LocalProgressCommitted: false } ? autoProgress : null;
             if (postgres)
             {
                 await LockBindingClaimsAsync(binding.Id, cancellationToken);

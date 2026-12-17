@@ -56,9 +56,18 @@ public class MediaObservationMatchingService(
 
         try
         {
-            return MediaProviderSeasonMappingService.IsSupported(observation.SiteIdentifier)
-                ? await _seasonMappingService.WithWriteAsync(MatchAsync, cancellationToken)
-                : await MatchAsync();
+            if (MediaProviderSeasonMappingService.IsSupported(observation.SiteIdentifier))
+            {
+                // Run the read-only candidate search outside the global advisory lock when not
+                // already inside an enclosing transaction, then re-verify mappings/coordinates
+                // inside the lock before writing shared mappings or saving the observation.
+                var prefetched = _dbContext.Database.CurrentTransaction is null
+                    ? await PrefetchCandidateSearchAsync()
+                    : null;
+                return await _seasonMappingService.WithWriteAsync(() => MatchAsync(prefetched), cancellationToken);
+            }
+
+            return await MatchAsync(null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not DbUpdateException
             and not System.Data.Common.DbException)
@@ -72,28 +81,80 @@ public class MediaObservationMatchingService(
 
         return observation;
 
-        async Task<MediaObservation> MatchAsync()
+        bool IsManualCoverageOverride(
+            ProviderEpisodeResolution? mapping,
+            List<MappedProviderEpisode>? coverage) =>
+            coverage is not null && coverage.All(item => item.MappingSource == MediaProviderSeasonMappingSources.Manual)
+            && (mapping is null || coverage.Any(item => item.MediaTitleId != mapping.Title.Id));
+
+        bool CanUseExistingMapping(ProviderEpisodeResolution? mapping) =>
+            mapping is not null && (mapping.Source == MediaProviderSeasonMappingSources.Manual
+                || (!observation.IsCatalogObservation && !reconsiderAutomaticMapping));
+
+        async Task<PrefetchedCandidateSearch?> PrefetchCandidateSearchAsync()
         {
             var mapping = await _seasonMappingService.ResolveAsync(observation, cancellationToken);
             var coverage = await MediaProviderSeasonMappingService.GetCatalogCoverageAsync(_dbContext, observation, cancellationToken);
-            if (coverage is not null && coverage.All(item => item.MappingSource == MediaProviderSeasonMappingSources.Manual)
-                && (mapping is null || coverage.Any(item => item.MediaTitleId != mapping.Title.Id)))
+            if (IsManualCoverageOverride(mapping, coverage) || CanUseExistingMapping(mapping))
+            {
+                return null;
+            }
+
+            var coordinates = await _seasonMappingService.GetCoordinatesAsync(observation, cancellationToken);
+            var evaluation = await GenerateIndependentCandidatesAsync(observation, coordinates, coverage, cancellationToken);
+            if (evaluation.IndexedSearchOverflow
+                || evaluation.SeasonPlan is not null
+                || (coverage is not null && (mapping is null || coverage.Any(item => item.MediaTitleId != mapping.Title.Id))))
+            {
+                return new PrefetchedCandidateSearch(coordinates, coverage, evaluation, null);
+            }
+
+            var orderedIndependent = OrderCandidates(evaluation.Candidates);
+            var top = orderedIndependent.FirstOrDefault();
+            var independentlyMatched = evaluation.SuggestionsComplete && top?.Score >= HighConfidenceThreshold
+                && (orderedIndependent.Count == 1 || top.Score > orderedIndependent[1].Score);
+            if (independentlyMatched || mapping is not null
+                || top?.CandidateSource == MediaObservationCandidateSources.ProviderLinkExact)
+            {
+                return new PrefetchedCandidateSearch(coordinates, coverage, evaluation, null);
+            }
+
+            var librarySearch = await EvaluateLibraryCandidatesAsync(
+                observation, coordinates, evaluation.PreferredExactIds, cancellationToken);
+            return new PrefetchedCandidateSearch(coordinates, coverage, evaluation, librarySearch);
+        }
+
+        async Task<MediaObservation> MatchAsync(PrefetchedCandidateSearch? prefetched)
+        {
+            var mapping = await _seasonMappingService.ResolveAsync(observation, cancellationToken);
+            var coverage = await MediaProviderSeasonMappingService.GetCatalogCoverageAsync(_dbContext, observation, cancellationToken);
+            if (IsManualCoverageOverride(mapping, coverage))
             {
                 MarkCatalogMatched();
                 await SaveMatchAsync();
                 return observation;
             }
 
-            if (mapping is not null && (mapping.Source == MediaProviderSeasonMappingSources.Manual
-                || (!observation.IsCatalogObservation && !reconsiderAutomaticMapping)))
+            if (CanUseExistingMapping(mapping))
             {
-                await ApplyExistingMappingAsync(mapping);
+                await ApplyExistingMappingAsync(mapping!);
             }
             else
             {
                 var coordinates = await _seasonMappingService.GetCoordinatesAsync(observation, cancellationToken);
-                var evaluation = await GenerateIndependentCandidatesAsync(observation, coordinates, coverage, cancellationToken);
-                var independent = evaluation.Candidates;
+                var canReusePrefetch = prefetched is not null
+                    && prefetched.Coordinates == coordinates
+                    && CoverageEquals(prefetched.Coverage, coverage)
+                    // Catalog metadata, exact links, and continuity can change while waiting for the lock.
+                    // Recompute any decision that could establish a shared mapping.
+                    && prefetched.Evaluation.SeasonPlan is null
+                    && !prefetched.Evaluation.Candidates.Any(candidate => candidate.Score >= HighConfidenceThreshold);
+                var evaluation = canReusePrefetch
+                    ? prefetched!.Evaluation
+                    : await GenerateIndependentCandidatesAsync(observation, coordinates, coverage, cancellationToken);
+                var independent = canReusePrefetch
+                    ? evaluation.Candidates.Select(CloneCandidate).ToList()
+                    : evaluation.Candidates;
                 if (evaluation.IndexedSearchOverflow)
                 {
                     observation.ResetMatch();
@@ -149,19 +210,15 @@ public class MediaObservationMatchingService(
                     var librarySearchComplete = true;
                     if (!independentlyMatched && top?.CandidateSource != MediaObservationCandidateSources.ProviderLinkExact)
                     {
-                        var queryTitles = GetCandidateQueryTitles(observation);
-                        var libraryTitles = await FindLibraryTitlesAsync(
-                            observation, queryTitles, evaluation.PreferredExactIds, cancellationToken);
-                        librarySearchComplete = libraryTitles.Count <= MaxTitleSuggestions;
-                        if (!librarySearchComplete)
-                        {
-                            // An omitted title could tie the best episode-eligible candidate.
-                            libraryTitles.RemoveAt(MaxTitleSuggestions);
-                        }
-                        libraryContinuities = await LoadCandidateContinuitiesAsync(
-                            observation, coordinates, libraryTitles, [], queryTitles, cancellationToken);
-                        library = OrderCandidates(ScoreTitleCandidates(observation, coordinates, libraryTitles,
-                            queryTitles, MediaObservationCandidateSources.LibraryTitleSearch, libraryContinuities));
+                        var librarySearch = canReusePrefetch && prefetched!.LibrarySearch is not null
+                            ? prefetched.LibrarySearch
+                            : await EvaluateLibraryCandidatesAsync(
+                                observation, coordinates, evaluation.PreferredExactIds, cancellationToken);
+                        librarySearchComplete = librarySearch.Complete;
+                        libraryContinuities = librarySearch.Continuities;
+                        library = canReusePrefetch && prefetched!.LibrarySearch is not null
+                            ? librarySearch.Candidates.Select(CloneCandidate).ToList()
+                            : librarySearch.Candidates;
                     }
                     var privateMatch = library.FirstOrDefault();
                     if (!evaluation.SuggestionsComplete || !librarySearchComplete
@@ -650,6 +707,7 @@ public class MediaObservationMatchingService(
 
         var providerMediaIds = GetProviderMediaIdCandidates(provider, siteMediaId, observation.ObservedUrl);
         var links = await _dbContext.MediaProviderLinks
+            .AsNoTracking()
             .Include(l => l.MediaTitle)
             .Where(link => link.Provider == provider && providerMediaIds.Contains(link.ExternalId))
             .ToListAsync(cancellationToken);
@@ -1796,6 +1854,85 @@ public class MediaObservationMatchingService(
             _ => null
         };
     }
+
+    private async Task<LibraryCandidateSearch> EvaluateLibraryCandidatesAsync(
+        MediaObservation observation,
+        ProviderEpisodeCoordinates coordinates,
+        Guid[]? preferredExactIds,
+        CancellationToken cancellationToken)
+    {
+        var queryTitles = GetCandidateQueryTitles(observation);
+        var libraryTitles = await FindLibraryTitlesAsync(
+            observation, queryTitles, preferredExactIds, cancellationToken);
+        var librarySearchComplete = libraryTitles.Count <= MaxTitleSuggestions;
+        if (!librarySearchComplete)
+        {
+            // An omitted title could tie the best episode-eligible candidate.
+            libraryTitles.RemoveAt(MaxTitleSuggestions);
+        }
+
+        var libraryContinuities = await LoadCandidateContinuitiesAsync(
+            observation, coordinates, libraryTitles, [], queryTitles, cancellationToken);
+        var library = OrderCandidates(ScoreTitleCandidates(observation, coordinates, libraryTitles,
+            queryTitles, MediaObservationCandidateSources.LibraryTitleSearch, libraryContinuities));
+        return new LibraryCandidateSearch(library, libraryContinuities, librarySearchComplete);
+    }
+
+    private static bool CoverageEquals(
+        List<MappedProviderEpisode>? left,
+        List<MappedProviderEpisode>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null || left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            var a = left[i];
+            var b = right[i];
+            if (a.MediaTitleId != b.MediaTitleId
+                || a.EpisodeNumber != b.EpisodeNumber
+                || !string.Equals(a.MappingSource, b.MappingSource, StringComparison.Ordinal)
+                || !string.Equals(a.Episode.ProviderEpisodeId, b.Episode.ProviderEpisodeId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static MediaObservationCandidate CloneCandidate(MediaObservationCandidate source) => new()
+    {
+        Id = Guid.NewGuid(),
+        MediaObservationId = source.MediaObservationId,
+        CandidateSource = source.CandidateSource,
+        MediaTitleId = source.MediaTitleId,
+        Provider = source.Provider,
+        ProviderMediaId = source.ProviderMediaId,
+        Title = source.Title,
+        MediaKind = source.MediaKind,
+        Score = source.Score,
+        Explanation = source.Explanation,
+        CreatedAt = source.CreatedAt
+    };
+
+    private sealed record LibraryCandidateSearch(
+        List<MediaObservationCandidate> Candidates,
+        Dictionary<Guid, ContinuityComponent> Continuities,
+        bool Complete);
+
+    private sealed record PrefetchedCandidateSearch(
+        ProviderEpisodeCoordinates Coordinates,
+        List<MappedProviderEpisode>? Coverage,
+        CandidateEvaluation Evaluation,
+        LibraryCandidateSearch? LibrarySearch);
 
     private sealed record CatalogEvidence(
         int? SeasonNumber,

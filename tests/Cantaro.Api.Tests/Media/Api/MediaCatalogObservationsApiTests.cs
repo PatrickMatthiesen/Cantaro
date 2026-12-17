@@ -20,13 +20,6 @@ namespace Cantaro.Api.Tests;
 
 public class MediaCatalogObservationsApiTests
 {
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task Resolve_SeasonlessSingleEpisodePreservesLearnedSeasonOnSqlite(bool manual) =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(
-            db => AssertSeasonlessReviewPreservesLearnedSeasonAsync(db, manual));
-
     [PostgresTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -93,10 +86,6 @@ public class MediaCatalogObservationsApiTests
         Assert.Equal(MediaProviderSeasonMappingSources.Manual, direct.MappingSource);
     }
 
-    [Fact]
-    public Task Submit_DelayedAutomaticCatalogSkipsContradictedFirstMappingOnSqlite() =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(AssertDelayedAutomaticDirectMappingAsync);
-
     [PostgresFact]
     public async Task Submit_DelayedAutomaticCatalogSkipsContradictedFirstMappingOnPostgres()
     {
@@ -152,10 +141,6 @@ public class MediaCatalogObservationsApiTests
         Assert.Equal(MediaObservationStatuses.Ambiguous, watched.MatchStatus);
         Assert.Null(watched.ResolvedProgress);
     }
-
-    [Fact]
-    public Task Submit_PartialSeasonCorrectionUpdatesWatchAndPlaybackOnSqlite() =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(AssertPartialSeasonCorrectionAsync);
 
     [PostgresFact]
     public async Task Submit_PartialSeasonCorrectionUpdatesWatchAndPlaybackOnPostgres()
@@ -253,15 +238,6 @@ public class MediaCatalogObservationsApiTests
         EpisodeCount = 24, SupportsEpisodeProgress = true, PrimaryProgressDimension = MediaProgressDimensions.Episode,
         ReleaseStatusDimension = MediaProgressDimensions.Episode
     };
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public Task Submit_OrdersAutomaticMappingsByClampedEvidenceOnSqlite(bool direct, bool future) =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(
-            db => AssertAutomaticMappingEvidenceAsync(db, direct, future));
 
     [PostgresTheory]
     [InlineData(false, false)]
@@ -375,10 +351,6 @@ public class MediaCatalogObservationsApiTests
         }
     }
 
-    [Fact]
-    public Task Submit_DelayedCatalogPreservesPlaybackCoordinatesOnSqlite() =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(AssertDelayedCatalogPreservesPlaybackAsync);
-
     [PostgresFact]
     public async Task Submit_DelayedCatalogPreservesPlaybackCoordinatesOnPostgres()
     {
@@ -469,15 +441,6 @@ public class MediaCatalogObservationsApiTests
         Assert.Equal(correctedUrl, Assert.Single(catalog.Episodes[0].Destinations).Url);
     }
 
-    [Theory]
-    [InlineData(true, -1)]
-    [InlineData(true, 0)]
-    [InlineData(true, 1)]
-    [InlineData(false, -1)]
-    public Task Submit_OrdersCatalogEvidenceByObservationTimeOnSqlite(bool insertCollision, int contenderMinutes) =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(
-            db => AssertCatalogEvidenceOrderAsync(db, insertCollision, contenderMinutes));
-
     [PostgresTheory]
     [InlineData(true, -1)]
     [InlineData(true, 0)]
@@ -543,14 +506,6 @@ public class MediaCatalogObservationsApiTests
         Assert.Equal(new[] { "EPISODE1", "EPISODE2" }, raw.Select(row => row.ProviderEpisodeId));
         Assert.All(raw, row => Assert.Equal(1, row.SeenCount));
     }
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public Task Submit_PreservesNewerCatalogEvidenceOnSqlite(bool duringMatch, bool contenderIsNewer) =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(
-            db => AssertNewerCatalogEvidenceAsync(db, duringMatch, contenderIsNewer));
 
     [PostgresTheory]
     [InlineData(false, false)]
@@ -642,19 +597,6 @@ public class MediaCatalogObservationsApiTests
             });
         Assert.Empty(await db.MediaProviderEpisodeMappings.ToListAsync());
         Assert.Empty(await db.MediaProviderSeasonMappings.ToListAsync());
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Submit_RecoversFromDisappearingCatalogObservationOnSqlite(bool afterInsertCollision)
-    {
-        await using var keeper = new SqliteConnection($"Data Source={Guid.NewGuid():N};Mode=Memory;Cache=Shared");
-        await keeper.OpenAsync();
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(keeper.ConnectionString).Options;
-        await using var db = new ApplicationDbContext(options);
-        await db.Database.EnsureCreatedAsync();
-        await AssertDisappearingCatalogRecoveryAsync(db, afterInsertCollision);
     }
 
     [PostgresTheory]
@@ -933,13 +875,6 @@ public class MediaCatalogObservationsApiTests
             Assert.Equal("unavailable", (await playback.ResolveContinueWatchingAsync(userId, original.Id, default))!.Outcome);
         }
     }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public Task Resolve_StaleCatalogPreservesNewerDirectMappingOnSqlite(bool hasSeasonKey) =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(db =>
-            AssertStaleCatalogPreservesNewerDirectMappingAsync(db, hasSeasonKey));
 
     [PostgresTheory]
     [InlineData(true)]
@@ -2568,10 +2503,6 @@ public class MediaCatalogObservationsApiTests
         RelationType = MediaRelationTypes.Sequel, SourceProvider = MediaObservationSiteIdentifiers.AniList,
         FirstSeenAt = verifiedAt, LastVerifiedAt = verifiedAt
     };
-
-    [Fact]
-    public Task Submit_RetiresFullyMappedSplitSeasonOnSqlite() =>
-        MediaObservationsApiTests.WithSqliteObservationDatabaseAsync(AssertSplitSeasonCoverageAsync);
 
     [PostgresFact]
     public async Task Submit_RetiresFullyMappedSplitSeasonOnPostgres()
