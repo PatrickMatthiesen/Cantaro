@@ -19,9 +19,9 @@
     "check:fallow": "bunx fallow"
   },
   "dependencies": {
-    "@thesvg/react": "^4.0.20",
-    "dompurify": "^3.5.0",
-    "lucide-react": "^1.84.0",
+    "@thesvg/react": "^4.1.4",
+    "dompurify": "^3.5.1",
+    "lucide-react": "^1.92.0",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
@@ -29,7 +29,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "linkedom": "^0.18.15",
     "typescript-native": "npm:typescript@~7.0.2"
