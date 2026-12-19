@@ -384,10 +384,12 @@ internal static class PlaylistDestinationReadBindings
             .ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
         var exactYouTube = youtubeSlots is null ? [] : BindExactYouTubeSlots(youtubeSlots, previousYouTube.Select(item =>
             verifiedSlots?[item.RemoteItemId].Take(2).ToArray() is [var occurrence] ? occurrence : item).ToList(), choices, rebound);
+        var hasUnverifiedUnavailableSlot = youtubeSlots?.Any(slot => !slot.IsAvailable
+            && (slot.RemoteItemId is not { } id || !exactYouTube.ContainsKey(id))) == true;
         var opaqueEntries = exactYouTube.Values.Where(slot => !slot.Available)
             .Select(slot => (slot.Receipt.ExternalId, slot.Receipt.DestinationBinding!.EntryId)).ToHashSet();
-        var opaqueRecordings = exactYouTube.Values.Where(slot => !slot.Available)
-            .Select(slot => slot.Receipt).ToLookup(item => item.ExternalId!, StringComparer.Ordinal);
+        var opaqueRecordings = exactYouTube.Where(slot => !slot.Value.Available)
+            .ToLookup(slot => slot.Value.Receipt.ExternalId!, StringComparer.Ordinal);
         var readableEntries = exactYouTube.Values.Where(slot => slot.Available)
             .Select(slot => (slot.Receipt.ExternalId, slot.Receipt.DestinationBinding!.EntryId)).ToHashSet();
         var grouped = choices.Where(item => !opaqueEntries.Contains((item.ExternalId, item.DestinationBinding!.EntryId)))
@@ -486,6 +488,12 @@ internal static class PlaylistDestinationReadBindings
                     && source.OwnerUserId == account.UserId && !string.IsNullOrWhiteSpace(source.Title)
                     && source.SourceType == link.Service && source.ExternalId == videoId && source.TrackId == choice.TrackId))
                 return item;
+            // An unverified unavailable slot may still be the original. Avoid
+            // assigning its deleted entry to the copy by video ID alone.
+            if (retainedRead && available && exact is null && hasUnverifiedUnavailableSlot
+                && !byId.ContainsKey(choice.DestinationBinding!.EntryId)
+                && IsAcknowledgedYouTubeOriginal(choice.RemoteItemId, choice)
+                && IsAcknowledgedYouTubeCopy(item, choice)) throw ChangedBinding();
             if (byId.ContainsKey(choice.DestinationBinding!.EntryId))
                 confirmedEntries?.Add(choice.DestinationBinding.EntryId);
             if (available && sourceReceipts is not null && sourceReceipts.TryGetValue(videoId, out var receipt)
@@ -512,14 +520,26 @@ internal static class PlaylistDestinationReadBindings
 
             if (catalogConflicts.Contains(videoId) || assignments.ContainsKey(videoId)
                 || unreserved.TryGetValue(videoId, out var members) && members.Length > 0
-                || opaqueRecordings[videoId].Take(2).ToArray() is not [var recording]
-                || recording.TrackId is null || rebound.Contains(recording)) return null;
+                || opaqueRecordings[videoId].Take(2).ToArray() is not [var opaque]) return null;
+            var recording = opaque.Value.Receipt;
+            if (recording.TrackId is null || rebound.Contains(recording)
+                || recording.ObservationId is { } sourceId && (!observations.TryGetValue(sourceId, out var source)
+                    || source.MatchStatus == TrackMatchingStatuses.NotMusic))
+                return null;
 
             var binding = recording.DestinationBinding!;
-            if (!byId.TryGetValue(binding.EntryId, out var entry) || entry.OwnerUserId != account.UserId
-                || entry.TrackId != recording.TrackId || entry.TrackObservationId != recording.ObservationId
-                || entry.TrackObservation?.MatchStatus == TrackMatchingStatuses.NotMusic
-                || binding != PlaylistDestinationBinding.From(link, entry)) return null;
+            if (byId.TryGetValue(binding.EntryId, out var entry))
+            {
+                if (entry.OwnerUserId != account.UserId || entry.TrackId != recording.TrackId
+                    || entry.TrackObservationId != recording.ObservationId
+                    || binding != PlaylistDestinationBinding.From(link, entry)) return null;
+            }
+            // After a local deletion, only the previously acknowledged copy
+            // and its exact original can establish this read scope.
+            else if (!IsAcknowledgedYouTubeCopy(item, recording)
+                || recording.ObservationId is null && binding.ObservationTrackId is not null
+                || !IsAcknowledgedYouTubeOriginal(opaque.Key, recording))
+                return null;
 
             // The exact receipt reserves the opaque slot. This slot can use the
             // recording while remaining unbound to a local entry.
@@ -531,6 +551,16 @@ internal static class PlaylistDestinationReadBindings
                     || item.ReadScope != scope)) throw ChangedBinding();
             return item with { TrackId = recording.TrackId, ObservationId = recording.ObservationId, ReadScope = scope };
         }
+
+        bool IsAcknowledgedYouTubeOriginal(string? slotId, PlaylistSyncItem recording)
+            => PlaylistSyncCoordinator.IsStableYouTubeItemId(slotId)
+                && previousSlotIds[slotId].Take(2).ToArray() is [var original] && original == recording;
+
+        bool IsAcknowledgedYouTubeCopy(PlaylistSyncItem item, PlaylistSyncItem recording)
+            => PlaylistSyncCoordinator.IsStableYouTubeItemId(item.RemoteItemId)
+                && previousSlotIds[item.RemoteItemId].Take(2).ToArray() is [PlaylistSyncItem { Service: "youtube", DestinationBinding: null } copy]
+                && copy.ExternalId == recording.ExternalId && copy.TrackId == recording.TrackId
+                && copy.ObservationId == recording.ObservationId;
 
         PlaylistSyncItem NextChoice(string id)
         {

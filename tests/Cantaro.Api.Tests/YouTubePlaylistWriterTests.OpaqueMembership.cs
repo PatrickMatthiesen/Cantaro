@@ -85,9 +85,10 @@ public sealed partial class YouTubePlaylistWriterTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Coordinator_SyncsNewReadableCopyBesideAnOpaqueExportOnRepeatedReads(bool allowDuplicates)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Coordinator_SyncsNewReadableCopyBesideAnOpaqueExportOnRepeatedReads(bool allowDuplicates, bool removeLocal)
     {
         await using var db = CreateOpaqueMembershipDb();
         var (tracks, client, provider, coordinator) = await SeedOpaqueMembershipAsync(db, "a");
@@ -143,6 +144,39 @@ public sealed partial class YouTubePlaylistWriterTests
         var secondCopy = await SyncAsync();
         Assert.Equal(firstCopy, secondCopy);
 
+        if (removeLocal)
+        {
+            var library = new MusicLibraryQueryService(db);
+            Assert.True(await library.RemoveEntryFromPlaylistAsync(exportedEntry.Id, playlistId, Account.UserId, ct));
+
+            PlaylistRemoteTrack[][] changedReads =
+            [
+                [raw[0], raw[1], raw[^1] with { RemoteItemId = "unknown-copy" }],
+                [.. raw, duplicateSlot],
+                [raw[0], raw[1], raw[^1] with { TrackId = tracks["c"] }],
+                [raw[0], raw[1], raw[^1] with { ObservationId = Guid.NewGuid() }],
+                [raw[0], raw[1] with { RemoteItemId = "unknown-original" }, raw[^1]]
+            ];
+            foreach (var changedRead in changedReads)
+            {
+                var rejected = await Record.ExceptionAsync(() => PlaylistDestinationReadBindings.BindReadAsync(
+                    db, Account, "youtube", "owned", changedRead, ct));
+                Assert.True(rejected is PlatformApiException { Code: "remote_changed" },
+                    $"Expected remote_changed for slots {string.Join(", ", changedRead.Select(item => item.RemoteItemId))}.");
+            }
+
+            await SyncAfterLocalRemovalAsync(writesBeforeSync + 1, ["item-0", "item-1"]);
+            await SyncAfterLocalRemovalAsync(writesBeforeSync + 1, ["item-0", "item-1"]);
+            Assert.Equal([newItemId], client.DeletedItemIds);
+            Assert.Equal(["item-1"], client.ProtectedItemIds);
+
+            client.SetVideoIdAt(1, "b");
+            await SyncAfterLocalRemovalAsync(writesBeforeSync + 2, ["item-0"]);
+            await SyncAfterLocalRemovalAsync(writesBeforeSync + 2, ["item-0"]);
+            Assert.Equal([newItemId, "item-1"], client.DeletedItemIds);
+            return;
+        }
+
         await client.DeletePlaylistItemAsync(Account, newItemId, ct);
         var writesAfterRemoval = client.WriteCount;
         await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
@@ -175,14 +209,24 @@ public sealed partial class YouTubePlaylistWriterTests
             Assert.Equal(originalEntries, await ReadOpaqueEntryIdsAsync(db));
         }
 
+        async Task SyncAfterLocalRemovalAsync(int writeCount, string[] itemIds)
+        {
+            await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+            var savedLink = await AssertPreservedAsync(writeCount, itemIds);
+            Assert.Equal(itemIds, PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items.Select(item => item.RemoteItemId));
+            Assert.Equal([originalEntries[0]], await ReadOpaqueEntryIdsAsync(db));
+        }
+
         async Task<ServicePlaylistMapping> AssertPreservedAsync(int writeCount, string[] itemIds)
         {
             var savedLink = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
             Assert.True(savedLink.LastSyncStatus == "success", savedLink.LastError ?? savedLink.LastSyncStatus);
             Assert.Null(savedLink.PendingWriteJson);
-            var savedReceipt = Assert.Single(PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items,
-                item => item.RemoteItemId == receipt.RemoteItemId);
-            Assert.Equal(receipt, savedReceipt);
+            var savedReceipts = PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items;
+            if (itemIds.Contains(receipt.RemoteItemId))
+                Assert.Equal(receipt, Assert.Single(savedReceipts, item => item.RemoteItemId == receipt.RemoteItemId));
+            else
+                Assert.DoesNotContain(savedReceipts, item => item.RemoteItemId == receipt.RemoteItemId);
             Assert.Equal(exportIds, await ReadOpaqueExportIdsAsync(db));
             Assert.Equal(writeCount, client.WriteCount);
             Assert.Equal(itemIds, client.ItemIds);
