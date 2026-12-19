@@ -8,6 +8,49 @@ namespace Cantaro.Api.Tests;
 public sealed partial class YouTubePlaylistWriterTests
 {
     [Fact]
+    public async Task Coordinator_KeepsExactReadableDuplicateWhenEarlierOpaqueCopyIsDeleted()
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (tracks, client, provider, coordinator, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
+        provider.ReadBindingDb = db;
+        provider.UseExportReadGuard = true;
+        var ct = CancellationToken.None;
+        var entries = await ReadOpaqueEntryIdsAsync(db);
+        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var exportsBeforeSync = await ReadOpaqueExportIdsAsync(db);
+        var writesBeforeSync = client.WriteCount;
+
+        client.SetVideoIdAt(1, null);
+        await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
+        Assert.Equal("success", link.LastSyncStatus);
+        Assert.Equal(entries, await ReadOpaqueEntryIdsAsync(db));
+        Assert.Equal(receipts, PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items);
+        Assert.Equal(writesBeforeSync, client.WriteCount);
+
+        // The fake writer rejects opaque deletes. No read occurs between restoring and removing the slot.
+        client.SetVideoIdAt(1, "b");
+        await client.DeletePlaylistItemAsync(Account, "item-1", ct);
+        writesBeforeSync = client.WriteCount;
+        provider.ResolvedEntryIds.Clear();
+        await SyncAndAssertAsync();
+        await SyncAndAssertAsync();
+
+        async Task SyncAndAssertAsync()
+        {
+            await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
+            Assert.Equal("success", link.LastSyncStatus);
+            Assert.Equal([entries[0], entries[2], entries[3]], await ReadOpaqueEntryIdsAsync(db));
+            Assert.Equal([tracks["a"], tracks["c"], tracks["b"]], await ReadOpaqueMembershipAsync(db));
+            var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+            Assert.Equal(["item-0", "item-2", "item-3"], baseline.Select(item => item.RemoteItemId));
+            Assert.Equal(receipts[3], baseline[2]);
+            Assert.DoesNotContain(entries[3], provider.ResolvedEntryIds);
+            Assert.Equal(writesBeforeSync, client.WriteCount);
+            Assert.Equal(exportsBeforeSync, await ReadOpaqueExportIdsAsync(db));
+        }
+    }
+
+    [Fact]
     public async Task ResolveOrderAsync_UsesReadableDuplicateAndKeepsOpaqueAndLocalOnlySlots()
     {
         await using var db = CreateOpaqueMembershipDb();

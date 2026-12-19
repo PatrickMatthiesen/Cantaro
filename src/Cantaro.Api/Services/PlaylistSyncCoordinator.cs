@@ -389,16 +389,16 @@ public sealed partial class PlaylistSyncCoordinator(
         }
         if (link.Service == "youtube")
             previous = PlaylistDestinationReadBindings.RebaseYouTubeMembership(previous, incoming)?.ToList();
-        var unavailableMembership = DeferUnavailableMembership(link, snapshot, previous, incoming);
+        var confirmExactMembership = playlist.AllowDuplicateTracks && link.PendingWriteJson is null
+            && PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, "youtube");
+        var unavailableMembership = DeferUnavailableMembership(link, snapshot, previous, incoming, confirmExactMembership);
         var (acknowledged, deferred, positioned) = link.Service == "spotify"
             ? DeferExpiredSpotifyMembership(incoming)
             : (unavailableMembership.Acknowledged, unavailableMembership.Deferred, unavailableMembership.Positioned);
         if (deferred.Count > 0 && link.Service == "spotify")
             incoming = incoming.Where(item => item.ReadScope?.DeferredSpotify is null).ToList();
-        var confirmedYouTubeOccurrences = playlist.AllowDuplicateTracks && previous is not null
-            && unavailableMembership.ExactUnavailable.Count > 0 && link.PendingWriteJson is null
-            && PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, "youtube")
-            ? await ConfirmYouTubeOccurrencesAsync(link, previous, unavailableMembership.ExactUnavailable, incoming,
+        var confirmedYouTubeOccurrences = previous is not null && unavailableMembership.ExactOccurrences.Count > 0
+            ? await ConfirmYouTubeOccurrencesAsync(link, previous, unavailableMembership.ExactOccurrences,
                 confirmedEntries, ct) : [];
         return new(link, account, snapshot, incoming, previous, previousStatus)
         {
@@ -525,9 +525,9 @@ public sealed partial class PlaylistSyncCoordinator(
     }
 
     private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred,
-        List<PlaylistSyncItem>? Positioned, List<PlaylistSyncItem> ExactUnavailable) DeferUnavailableMembership(
+        List<PlaylistSyncItem>? Positioned, List<PlaylistSyncItem> ExactOccurrences) DeferUnavailableMembership(
         ServicePlaylistMapping link, PlaylistRemoteSnapshot snapshot,
-        IReadOnlyList<PlaylistSyncItem>? previous, List<PlaylistSyncItem> incoming)
+        IReadOnlyList<PlaylistSyncItem>? previous, List<PlaylistSyncItem> incoming, bool confirmExactMembership = false)
     {
         if (link.Service != "youtube") return (incoming, [], null, []);
         var samePlaylist = snapshot.IsComplete && snapshot.Id == link.ServicePlaylistId;
@@ -537,6 +537,10 @@ public sealed partial class PlaylistSyncCoordinator(
         var exact = samePlaylist && previous is not null
             ? PlaylistDestinationReadBindings.ExactYouTubeSlots(snapshot.Tracks, previous)
                 .ToDictionary(match => match.Slot.RemoteItemId!, StringComparer.Ordinal) : [];
+        // A readable survivor can still need its exact local row after its last sibling was removed.
+        var duplicateIdentities = confirmExactMembership && previous is not null && exact.Count > 0
+            ? previous.GroupBy(item => item.Identity, StringComparer.Ordinal).Where(group => group.Skip(1).Any())
+                .Select(group => group.Key).ToHashSet(StringComparer.Ordinal) : null;
 
         var unavailableIds = unavailable.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
         var readableById = incoming.Where(item => item.RemoteItemId is not { } id
@@ -550,6 +554,7 @@ public sealed partial class PlaylistSyncCoordinator(
         var positioned = new List<PlaylistSyncItem>();
         var acknowledged = new List<PlaylistSyncItem>();
         var deferred = new List<PlaylistSyncItem>();
+        var exactOccurrences = new List<PlaylistSyncItem>();
         var hasUnmatchedOpaqueSlot = false;
         var readableIndex = 0;
         foreach (var slot in snapshot.Tracks)
@@ -561,6 +566,9 @@ public sealed partial class PlaylistSyncCoordinator(
                 var verifiedId = slot.ExternalId == item.ExternalId ? itemId : null;
                 if (item.RemoteItemId != verifiedId)
                     incoming[readableIndex] = item = item with { RemoteItemId = verifiedId };
+                if (verifiedId is not null && duplicateIdentities?.Contains(item.Identity) == true
+                    && exact.TryGetValue(verifiedId, out var readableMatch) && item == readableMatch.Receipt)
+                    exactOccurrences.Add(item);
                 readableIndex++;
                 positioned.Add(item);
                 acknowledged.Add(item);
@@ -568,6 +576,7 @@ public sealed partial class PlaylistSyncCoordinator(
             else if (itemId is not null && exact.TryGetValue(itemId, out var match))
             {
                 PreserveUnavailable(match.Receipt);
+                if (confirmExactMembership) exactOccurrences.Add(match.Receipt);
             }
             else if (IsOpaqueUnavailableId(slot.ExternalId))
             {
@@ -597,8 +606,7 @@ public sealed partial class PlaylistSyncCoordinator(
             acknowledged = opaque.Acknowledged;
             deferred.AddRange(opaque.Deferred);
         }
-        return (acknowledged, deferred, knownPositions,
-            exact.Values.Where(match => !match.Slot.IsAvailable).Select(match => match.Receipt).ToList());
+        return (acknowledged, deferred, knownPositions, exactOccurrences);
 
         string? UniqueSnapshotItemId(PlaylistRemoteTrack slot)
             => samePlaylist && slot.RemoteItemId is { } id && IsStableYouTubeItemId(id)

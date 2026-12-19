@@ -124,15 +124,11 @@ public sealed partial class PlaylistSyncCoordinator
             spotifyAliasRead: spotifyAliasRead, youtubeRead: youtubeRead);
 
     private async Task<List<PlaylistSyncItem>> ConfirmYouTubeOccurrencesAsync(ServicePlaylistMapping link,
-        IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactUnavailable, List<PlaylistSyncItem> incoming,
+        IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactOccurrences,
         HashSet<Guid> confirmedEntries, CancellationToken ct)
     {
         var byBinding = previous.ToLookup(item => item.DestinationBinding?.EntryId);
-        var opaqueIdentities = exactUnavailable.Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
-        var priorReceipts = previous.ToHashSet();
-        var candidates = exactUnavailable.Concat(incoming.Where(item => item.RemoteItemId is not null
-                && opaqueIdentities.Contains(item.Identity) && priorReceipts.Contains(item)))
-            .Where(item => item.DestinationBinding is { } binding
+        var candidates = exactOccurrences.Where(item => item.DestinationBinding is { } binding
             && byBinding[binding.EntryId].Count() == 1).ToList();
         if (candidates.Count == 0) return [];
 
@@ -145,11 +141,12 @@ public sealed partial class PlaylistSyncCoordinator
         {
             var binding = item.DestinationBinding!;
             if (!entries.TryGetValue(binding.EntryId, out var entry) || entry.TrackId != item.TrackId
-                || entry.TrackObservationId != item.ObservationId || binding != PlaylistDestinationBinding.From(link, entry))
+                || entry.TrackObservationId != item.ObservationId || binding != PlaylistDestinationBinding.From(link, entry)
+                || item.ObservationId is not null && entry.TrackObservation?.OwnerUserId != link.UserId)
                 continue;
             if (item.TrackId is null && (item.ObservationId is null
                 || entry.TrackObservation is not { TrackId: null, SourceType: "youtube", MatchStatus: TrackMatchingStatuses.Pending } source
-                || source.OwnerUserId != link.UserId || source.ExternalId != item.ExternalId))
+                || source.ExternalId != item.ExternalId))
                 continue;
             confirmedEntries.Add(entry.Id);
             confirmed.Add(item);
