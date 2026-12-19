@@ -501,6 +501,11 @@ public sealed partial class PlaylistSyncCoordinator
             : ids.Where(id => !protectedIds.Contains(id)).ToArray();
         var before = ReadableTrackIds(fresh);
         var changesTracks = !writableIds.SequenceEqual(before);
+        var writer = changesTracks ? Writer(link.Service) : null;
+        var retainedYouTubeOccurrences = writer is YouTubePlaylistWriter && playlist.AllowDuplicateTracks
+            ? SelectRetainedYouTubeOccurrences(read, entries, resolvedEntryIds, writableIds)
+            : null;
+        VerifyRetainedYouTubeOccurrences(fresh);
         int? resumeOffset = null;
         var recoveryExports = new HashSet<Guid>();
         if (interrupted is not null)
@@ -609,9 +614,8 @@ public sealed partial class PlaylistSyncCoordinator
             };
             link.PendingWriteJson = pending.Serialize();
             await db.SaveChangesAsync(ct);
-            if (changesTracks)
+            if (writer is not null)
             {
-                var writer = Writer(link.Service);
                 try
                 {
                     if (link.Service == "spotify" && writer is ISpotifyPlaylistBatchWriter spotify)
@@ -619,6 +623,9 @@ public sealed partial class PlaylistSyncCoordinator
                         await spotify.ReconcileBatchesAsync(read.Account, link.ServicePlaylistId, writableIds, fresh,
                             resumeOffset, SaveSpotifyCheckpointAsync, ct);
                     }
+                    else if (writer is YouTubePlaylistWriter youtube && retainedYouTubeOccurrences is { Count: > 0 })
+                        await youtube.ReconcileKeepingOccurrencesAsync(read.Account, link.ServicePlaylistId, writableIds,
+                            fresh, retainedYouTubeOccurrences, ct);
                     else if (recovery is null)
                         await writer.ReconcileAsync(read.Account, link.ServicePlaylistId, writableIds, fresh, ct);
                     else
@@ -705,10 +712,22 @@ public sealed partial class PlaylistSyncCoordinator
         {
             RequireComplete(snapshot);
             VerifyScopedYouTube(snapshot);
+            VerifyRetainedYouTubeOccurrences(snapshot);
             if (!writableIds.SequenceEqual(ReadableTrackIds(snapshot))
                 || !unavailableIds.SequenceEqual(UnavailableTrackIds(snapshot)))
                 throw new PlatformApiException("playlist_verification_failed",
                     "The platform did not retain the requested tracks. Cantaro will retry from fresh state.", 502);
+        }
+
+        void VerifyRetainedYouTubeOccurrences(PlaylistRemoteSnapshot snapshot)
+        {
+            if (retainedYouTubeOccurrences is not { Count: > 0 }) return;
+            var slots = snapshot.Tracks.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+            foreach (var (itemId, videoId) in retainedYouTubeOccurrences)
+                if (snapshot.Id != link.ServicePlaylistId
+                    || slots[itemId].Take(2).ToArray() is not [{ IsAvailable: true } slot]
+                    || slot.ExternalId != videoId)
+                    throw PlaylistWritePreflight.RemoteChanged();
         }
 
         static bool IsScopedYouTube(PlaylistSyncItem? item) => item is { Service: "youtube", DestinationBinding: null, ReadScope: not null }
@@ -745,6 +764,54 @@ public sealed partial class PlaylistSyncCoordinator
                 || await associations.CanReuseObservationResultAsync(observation, playlist.UserId, ct);
         }
 
+    }
+
+    private static Dictionary<string, string>? SelectRetainedYouTubeOccurrences(LinkRead read,
+        List<PlaylistEntry> entries, List<Guid> resolvedEntryIds, string[] desiredVideoIds)
+    {
+        var link = read.Link;
+        if (read.Snapshot.Id != link.ServicePlaylistId
+            || !PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, read.Account, "youtube")
+            || PlaylistSyncBaseline.Parse(link.BaselineJson) is not { } baseline)
+            return null;
+
+        var readableByVideo = read.Snapshot.Tracks.Where(item => item.IsAvailable)
+            .ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        var reductions = resolvedEntryIds.Zip(desiredVideoIds)
+            .GroupBy(item => item.Second, StringComparer.Ordinal)
+            .Where(group => group.Count() < readableByVideo[group.Key].Count()).ToArray();
+        if (reductions.Length == 0) return null;
+
+        var entriesById = entries.ToDictionary(entry => entry.Id);
+        var priorByEntry = baseline.Items.Where(item => item.DestinationBinding is not null)
+            .ToLookup(item => (item.DestinationBinding!.EntryId, item.ExternalId));
+        var priorById = baseline.Items.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var slots = read.Snapshot.Tracks.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var retained = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var group in reductions)
+        {
+            var exactIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (entryId, videoId) in group)
+            {
+                var entry = entriesById[entryId];
+                if (priorByEntry[(entryId, videoId)].Take(2).ToArray() is not [var prior]
+                    || prior.Service != "youtube" || prior.DestinationBinding != PlaylistDestinationBinding.From(link, entry)
+                    || prior.TrackId != entry.TrackId || prior.ObservationId != entry.TrackObservationId
+                    || prior.RemoteItemId is not { } itemId || !IsStableYouTubeItemId(itemId)
+                    || priorById[itemId].Count() != 1
+                    || slots[itemId].Take(2).ToArray() is not [{ IsAvailable: true } slot]
+                    || slot.ExternalId != videoId
+                    || slot.TrackId is { } trackId && trackId != prior.TrackId
+                    || slot.ObservationId is { } observationId && observationId != prior.ObservationId)
+                    break;
+                exactIds.Add(itemId);
+            }
+            // Incomplete receipts leave surplus selection to the normal matcher.
+            if (exactIds.Count == group.Count())
+                foreach (var itemId in exactIds)
+                    retained.Add(itemId, group.Key);
+        }
+        return retained;
     }
 
     private readonly record struct SpotifyDestinationClaim(Guid? EntryId, Guid? TrackId);

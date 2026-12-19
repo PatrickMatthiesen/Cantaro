@@ -156,14 +156,20 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         }
     }
 
-    public async Task ReconcileAsync(
+    public Task ReconcileAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
+        => ReconcileKeepingOccurrencesAsync(account, playlistId, trackIds, expected, null, cancellationToken);
+
+    internal async Task ReconcileKeepingOccurrencesAsync(
+        PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
+        PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(expected);
         try
         {
-            await ReconcileCoreAsync(account, playlistId, trackIds, expected, cancellationToken);
+            await ReconcileCoreAsync(account, playlistId, trackIds, expected, retainedOccurrences, cancellationToken);
         }
         catch (Google.GoogleApiException ex)
         {
@@ -177,7 +183,8 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
 
     private async Task ReconcileCoreAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-        PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
+        PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
         ArgumentNullException.ThrowIfNull(trackIds);
@@ -229,8 +236,30 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
             }
             desiredVideoIds.Add(videoId);
         }
-        if (currentReadable.Select(item => item.VideoId).SequenceEqual(desiredVideoIds, StringComparer.Ordinal))
-            return;
+        var changesTracks = !currentReadable.Select(item => item.VideoId).SequenceEqual(desiredVideoIds, StringComparer.Ordinal);
+
+        if (retainedOccurrences is { Count: > 0 })
+        {
+            var expectedById = expected.Tracks.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+            var currentById = current.ToLookup(item => item.Id, StringComparer.Ordinal);
+            var desiredCounts = desiredVideoIds.ToLookup(id => id, StringComparer.Ordinal);
+            var retainedByVideo = retainedOccurrences.ToLookup(item => item.Value, StringComparer.Ordinal);
+            foreach (var group in retainedByVideo)
+                if (group.Count() != desiredCounts[group.Key].Count()
+                    || group.Count() >= readableByVideo[group.Key].Count()
+                    || group.Any(item => !PlaylistSyncCoordinator.IsStableYouTubeItemId(item.Key)
+                        || expectedById[item.Key].Take(2).ToArray() is not [{ IsAvailable: true } expectedItem]
+                        || expectedItem.ExternalId != group.Key
+                        || currentById[item.Key].Take(2).ToArray() is not [{ IsAvailable: true } currentItem]
+                        || currentItem.VideoId != group.Key))
+                    throw PlaylistWritePreflight.RemoteChanged();
+
+            // All desired occurrences of these videos have exact IDs. Exclude
+            // their surplus siblings before choosing anchors and movable items.
+            currentReadable = currentReadable.Where(item => item.VideoId is not { } videoId || !retainedByVideo.Contains(videoId)
+                || retainedOccurrences.ContainsKey(item.Id)).ToArray();
+        }
+        if (!changesTracks) return;
 
         // Select anchors before choosing surplus duplicates to delete. Every
         // anchor can stay in place, and the remaining matches need at most one move each.
@@ -315,7 +344,9 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         if (!current.Where(item => item.IsAvailable).Select(item => item.VideoId)
                 .SequenceEqual(desiredVideoIds, StringComparer.Ordinal)
             || !current.Where(item => !item.IsAvailable).Select(item => item.Id)
-                .SequenceEqual(protectedItemIds, StringComparer.Ordinal))
+                .SequenceEqual(protectedItemIds, StringComparer.Ordinal)
+            || retainedOccurrences is { Count: > 0 } && current.Count(item => item.IsAvailable
+                && retainedOccurrences.TryGetValue(item.Id, out var videoId) && item.VideoId == videoId) != retainedOccurrences.Count)
             throw new InvalidOperationException("The YouTube playlist could not be reconciled.");
     }
 
