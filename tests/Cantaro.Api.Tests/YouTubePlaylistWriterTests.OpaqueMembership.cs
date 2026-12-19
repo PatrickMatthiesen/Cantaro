@@ -13,24 +13,11 @@ public sealed partial class YouTubePlaylistWriterTests
     public async Task Coordinator_KeepsExactOpaqueDuplicateWhenEarlierCopyIsDeleted()
     {
         await using var db = CreateOpaqueMembershipDb();
-        var (tracks, client, provider, coordinator) = await SeedOpaqueMembershipAsync(db, "a", "b", "c", "b");
+        var (tracks, client, provider, coordinator, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
         var ct = CancellationToken.None;
-        var playlistId = await coordinator.ImportAsync(Account, "youtube", "owned", ct);
-        var playlist = await db.Playlists.SingleAsync();
-        playlist.AllowDuplicateTracks = true;
-        db.PlaylistEntries.Add(new PlaylistEntry { Id = Guid.NewGuid(), OwnerUserId = Account.UserId,
-            PlaylistId = playlistId, TrackId = tracks["b"], Position = 3 });
-        await db.SaveChangesAsync();
-        await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
-        var link = await db.ServicePlaylistMappings.SingleAsync();
-        var entries = await ReadEntriesAsync();
+        var entries = await ReadOpaqueEntryIdsAsync(db);
         var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
-        Assert.Equal(["item-0", "item-1", "item-2", "item-3"], receipts.Select(item => item.RemoteItemId));
-        Assert.Equal(entries[1], receipts[1].DestinationBinding!.EntryId);
-        var survivor = receipts[3].DestinationBinding;
-        Assert.NotNull(survivor);
-        Assert.Equal(entries[3], survivor.EntryId);
-        Assert.NotEqual(receipts[1].DestinationBinding, survivor);
+        var survivor = receipts[3].DestinationBinding!;
         var exportsBeforeSync = await ReadOpaqueExportIdsAsync(db);
         provider.ResolvedEntryIds.Clear();
 
@@ -42,14 +29,11 @@ public sealed partial class YouTubePlaylistWriterTests
         client.SetVideoIdAt(2, "b");
         await SyncAndAssertAsync();
 
-        Task<List<Guid>> ReadEntriesAsync() => db.PlaylistEntries.OrderBy(entry => entry.Position)
-            .Select(entry => entry.Id).ToListAsync(ct);
-
         async Task SyncAndAssertAsync()
         {
-            await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+            await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
             Assert.Equal("success", link.LastSyncStatus);
-            Assert.Equal([entries[0], entries[2], entries[3]], await ReadEntriesAsync());
+            Assert.Equal([entries[0], entries[2], entries[3]], await ReadOpaqueEntryIdsAsync(db));
             Assert.Equal([tracks["a"], tracks["c"], tracks["b"]], await ReadOpaqueMembershipAsync(db));
             var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
             Assert.Equal(["item-0", "item-2", "item-3"], baseline.Select(item => item.RemoteItemId));
@@ -58,6 +42,103 @@ public sealed partial class YouTubePlaylistWriterTests
             Assert.Equal(exportsBeforeSync, await ReadOpaqueExportIdsAsync(db));
             Assert.DoesNotContain(survivor.EntryId, provider.ResolvedEntryIds);
         }
+    }
+
+    [Fact]
+    public async Task Coordinator_KeepsBothExactDuplicatesWhenFirstCopyIsOpaque()
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (tracks, client, provider, coordinator, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
+        provider.ReadBindingDb = db;
+        var entries = await ReadOpaqueEntryIdsAsync(db);
+        var bindingIds = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items
+            .Select(item => item.DestinationBinding?.EntryId).ToArray();
+        var writesBeforeSync = client.WriteCount;
+        var insertsBeforeSync = client.InsertCount;
+        var ct = CancellationToken.None;
+        client.SetVideoIdAt(1, null);
+
+        var firstOpaque = await SyncAsync();
+        var repeatedOpaque = await SyncAsync();
+        Assert.Contains("item-1", client.ItemIds);
+        client.SetVideoIdAt(Array.IndexOf(client.ItemIds, "item-1"), "b");
+        var readableAgain = await SyncAsync();
+
+        var runs = new[] { firstOpaque, repeatedOpaque, readableAgain };
+        Assert.Multiple(
+            () => Assert.All(runs, run => Assert.Equal("success", run.Status)),
+            () => Assert.All(runs, run => Assert.Equal([tracks["a"], tracks["b"], tracks["c"], tracks["b"]], run.Tracks)),
+            () => Assert.All(runs, run => Assert.Equal(entries, run.Entries)),
+            () => Assert.All(runs, run => Assert.Equal(["item-0", "item-1", "item-2", "item-3"],
+                run.Baseline.Select(item => item.RemoteItemId))),
+            () => Assert.All(runs, run => Assert.Equal(bindingIds, run.Baseline.Select(item => item.DestinationBinding?.EntryId))),
+            () => Assert.Equal([writesBeforeSync, writesBeforeSync, writesBeforeSync], runs.Select(run => run.Writes)),
+            () => Assert.Empty(client.InsertedVideoIds.Skip(insertsBeforeSync)),
+            () => Assert.Equal(["item-0", "item-1", "item-2", "item-3"], client.ItemIds));
+
+        async Task<(string? Status, List<Guid> Entries, List<Guid> Tracks, List<PlaylistSyncItem> Baseline, int Writes)> SyncAsync()
+        {
+            await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
+            return (link.LastSyncStatus, await ReadOpaqueEntryIdsAsync(db), await ReadOpaqueMembershipAsync(db),
+                PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items, client.WriteCount);
+        }
+    }
+
+    [Fact]
+    public async Task Coordinator_KeepsExactOpaqueDuplicateAfterUnchangedSpotifyMerge()
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (tracks, client, youtube, _, youtubeLink) = await SeedVerifiedOpaqueDuplicatesAsync(db);
+        youtube.ReadBindingDb = db;
+        var entries = await db.PlaylistEntries.OrderBy(entry => entry.Position).ToListAsync();
+        Assert.All(entries, entry => Assert.Null(entry.TrackObservationId));
+        var survivor = PlaylistSyncBaseline.Parse(youtubeLink.BaselineJson)!.Items[3].DestinationBinding;
+        var spotifyAccount = new ConnectedServiceAccount
+        {
+            Id = 12, UserId = Account.UserId, Service = "spotify", ExternalAccountId = "spotify-user",
+            ConnectionState = "connected"
+        };
+        var spotifyLink = new ServicePlaylistMapping
+        {
+            Id = Guid.NewGuid(), UserId = Account.UserId, PlaylistId = youtubeLink.PlaylistId,
+            ConnectedServiceAccountId = spotifyAccount.Id, ExternalAccountId = spotifyAccount.ExternalAccountId,
+            Service = "spotify", ServicePlaylistId = "spotify-copy", State = "active", SyncMode = "import_only",
+            BaselineName = "Owned"
+        };
+        // The linked copy already acknowledges these exports, including both instances of the same Spotify track ID.
+        string[] spotifyIds = ["spotify-a", "spotify-b", "spotify-c", "spotify-b"];
+        var spotifyReceipts = entries.Select((entry, index) => new PlaylistSyncItem(entry.TrackId, null, spotifyIds[index],
+            "spotify", PlaylistDestinationBinding.From(spotifyLink, entry))).ToList();
+        spotifyLink.BaselineJson = new PlaylistSyncBaseline(spotifyReceipts, "spotify-revision").Serialize();
+        db.AddRange(spotifyAccount, spotifyLink);
+        await db.SaveChangesAsync();
+        var spotifySnapshot = new PlaylistRemoteSnapshot(spotifyLink.ServicePlaylistId, "Owned",
+            spotifyIds.Select((id, index) => new PlaylistRemoteTrack(id, null, null, id, index)).ToArray(), "spotify-revision");
+        var spotify = new SpotifyOpaqueMembershipProvider(db, spotifySnapshot);
+        var coordinator = new PlaylistSyncCoordinator(db, [youtube, spotify], [new YouTubePlaylistWriter(client)],
+            TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance);
+        var ct = CancellationToken.None;
+        client.SetVideoIdAt(3, null);
+        await client.DeletePlaylistItemAsync(Account, "item-1", ct);
+        var writesBeforeSync = client.WriteCount;
+        var insertsBeforeSync = client.InsertCount;
+
+        await coordinator.RunAsync(Account.UserId, youtubeLink.PlaylistId, null, ct);
+
+        Assert.Equal("success", spotifyLink.LastSyncStatus);
+        Assert.Equal("success", youtubeLink.LastSyncStatus);
+        Assert.Equal(spotifyReceipts, PlaylistSyncBaseline.Parse(spotifyLink.BaselineJson)!.Items);
+        var baseline = PlaylistSyncBaseline.Parse(youtubeLink.BaselineJson)!.Items;
+        var actualTracks = await ReadOpaqueMembershipAsync(db);
+        var actualEntries = await ReadOpaqueEntryIdsAsync(db);
+        var entryNames = entries.Zip(new[] { "A", "B1", "C", "B2" }).ToDictionary(pair => pair.First.Id, pair => pair.Second);
+        Assert.Multiple(
+            () => Assert.Equal([tracks["a"], tracks["c"], tracks["b"]], actualTracks),
+            () => Assert.Equal(["A", "C", "B2"], actualEntries.Select(id => entryNames.GetValueOrDefault(id, "new row"))),
+            () => Assert.Equal(["item-0", "item-2", "item-3"], baseline.Select(item => item.RemoteItemId)),
+            () => Assert.Equal(survivor, baseline.Single(item => item.RemoteItemId == "item-3").DestinationBinding),
+            () => Assert.Equal(writesBeforeSync, client.WriteCount),
+            () => Assert.Empty(client.InsertedVideoIds.Skip(insertsBeforeSync)));
     }
 
     [Theory]
@@ -210,6 +291,58 @@ public sealed partial class YouTubePlaylistWriterTests
         => new(new DbContextOptionsBuilder<ApplicationDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
     private static async Task<(Dictionary<string, Guid> Tracks, FakeClient Client, CoordinatorProvider Provider,
+        PlaylistSyncCoordinator Coordinator, ServicePlaylistMapping Link)> SeedVerifiedOpaqueDuplicatesAsync(ApplicationDbContext db)
+    {
+        var (tracks, client, provider, coordinator) = await SeedOpaqueMembershipAsync(db, "a", "b", "c", "b");
+        var ct = CancellationToken.None;
+        var playlistId = await coordinator.ImportAsync(Account, "youtube", "owned", ct);
+        var playlist = await db.Playlists.SingleAsync(ct);
+        playlist.AllowDuplicateTracks = true;
+        db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = Account.UserId, PlaylistId = playlistId,
+            TrackId = tracks["b"], Position = 3
+        });
+        await db.SaveChangesAsync(ct);
+        await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+        var link = await db.ServicePlaylistMappings.SingleAsync(ct);
+        var entries = await ReadOpaqueEntryIdsAsync(db);
+        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        Assert.Equal("success", link.LastSyncStatus);
+        Assert.Equal(["item-0", "item-1", "item-2", "item-3"], receipts.Select(item => item.RemoteItemId));
+        Assert.Equal(entries[1], receipts[1].DestinationBinding!.EntryId);
+        Assert.Equal(entries[3], receipts[3].DestinationBinding!.EntryId);
+        Assert.NotEqual(receipts[1].DestinationBinding, receipts[3].DestinationBinding);
+        return (tracks, client, provider, coordinator, link);
+    }
+
+    private sealed class SpotifyOpaqueMembershipProvider(ApplicationDbContext db, PlaylistRemoteSnapshot snapshot)
+        : IPlaylistSyncProvider
+    {
+        public string PlatformId => "spotify";
+
+        public async Task<PlaylistRemoteSnapshot> ReadAsync(
+            PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
+            => snapshot with
+            {
+                Tracks = await PlaylistDestinationReadBindings.BindReadAsync(db, account, PlatformId, playlistId,
+                    snapshot.Tracks, cancellationToken)
+            };
+
+        public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(
+            PlatformAccountContext account, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task RenameAsync(PlatformAccountContext account, string playlistId, string name, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task DeleteAsync(PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    private static async Task<(Dictionary<string, Guid> Tracks, FakeClient Client, CoordinatorProvider Provider,
         PlaylistSyncCoordinator Coordinator)> SeedOpaqueMembershipAsync(ApplicationDbContext db, params string[] videoIds)
     {
         var tracks = new[] { "a", "b", "c", "d" }.ToDictionary(id => id, _ => Guid.NewGuid(), StringComparer.Ordinal);
@@ -229,6 +362,9 @@ public sealed partial class YouTubePlaylistWriterTests
 
     private static Task<List<Guid>> ReadOpaqueMembershipAsync(ApplicationDbContext db)
         => db.PlaylistEntries.OrderBy(item => item.Position).Select(item => item.TrackId!.Value).ToListAsync();
+
+    private static Task<List<Guid>> ReadOpaqueEntryIdsAsync(ApplicationDbContext db)
+        => db.PlaylistEntries.OrderBy(item => item.Position).Select(item => item.Id).ToListAsync();
 
     private static Task<List<string>> ReadOpaqueExportIdsAsync(ApplicationDbContext db)
         => db.PlaylistExportAttempts.OrderBy(item => item.ExternalTrackId).Select(item => item.ExternalTrackId).ToListAsync();

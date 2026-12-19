@@ -166,8 +166,8 @@ public static class PlaylistSyncMerge
 
         InsertAdditions(local, placement, remoteKeys.Except(oldKeys).ToHashSet(StringComparer.Ordinal));
         var observed = incoming.ToDictionary(item => item.Key, item => item.Item);
-        return new(local.Select(item => item.Item.PreserveLocalEntry ? item.Item
-            : observed.GetValueOrDefault(item.Key, item.Item)).ToList(), conflict);
+        return new(local.Select(item => !item.Item.PreserveLocalEntry && observed.TryGetValue(item.Key, out var observation)
+            ? observation with { LocalEntryId = item.Item.LocalEntryId } : item.Item).ToList(), conflict);
     }
 
     internal static List<PlaylistSyncItem> PreserveAcknowledgedOrder(

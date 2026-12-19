@@ -18,7 +18,10 @@ internal static class PlaylistDestinationReadBindings
         var links = await db.ServicePlaylistMappings.AsNoTracking().Include(item => item.ConnectedServiceAccount)
             .Where(item => item.UserId == account.UserId && item.Playlist!.UserId == account.UserId
                 && item.Service == service && item.ServicePlaylistId == playlistId).ToListAsync(ct);
-        var original = incoming.Select(item => PlaylistSyncItem.From(item, service)).ToList();
+        var original = incoming.Select(item => PlaylistSyncItem.From(item, service) with
+        {
+            RemoteItemId = service == "youtube" ? item.RemoteItemId : null
+        }).ToList();
         var bound = new PlaylistSyncItem?[incoming.Count];
         var unavailableMembership = new HashSet<string>(StringComparer.Ordinal);
         var conflictedSlots = new HashSet<int>();
@@ -88,7 +91,7 @@ internal static class PlaylistDestinationReadBindings
         PlatformAccountContext account, List<PlaylistSyncItem> incoming, CancellationToken ct,
         HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null,
         IReadOnlyList<PlaylistRemoteTrack>? rawRead = null, ISet<int>? ownedYouTubeReferenceSlots = null,
-        PlaylistRemoteSnapshot? spotifyAliasRead = null)
+        PlaylistRemoteSnapshot? spotifyAliasRead = null, PlaylistRemoteSnapshot? youtubeRead = null)
     {
         var retainedRead = rawRead is not null;
         if (!(retainedRead ? PlaylistDestinationIdentityEvidence.IsReadAccount(link, account, link.Service)
@@ -365,8 +368,18 @@ internal static class PlaylistDestinationReadBindings
             choices.Add(added);
             choiceIdentities.Add((added.ExternalId!, added.TrackId, added.ObservationId));
         }
-        var grouped = choices.DistinctBy(item => (item.ExternalId, item.DestinationBinding!.EntryId))
+        var exactYouTube = link.Service == "youtube"
+            ? BindExactYouTubeSlots(link, rawRead, youtubeRead, choices, rebound) : [];
+        var opaqueEntries = exactYouTube.Values.Where(slot => !slot.Available)
+            .Select(slot => (slot.Receipt.ExternalId, slot.Receipt.DestinationBinding!.EntryId)).ToHashSet();
+        var readableEntries = exactYouTube.Values.Where(slot => slot.Available)
+            .Select(slot => (slot.Receipt.ExternalId, slot.Receipt.DestinationBinding!.EntryId)).ToHashSet();
+        var grouped = choices.Where(item => !opaqueEntries.Contains((item.ExternalId, item.DestinationBinding!.EntryId)))
+            .DistinctBy(item => (item.ExternalId, item.DestinationBinding!.EntryId))
             .GroupBy(item => item.ExternalId!).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+        var unreserved = readableEntries.Count == 0 ? grouped : grouped.ToDictionary(pair => pair.Key,
+            pair => pair.Value.Where(item => !readableEntries.Contains((item.ExternalId, item.DestinationBinding!.EntryId))).ToArray(),
+            StringComparer.Ordinal);
         var legacyExports = new HashSet<string>(StringComparer.Ordinal);
         if (rawRead is not null && legacy is not null && link.State == "active")
         {
@@ -403,7 +416,9 @@ internal static class PlaylistDestinationReadBindings
                     && RejectSpotifyReceipt(receipt, observation, spotifyCatalog.GetValueOrDefault(spotifyId), now)))
                     throw ChangedBinding();
             }
-            if (item.ExternalId is not { } id || !grouped.TryGetValue(id, out var candidates))
+            var exact = item.RemoteItemId is { } slotId && exactYouTube.TryGetValue(slotId, out var slot)
+                ? slot.Receipt : null;
+            if (exact is null && (item.ExternalId is null || !grouped.ContainsKey(item.ExternalId)))
             {
                 if (item.DestinationBinding is not null) throw ChangedBinding();
                 if (item.ExternalId is not { } unbound) return item;
@@ -421,7 +436,9 @@ internal static class PlaylistDestinationReadBindings
                                 && source.MatchStatus is TrackMatchingStatuses.Ambiguous or TrackMatchingStatuses.NoMatch)
                             && ObservationInput.Read(source, account.UserId, DateTimeOffset.UtcNow) is not null))
                         return item;
-                    var member = FindLegacyMember(link, legacy[unbound], entries, observations, available);
+                    var eligible = opaqueEntries.Count == 0 ? entries
+                        : entries.Where(entry => !opaqueEntries.Contains((unbound, entry.Id))).ToList();
+                    var member = FindLegacyMember(link, legacy[unbound], eligible, observations, available);
                     if (member is { } match && !catalogConflicts.Contains(unbound)
                         && (!assignments.TryGetValue(unbound, out var assigned)
                         || assigned.All(trackId => trackId == match.Receipt.TrackId)))
@@ -436,38 +453,87 @@ internal static class PlaylistDestinationReadBindings
                     && !independentIds.Contains(unbound)) throw ChangedBinding();
                 return item;
             }
-            var index = occurrences.GetValueOrDefault(id);
-            occurrences[id] = index + 1;
-            // Consume each acknowledged choice in order, then consistently bind
-            // additional repeats before duplicate normalization. Never drop slots.
-            var choice = candidates[index % candidates.Length];
+            var videoId = exact?.ExternalId ?? item.ExternalId!;
+            var choice = exact ?? NextChoice(videoId);
             if (item.TrackId is not null && item.TrackId != choice.TrackId)
             {
                 if (item.DestinationBinding is not null) throw ChangedBinding();
-                if (available && protectedIds.Contains(id) && !assignments.ContainsKey(id)) throw ChangedBinding();
+                if (available && protectedIds.Contains(videoId) && !assignments.ContainsKey(videoId)) throw ChangedBinding();
                 return item;
             }
             if (!available && rebound.Contains(choice)) return item;
             // A real source observation or established recording mapping remains
             // independent import evidence. Keep those reads on normal ingestion.
-            if (retainedRead && available && !rebound.Contains(choice) && (assignments.ContainsKey(id)
+            if (retainedRead && available && !rebound.Contains(choice) && (assignments.ContainsKey(videoId)
                 || choice.ObservationId is { } observationId && observations.TryGetValue(observationId, out var source)
                     && source.OwnerUserId == account.UserId && !string.IsNullOrWhiteSpace(source.Title)
-                    && source.SourceType == link.Service && source.ExternalId == id && source.TrackId == choice.TrackId))
+                    && source.SourceType == link.Service && source.ExternalId == videoId && source.TrackId == choice.TrackId))
                 return item;
             if (byId.ContainsKey(choice.DestinationBinding!.EntryId))
                 confirmedEntries?.Add(choice.DestinationBinding.EntryId);
-            if (available && sourceReceipts is not null && sourceReceipts.TryGetValue(id, out var receipt)
+            if (available && sourceReceipts is not null && sourceReceipts.TryGetValue(videoId, out var receipt)
                 && receipt == (choice with { RemoteItemId = null }) && receipt.DestinationBinding is { } sourceBinding
                 && receipt is { TrackId: null, ObservationId: { } sourceId, Service: "youtube" }
                 && byId.TryGetValue(sourceBinding.EntryId, out var sourceEntry)
                 && sourceEntry is { TrackId: null, SourceService: "youtube" }
                 && sourceEntry.OwnerUserId == account.UserId && sourceEntry.TrackObservationId == sourceId
                 && (!saved.TryGetValue(sourceEntry.Id, out var progress)
-                    || !progress.ManualConfirmation && (progress.ExternalId is null || progress.ExternalId == id)))
+                    || !progress.ManualConfirmation && (progress.ExternalId is null || progress.ExternalId == videoId)))
                 ownedYouTubeReferenceSlots!.Add(position);
-            return choice;
+            return link.Service == "youtube" ? choice with { RemoteItemId = item.RemoteItemId } : choice;
         }).ToList();
+
+        PlaylistSyncItem NextChoice(string id)
+        {
+            var candidates = unreserved[id].Length > 0 ? unreserved[id] : grouped[id];
+            var index = occurrences.GetValueOrDefault(id);
+            occurrences[id] = index + 1;
+            return candidates[index % candidates.Length];
+        }
+    }
+
+    private static Dictionary<string, (PlaylistSyncItem Receipt, bool Available)> BindExactYouTubeSlots(
+        ServicePlaylistMapping link, IReadOnlyList<PlaylistRemoteTrack>? rawRead, PlaylistRemoteSnapshot? youtubeRead,
+        List<PlaylistSyncItem> validatedChoices, HashSet<PlaylistSyncItem> rebound)
+    {
+        var slots = rawRead ?? (youtubeRead is { IsComplete: true } && youtubeRead.Id == link.ServicePlaylistId
+            ? youtubeRead.Tracks : null);
+        if (slots is null) return [];
+        var previous = PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items;
+        if (previous is null) return [];
+        var choices = validatedChoices.ToLookup(item => (item.ExternalId, item.DestinationBinding!.EntryId));
+        var previousBindings = previous.ToLookup(item => item.DestinationBinding?.EntryId);
+        var exact = new Dictionary<string, (PlaylistSyncItem Receipt, bool Available)>(StringComparer.Ordinal);
+        foreach (var (slot, receipt) in ExactYouTubeSlots(slots, previous))
+        {
+            if (receipt.DestinationBinding is not { } binding || previousBindings[binding.EntryId].Count() != 1)
+                continue;
+            // The slot ID identifies a validated choice. The verified reread may
+            // supply desired members whose receipts lack the provider's item ID.
+            var matching = choices[(receipt.ExternalId, binding.EntryId)];
+            var choice = matching.FirstOrDefault(item => item.DestinationBinding == binding
+                && item.TrackId == receipt.TrackId && item.ObservationId == receipt.ObservationId)
+                ?? matching.FirstOrDefault(item => rebound.Contains(item) && item.RemoteItemId == receipt.RemoteItemId
+                    && YouTubeMembershipKey(item) is { } key && YouTubeMembershipKey(receipt) == key);
+            if (choice is not null) exact.Add(slot.RemoteItemId!, (choice, slot.IsAvailable));
+        }
+        return exact;
+    }
+
+    internal static IEnumerable<(PlaylistRemoteTrack Slot, PlaylistSyncItem Receipt)> ExactYouTubeSlots(
+        IReadOnlyList<PlaylistRemoteTrack> slots, IReadOnlyList<PlaylistSyncItem> previous)
+    {
+        var current = slots.ToLookup(slot => slot.RemoteItemId, StringComparer.Ordinal);
+        var receipts = previous.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        foreach (var slot in slots)
+        {
+            var id = slot.RemoteItemId;
+            if (PlaylistSyncCoordinator.IsStableYouTubeItemId(id) && current[id].Count() == 1
+                && receipts[id].Take(2).ToArray() is [PlaylistSyncItem { Service: "youtube", ExternalId: { } videoId } receipt]
+                && !PlaylistSyncCoordinator.IsOpaqueUnavailableId(videoId)
+                && (slot.ExternalId == videoId || !slot.IsAvailable && PlaylistSyncCoordinator.IsOpaqueUnavailableId(slot.ExternalId)))
+                yield return (slot, receipt);
+        }
     }
 
     private static Dictionary<string, PlaylistSyncItem> FindSpotifyAliases(ServicePlaylistMapping link,

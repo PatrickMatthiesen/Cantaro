@@ -119,16 +119,20 @@ public sealed partial class PlaylistSyncCoordinator
     private Task<List<PlaylistSyncItem>> BindDestinationChoicesAsync(ServicePlaylistMapping link,
         PlatformAccountContext account, List<PlaylistSyncItem> incoming, CancellationToken ct,
         HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null,
-        PlaylistRemoteSnapshot? spotifyAliasRead = null)
+        PlaylistRemoteSnapshot? spotifyAliasRead = null, PlaylistRemoteSnapshot? youtubeRead = null)
         => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged,
-            spotifyAliasRead: spotifyAliasRead);
+            spotifyAliasRead: spotifyAliasRead, youtubeRead: youtubeRead);
 
     private async Task<List<PlaylistSyncItem>> ConfirmYouTubeOccurrencesAsync(ServicePlaylistMapping link,
-        IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactUnavailable,
+        IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactUnavailable, List<PlaylistSyncItem> incoming,
         HashSet<Guid> confirmedEntries, CancellationToken ct)
     {
         var byBinding = previous.ToLookup(item => item.DestinationBinding?.EntryId);
-        var candidates = exactUnavailable.Where(item => item.TrackId is not null && item.DestinationBinding is { } binding
+        var opaqueIdentities = exactUnavailable.Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
+        var priorReceipts = previous.ToHashSet();
+        var candidates = exactUnavailable.Concat(incoming.Where(item => item.RemoteItemId is not null
+                && opaqueIdentities.Contains(item.Identity) && priorReceipts.Contains(item)))
+            .Where(item => item.DestinationBinding is { } binding
             && byBinding[binding.EntryId].Count() == 1).ToList();
         if (candidates.Count == 0) return [];
 
@@ -142,6 +146,10 @@ public sealed partial class PlaylistSyncCoordinator
             var binding = item.DestinationBinding!;
             if (!entries.TryGetValue(binding.EntryId, out var entry) || entry.TrackId != item.TrackId
                 || entry.TrackObservationId != item.ObservationId || binding != PlaylistDestinationBinding.From(link, entry))
+                continue;
+            if (item.TrackId is null && (item.ObservationId is null
+                || entry.TrackObservation is not { TrackId: null, SourceType: "youtube", MatchStatus: TrackMatchingStatuses.Pending } source
+                || source.OwnerUserId != link.UserId || source.ExternalId != item.ExternalId))
                 continue;
             confirmedEntries.Add(entry.Id);
             confirmed.Add(item);
@@ -187,7 +195,7 @@ public sealed partial class PlaylistSyncCoordinator
             {
                 var item = normalized[index];
                 if (item.PreserveLocalEntry && item.LocalEntryId is { } id && confirmedEntries?.Contains(id) == true
-                    && byId.TryGetValue(id, out var entry) && entry.TrackId == item.TrackId
+                    && byId.TryGetValue(id, out var entry) && entry.OwnerUserId == playlist.UserId && entry.TrackId == item.TrackId
                     && entry.TrackObservationId == item.ObservationId && consumed.Add(id))
                     retained[index] = entry;
             }
