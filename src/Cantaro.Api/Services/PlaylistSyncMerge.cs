@@ -225,9 +225,9 @@ public static class PlaylistSyncMerge
     private static string EntryIdentity(Guid id) => $"entry:{id}";
 
     internal static List<PlaylistSyncItem> UseRemoteOrder(List<PlaylistSyncItem> current, List<PlaylistSyncItem> incoming,
-        bool allowDuplicates)
+        bool allowDuplicates, IReadOnlyList<PlaylistSyncItem>? confirmedYouTubeOccurrences = null)
     {
-        var receipts = EntryReceipts(allowDuplicates, incoming);
+        var receipts = EntryReceipts(allowDuplicates, incoming, confirmedYouTubeOccurrences);
         var retained = RetainedEntries(receipts);
         if (retained.Count > 0) current = ReserveEntries(current, retained);
         string Identity(PlaylistSyncItem item) => LocalIdentity(item, retained);

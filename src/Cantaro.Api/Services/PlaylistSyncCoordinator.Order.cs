@@ -27,7 +27,9 @@ public sealed partial class PlaylistSyncCoordinator
                 : PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
                     read.Acknowledged, orderConflict: true, positioned: read.Positioned,
                     confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences).Items;
-            if (use == "platform") merged = PlaylistSyncMerge.UseRemoteOrder(merged, read.Items, playlist.AllowDuplicateTracks);
+            if (use == "platform")
+                merged = PlaylistSyncMerge.UseRemoteOrder(merged, read.Items, playlist.AllowDuplicateTracks,
+                    confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences);
             await PersistAtomicallyAsync(async () =>
             {
                 await SaveItemsAsync(playlist, merged, token, confirmedEntries);
