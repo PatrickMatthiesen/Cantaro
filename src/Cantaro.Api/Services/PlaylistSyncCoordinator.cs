@@ -539,6 +539,7 @@ public sealed partial class PlaylistSyncCoordinator(
         if (link.Service != "youtube") return (incoming, [], null, [], []);
         var samePlaylist = snapshot.IsComplete && snapshot.Id == link.ServicePlaylistId;
         var snapshotIds = snapshot.Tracks.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var completeIds = samePlaylist && snapshot.Tracks.All(slot => UniqueSnapshotItemId(slot) is not null);
         var unavailable = snapshot.Tracks.Where(item => !item.IsAvailable).ToList();
         var previousIds = (previous ?? []).ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
         var exact = samePlaylist && previous is not null
@@ -600,7 +601,6 @@ public sealed partial class PlaylistSyncCoordinator(
         {
             // A complete read with stable slot IDs proves absence for an exact prior ID,
             // even when a different slot has no readable video ID.
-            var completeIds = samePlaylist && snapshot.Tracks.All(slot => UniqueSnapshotItemId(slot) is not null);
             bool MayBeOpaque(PlaylistSyncItem item) => !completeIds || item.Service != "youtube"
                 || item.RemoteItemId is not { } id || !IsStableYouTubeItemId(id)
                 || previousIds[id].Count() != 1 || snapshotIds[id].Any();
@@ -616,9 +616,10 @@ public sealed partial class PlaylistSyncCoordinator(
         // Only a fully identified read can distinguish a vanished slot from
         // an unavailable or otherwise ambiguous occurrence of the same video.
         var comparisonCandidates = new List<(PlaylistSyncItem Receipt, bool RemotePresent)>();
-        if (duplicateIdentities is { Count: > 0 } && !hasUnmatchedOpaqueSlot
-            && snapshot.Tracks.All(slot => UniqueSnapshotItemId(slot) is { } id && (slot.IsAvailable || exact.ContainsKey(id))))
+        if (completeIds && duplicateIdentities is { Count: > 0 })
         {
+            // A receipt deferred without its slot ID still needs ordinal matching.
+            duplicateIdentities.ExceptWith(deferred.Where(item => item.RemoteItemId is null).Select(item => item.Identity));
             var observedBySlot = acknowledged.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
             comparisonCandidates = previous!.Where(item => item is { Service: "youtube", ExternalId: { } video, RemoteItemId: { } id }
                 && !IsOpaqueUnavailableId(video) && IsStableYouTubeItemId(id) && previousIds[id].Count() == 1

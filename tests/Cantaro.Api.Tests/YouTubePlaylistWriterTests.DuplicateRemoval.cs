@@ -174,9 +174,12 @@ public sealed partial class YouTubePlaylistWriterTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Coordinator_PropagatesSimultaneousRemovalsOfDifferentReadableDuplicates(bool removeFirstLocally)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task Coordinator_PropagatesSimultaneousRemovalsOfDifferentReadableDuplicates(
+        bool removeFirstLocally, bool hasUnrelatedOpaqueSlot)
     {
         await using var db = CreateOpaqueMembershipDb();
         var (_, client, provider, coordinator, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
@@ -189,6 +192,14 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.True(await new MusicLibraryQueryService(db)
             .RemoveEntryFromPlaylistAsync(entries[locallyRemovedIndex], link.PlaylistId, Account.UserId, ct));
         await client.DeletePlaylistItemAsync(Account, remotelyRemovedId, ct);
+        string[] expectedItemIds = ["item-0", "item-2"];
+        if (hasUnrelatedOpaqueSlot)
+        {
+            var position = client.ItemIds.Length;
+            var opaqueId = await client.InsertPlaylistItemAsync(Account, "owned", "d", position, ct);
+            client.SetVideoIdAt(position, null);
+            expectedItemIds = [.. expectedItemIds, opaqueId];
+        }
         var writesBeforeSync = client.WriteCount;
         var insertsBeforeSync = client.InsertCount;
 
@@ -204,7 +215,7 @@ public sealed partial class YouTubePlaylistWriterTests
                 () => Assert.True(link.LastSyncStatus == "success", link.LastError ?? link.LastSyncStatus),
                 () => Assert.Null(link.PendingWriteJson),
                 () => Assert.Equal([entries[0], entries[2]], localEntries),
-                () => Assert.Equal(["item-0", "item-2"], client.ItemIds),
+                () => Assert.Equal(expectedItemIds, client.ItemIds),
                 () => Assert.Equal([remotelyRemovedId, $"item-{locallyRemovedIndex}"], client.DeletedItemIds),
                 () => Assert.Equal(writesBeforeSync + 1, client.WriteCount),
                 () => Assert.Equal(insertsBeforeSync, client.InsertCount));
