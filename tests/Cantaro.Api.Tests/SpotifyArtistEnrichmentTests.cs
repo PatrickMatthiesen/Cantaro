@@ -24,7 +24,6 @@ public sealed class SpotifyArtistEnrichmentTests
 
     [Theory]
     [InlineData("search")]
-    [InlineData("playlist")]
     [InlineData("sync")]
     public async Task Reads_EnrichFromFullArtistEndpointOncePerIdAfterRequiredReads(string ingress)
     {
@@ -193,7 +192,6 @@ public sealed class SpotifyArtistEnrichmentTests
 
     [Theory]
     [InlineData("search")]
-    [InlineData("playlist")]
     [InlineData("sync")]
     public async Task CallerCancellationDuringOptionalLookup_Propagates(string ingress)
     {
@@ -213,21 +211,54 @@ public sealed class SpotifyArtistEnrichmentTests
     }
 
     [Fact]
-    public async Task ArtistRequestBudget_DoesNotTruncatePlaylistCredits()
+    public async Task PlaylistReadUsesCreditsAcrossAllPagesWithoutCallingArtistEndpoints()
     {
         var tracks = Enumerable.Range(0, 60).Select(index => Track($"track{index}",
             [new { id = $"artist{index}", name = $"Artist {index}" }])).ToArray();
-        var handler = new RoutingHandler((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath.Contains("/items")
-            ? (request.RequestUri.Query.Contains("offset=0") ? Page(tracks.Take(50).ToArray(), "next", tracks.Length)
-                : Page(tracks.Skip(50).ToArray(), null, tracks.Length)) : Artist(request.RequestUri.Segments.Last())));
+        var handler = new RoutingHandler((request, _) => Task.FromResult(request.RequestUri!.PathAndQuery switch
+        {
+            "/v1/playlists/playlist/items?limit=50&offset=0" => Page(tracks[..50], "next", tracks.Length),
+            "/v1/playlists/playlist/items?limit=50&offset=50" => Page(tracks[50..], null, tracks.Length),
+            _ => throw new InvalidOperationException("The playlist read sent an unexpected request.")
+        }));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
 
         var result = await CreateApi(http).GetPlaylistItemsAsync("token", "playlist", CancellationToken.None);
 
         Assert.Equal(60, result.Count);
-        Assert.Equal(50, handler.ArtistIds.Count());
-        Assert.All(result.Take(50), track => Assert.NotNull(Assert.Single(track.ArtistIdentities).ArtworkUrl));
-        Assert.All(result.Skip(50), track => Assert.Null(Assert.Single(track.ArtistIdentities).ArtworkUrl));
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(result, (track, index) =>
+        {
+            Assert.Equal(index, track.Position);
+            Assert.Equal($"Artist {index}", track.Artist);
+            var credit = Assert.Single(track.ArtistIdentities);
+            Assert.Equal($"artist{index}", credit.ExternalId);
+            Assert.Equal(track.Artist, credit.Name);
+            Assert.Null(credit.ArtworkUrl);
+        });
+    }
+
+    [Fact]
+    public async Task PlaylistReadStopsWhenCallerCancelsDuringPagination()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var handler = new RoutingHandler((request, ct) =>
+        {
+            Assert.Equal("/v1/playlists/playlist/items", request.RequestUri!.AbsolutePath);
+            if (request.RequestUri.Query == "?limit=50&offset=0")
+                return Task.FromResult(Page([Track("track1", Credits)], "next", 3));
+
+            Assert.Equal("?limit=50&offset=50", request.RequestUri.Query);
+            cancellation.Cancel();
+            ct.ThrowIfCancellationRequested();
+            throw new InvalidOperationException("The playlist request did not receive caller cancellation.");
+        });
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CreateApi(http).GetPlaylistItemsAsync("token", "playlist", cancellation.Token));
+
+        Assert.Equal(2, handler.Requests.Count);
     }
 
     [Fact]
@@ -340,7 +371,6 @@ public sealed class SpotifyArtistEnrichmentTests
         SpotifyApiClient api, string ingress, CancellationToken ct = default)
     {
         if (ingress == "search") return await api.SearchTracksAsync("token", "Song", 10, ct);
-        if (ingress == "playlist") return await api.GetPlaylistItemsAsync("token", "playlist", ct);
         var snapshot = await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", ct);
         Assert.True(snapshot.IsComplete);
         Assert.Equal([0, 1], snapshot.Items.Select(item => item.Position));

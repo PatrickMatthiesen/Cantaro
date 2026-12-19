@@ -18,6 +18,81 @@ namespace Cantaro.Api.Tests;
 
 public sealed class YouTubeServiceRegressionTests
 {
+    [Fact]
+    public async Task PlaylistSongsReturnAvailableDurationsFromTheExistingVideoLookup()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options;
+        await using var db = new ApplicationDbContext(options);
+        var account = await SeedAccountAsync(db);
+        var wire = new Wire(request => request.RequestUri!.Segments[^1] switch
+        {
+            "playlistItems" => """
+                {"items":[
+                  {"snippet":{"position":0,"title":"Unavailable song"},"contentDetails":{"videoId":"missing"}},
+                  {"snippet":{"position":1,"title":"Known duration"},"contentDetails":{"videoId":"known"}},
+                  {"snippet":{"position":2,"title":"Unknown duration"},"contentDetails":{"videoId":"unknown"}}
+                ]}
+                """,
+            "videos" => """
+                {"items":[{"id":"known","contentDetails":{"duration":"PT3M33S"}},{"id":"unknown"}]}
+                """,
+            _ => throw new InvalidOperationException($"Unexpected request: {request.RequestUri}")
+        });
+        IPlatformService platform = new YouTubePlatformService(CreateService(db, wire), null!);
+
+        var songs = await platform.GetPlaylistSongsAsync(account.UserId, "playlist", CancellationToken.None);
+
+        Assert.Collection(songs,
+            song =>
+            {
+                Assert.Equal("known", song.Id);
+                Assert.Equal(0, song.Index);
+                Assert.Equal(213, song.DurationSeconds);
+            },
+            song =>
+            {
+                Assert.Equal("unknown", song.Id);
+                Assert.Equal(1, song.Index);
+                Assert.Null(song.DurationSeconds);
+            });
+        Assert.Equal(2, wire.RequestCount);
+    }
+
+    [Fact]
+    public async Task PlaylistSongsPropagateRequestCancellationToTheVideoLookup()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options;
+        await using var db = new ApplicationDbContext(options);
+        var account = await SeedAccountAsync(db);
+        using var cancellation = new CancellationTokenSource();
+        var wire = new Wire((request, cancellationToken) =>
+        {
+            if (request.RequestUri!.Segments[^1] == "playlistItems")
+            {
+                return """
+                    {"nextPageToken":"next","items":[
+                      {"snippet":{"position":0,"title":"Song"},"contentDetails":{"videoId":"video"}}
+                    ]}
+                    """;
+            }
+
+            Assert.Equal("videos", request.RequestUri.Segments[^1]);
+            cancellation.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new InvalidOperationException("The video lookup did not observe request cancellation.");
+        });
+        IPlatformService platform = new YouTubePlatformService(CreateService(db, wire), null!);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            platform.GetPlaylistSongsAsync(account.UserId, "playlist", cancellation.Token));
+
+        Assert.Equal(2, wire.RequestCount);
+    }
+
     [Theory]
     [InlineData("disconnect", "insert")]
     [InlineData("channel", "move")]
@@ -209,8 +284,10 @@ public sealed class YouTubeServiceRegressionTests
                 ApplicationName = "Cantaro.Test"
             })), catalog);
 
-    private sealed class Wire(Func<HttpRequestMessage, string> respond) : HttpClientFactory
+    private sealed class Wire(Func<HttpRequestMessage, CancellationToken, string> respond) : HttpClientFactory
     {
+        public Wire(Func<HttpRequestMessage, string> respond) : this((request, _) => respond(request)) { }
+
         public int RequestCount { get; private set; }
         public int CreatedHandlers { get; private set; }
         public int DisposedHandlers { get; private set; }
@@ -218,19 +295,20 @@ public sealed class YouTubeServiceRegressionTests
         protected override HttpMessageHandler CreateHandler(CreateHttpClientArgs args)
         {
             CreatedHandlers++;
-            return new Handler(request =>
+            return new Handler((request, cancellationToken) =>
             {
                 RequestCount++;
-                return respond(request);
+                return respond(request, cancellationToken);
             }, () => DisposedHandlers++);
         }
 
-        private sealed class Handler(Func<HttpRequestMessage, string> respond, Action onDispose) : HttpMessageHandler
+        private sealed class Handler(
+            Func<HttpRequestMessage, CancellationToken, string> respond, Action onDispose) : HttpMessageHandler
         {
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
                 => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent(respond(request), Encoding.UTF8, "application/json")
+                    Content = new StringContent(respond(request, cancellationToken), Encoding.UTF8, "application/json")
                 });
 
             protected override void Dispose(bool disposing)

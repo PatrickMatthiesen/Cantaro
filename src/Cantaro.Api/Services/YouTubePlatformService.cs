@@ -71,9 +71,15 @@ public sealed class YouTubePlatformService : IPlatformService
         }).ToList();
     }
 
-    public async Task<IReadOnlyList<PlatformSongDto>> GetPlaylistSongsAsync(int userId, string playlistId)
+    public Task<IReadOnlyList<PlatformSongDto>> GetPlaylistSongsAsync(int userId, string playlistId)
+        => GetPlaylistSongsAsync(userId, playlistId, CancellationToken.None);
+
+    public async Task<IReadOnlyList<PlatformSongDto>> GetPlaylistSongsAsync(
+        int userId,
+        string playlistId,
+        CancellationToken cancellationToken)
     {
-        var items = await _youtubeService.GetPlaylistItemsAsync(userId, playlistId);
+        var items = await _youtubeService.GetPlaylistItemsAsync(userId, playlistId, cancellationToken);
 
         return items.Select(item => new PlatformSongDto
         {
@@ -83,7 +89,8 @@ public sealed class YouTubePlatformService : IPlatformService
             ThumbnailUrl = item.ThumbnailUrl,
             ArtistName = item.ChannelTitle,
             Index = item.Position,
-            PublishedAt = item.PublishedAt
+            PublishedAt = item.PublishedAt,
+            DurationSeconds = item.DurationSeconds
         }).ToList();
     }
 

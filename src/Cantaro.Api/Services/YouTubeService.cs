@@ -1007,11 +1007,12 @@ public class YouTubeService : IYouTubePlaylistClient
     /// <summary>
     /// Gets the connected YouTube account for a user, or null if not connected
     /// </summary>
-    public async Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId)
-    {
-        return await _dbContext.ConnectedServiceAccounts.AsNoTracking()
-            .FirstOrDefaultAsync(a => a.UserId == userId && a.Service == ServiceName);
-    }
+    public Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId)
+        => GetConnectedAccountAsync(userId, CancellationToken.None);
+
+    private Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId, CancellationToken cancellationToken)
+        => _dbContext.ConnectedServiceAccounts.AsNoTracking()
+            .FirstOrDefaultAsync(a => a.UserId == userId && a.Service == ServiceName, cancellationToken);
 
     private async Task<ConnectedServiceAccount> RequireAccountAsync(
         PlatformAccountContext accountContext,
@@ -1158,14 +1159,20 @@ public class YouTubeService : IYouTubePlaylistClient
     /// <summary>
     /// Gets items in a YouTube playlist
     /// </summary>
-    public async Task<List<YouTubePlaylistItemDto>> GetPlaylistItemsAsync(int userId, string playlistId)
+    public Task<List<YouTubePlaylistItemDto>> GetPlaylistItemsAsync(int userId, string playlistId)
+        => GetPlaylistItemsAsync(userId, playlistId, CancellationToken.None);
+
+    public async Task<List<YouTubePlaylistItemDto>> GetPlaylistItemsAsync(
+        int userId,
+        string playlistId,
+        CancellationToken cancellationToken)
     {
-        var account = await GetConnectedAccountAsync(userId)
+        var account = await GetConnectedAccountAsync(userId, cancellationToken)
             ?? throw new InvalidOperationException("YouTube account not connected");
         return await GetPlaylistItemsAsync(
             new PlatformAccountContext(userId, account.Id),
             playlistId,
-            CancellationToken.None);
+            cancellationToken);
     }
 
     public async Task<List<YouTubePlaylistItemDto>> GetPlaylistItemsAsync(

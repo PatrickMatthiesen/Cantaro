@@ -233,7 +233,8 @@ public sealed class SpotifyApiClient
 
             if (string.IsNullOrWhiteSpace(page.Next))
             {
-                return await EnrichArtistMetadataAsync(accessToken, tracks, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return tracks;
             }
 
             offset += PageSize;
