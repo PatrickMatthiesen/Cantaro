@@ -187,7 +187,8 @@ public sealed partial class PlaylistSyncCoordinator(
             if (!read.AmbiguousWrite && read.SpotifyPendingWrite is null && link.SyncMode != "from_cantaro")
             {
                 var merged = PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
-                    read.Acknowledged, read.OrderConflict, read.Positioned, deferOrder: read.DeferSpotifyOrder);
+                    read.Acknowledged, read.OrderConflict, read.Positioned, deferOrder: read.DeferSpotifyOrder,
+                    confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences);
                 current = merged.Items;
                 read.OrderConflict = merged.OrderConflict;
             }
@@ -377,16 +378,22 @@ public sealed partial class PlaylistSyncCoordinator(
         }
         if (link.Service == "youtube")
             previous = PlaylistDestinationReadBindings.RebaseYouTubeMembership(previous, incoming)?.ToList();
+        var unavailableMembership = DeferUnavailableMembership(link, snapshot, previous, incoming);
         var (acknowledged, deferred, positioned) = link.Service == "spotify"
             ? DeferExpiredSpotifyMembership(incoming)
-            : DeferUnavailableMembership(link, snapshot, previous, incoming);
+            : (unavailableMembership.Acknowledged, unavailableMembership.Deferred, unavailableMembership.Positioned);
         if (deferred.Count > 0 && link.Service == "spotify")
             incoming = incoming.Where(item => item.ReadScope?.DeferredSpotify is null).ToList();
+        var confirmedYouTubeOccurrences = playlist.AllowDuplicateTracks && previous is not null
+            && unavailableMembership.ExactUnavailable.Count > 0 && link.PendingWriteJson is null
+            && PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, "youtube")
+            ? await ConfirmYouTubeOccurrencesAsync(link, previous, unavailableMembership.ExactUnavailable, confirmedEntries, ct) : [];
         return new(link, account, snapshot, incoming, previous, previousStatus)
         {
             Acknowledged = acknowledged,
             Deferred = deferred,
             Positioned = positioned,
+            ConfirmedYouTubeOccurrences = confirmedYouTubeOccurrences,
             AmbiguousWrite = ambiguousWrite,
             SpotifyPendingWrite = spotifyPendingWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
@@ -505,11 +512,12 @@ public sealed partial class PlaylistSyncCoordinator(
         }
     }
 
-    private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred, List<PlaylistSyncItem>? Positioned) DeferUnavailableMembership(
+    private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred,
+        List<PlaylistSyncItem>? Positioned, List<PlaylistSyncItem> ExactUnavailable) DeferUnavailableMembership(
         ServicePlaylistMapping link, PlaylistRemoteSnapshot snapshot,
         IReadOnlyList<PlaylistSyncItem>? previous, List<PlaylistSyncItem> incoming)
     {
-        if (link.Service != "youtube") return (incoming, [], null);
+        if (link.Service != "youtube") return (incoming, [], null, []);
         var samePlaylist = snapshot.IsComplete && snapshot.Id == link.ServicePlaylistId;
         var snapshotIds = snapshot.Tracks.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
         var unavailable = snapshot.Tracks.Where(item => !item.IsAvailable).ToList();
@@ -562,19 +570,25 @@ public sealed partial class PlaylistSyncCoordinator(
         var knownPositions = deferred.Count > 0 ? positioned : null;
         if (hasUnmatchedOpaqueSlot)
         {
+            // A complete read with stable slot IDs proves absence for an exact prior ID,
+            // even when a different slot has no readable video ID.
+            var completeIds = samePlaylist && snapshot.Tracks.All(slot => UniqueSnapshotItemId(slot) is not null);
+            bool MayBeOpaque(PlaylistSyncItem item) => !completeIds || item.Service != "youtube"
+                || item.RemoteItemId is not { } id || !IsStableYouTubeItemId(id)
+                || previousIds[id].Count() != 1 || snapshotIds[id].Any();
+
             // A fallback receipt cannot carry an ID already claimed by a current slot,
             // or an ID that was ambiguous in the previous acknowledgment.
-            var fallback = previous?.Select(item => item.RemoteItemId is { } id
+            var fallback = previous?.Where(MayBeOpaque).Select(item => item.RemoteItemId is { } id
                 && (snapshotIds[id].Any() || previousIds[id].Count() > 1) ? item with { RemoteItemId = null } : item).ToList();
             var opaque = PlaylistSyncMerge.DeferMissing(fallback, acknowledged, true, _ => true, RemoteOccurrenceIdentity);
             acknowledged = opaque.Acknowledged;
             deferred.AddRange(opaque.Deferred);
         }
-        return (acknowledged, deferred, knownPositions);
+        return (acknowledged, deferred, knownPositions, exact.Values.ToList());
 
         string? UniqueSnapshotItemId(PlaylistRemoteTrack slot)
-            => samePlaylist && slot.RemoteItemId is { } id && !string.IsNullOrWhiteSpace(id)
-                && !id.StartsWith(YouTubeService.MissingPlaylistItemIdPrefix, StringComparison.Ordinal)
+            => samePlaylist && slot.RemoteItemId is { } id && IsStableYouTubeItemId(id)
                 && snapshotIds[id].Count() == 1 ? id : null;
 
         void PreserveUnavailable(PlaylistSyncItem receipt)
@@ -584,6 +598,10 @@ public sealed partial class PlaylistSyncCoordinator(
             deferred.Add(receipt);
         }
     }
+
+    private static bool IsStableYouTubeItemId(string? id)
+        => !string.IsNullOrWhiteSpace(id)
+            && !id.StartsWith(YouTubeService.MissingPlaylistItemIdPrefix, StringComparison.Ordinal);
 
     private static string RemoteOccurrenceIdentity(PlaylistSyncItem item)
         => item.ExternalId is { Length: > 0 } id ? RemoteOccurrenceIdentity(id) : item.Identity;
@@ -619,6 +637,7 @@ public sealed partial class PlaylistSyncCoordinator(
         public List<PlaylistSyncItem>? Acknowledged { get; init; }
         public List<PlaylistSyncItem> Deferred { get; init; } = [];
         public List<PlaylistSyncItem>? Positioned { get; init; }
+        public List<PlaylistSyncItem> ConfirmedYouTubeOccurrences { get; init; } = [];
         public bool DeferSpotifyOrder => Link.Service == "spotify" && Deferred.Count > 0;
 
         public PlaylistSyncBaseline CreateBaseline()

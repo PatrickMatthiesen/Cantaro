@@ -123,6 +123,32 @@ public sealed partial class PlaylistSyncCoordinator
         => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged,
             spotifyAliasRead: spotifyAliasRead);
 
+    private async Task<List<PlaylistSyncItem>> ConfirmYouTubeOccurrencesAsync(ServicePlaylistMapping link,
+        IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactUnavailable,
+        HashSet<Guid> confirmedEntries, CancellationToken ct)
+    {
+        var byBinding = previous.ToLookup(item => item.DestinationBinding?.EntryId);
+        var candidates = exactUnavailable.Where(item => item.TrackId is not null && item.DestinationBinding is { } binding
+            && byBinding[binding.EntryId].Count() == 1).ToList();
+        if (candidates.Count == 0) return [];
+
+        var ids = candidates.Select(item => item.DestinationBinding!.EntryId).ToArray();
+        var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
+            .Where(item => item.PlaylistId == link.PlaylistId && item.OwnerUserId == link.UserId && ids.Contains(item.Id))
+            .ToDictionaryAsync(item => item.Id, ct);
+        var confirmed = new List<PlaylistSyncItem>();
+        foreach (var item in candidates)
+        {
+            var binding = item.DestinationBinding!;
+            if (!entries.TryGetValue(binding.EntryId, out var entry) || entry.TrackId != item.TrackId
+                || entry.TrackObservationId != item.ObservationId || binding != PlaylistDestinationBinding.From(link, entry))
+                continue;
+            confirmedEntries.Add(entry.Id);
+            confirmed.Add(item);
+        }
+        return confirmed;
+    }
+
     private async Task<List<PlaylistSyncItem>> NormalizeIdentitiesAsync(IEnumerable<PlaylistSyncItem> source, CancellationToken ct)
     {
         var items = source.ToList();

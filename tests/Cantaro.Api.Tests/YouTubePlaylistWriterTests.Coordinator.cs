@@ -116,6 +116,7 @@ public sealed partial class YouTubePlaylistWriterTests
     {
         public string PlatformId => "youtube";
         public Func<PlaylistRemoteTrack, PlaylistRemoteTrack>? ChangeReadItem { get; set; }
+        public List<Guid> ResolvedEntryIds { get; } = [];
 
         public Task<PlaylistRemoteSnapshot> ReadAsync(
             PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
@@ -132,7 +133,10 @@ public sealed partial class YouTubePlaylistWriterTests
 
         public Task<string?> ResolveAsync(
             PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
-            => Task.FromResult<string?>(tracks.Single(item => item.Value == entry.TrackId).Key);
+        {
+            ResolvedEntryIds.Add(entry.Id);
+            return Task.FromResult<string?>(tracks.Single(item => item.Value == entry.TrackId).Key);
+        }
 
         public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(
             PlatformAccountContext account, CancellationToken cancellationToken) => throw new NotSupportedException();

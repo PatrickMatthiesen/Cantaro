@@ -91,9 +91,10 @@ public static class PlaylistSyncMerge
         IReadOnlyList<PlaylistSyncItem> current, IReadOnlyList<PlaylistSyncItem>? baseline,
         IReadOnlyList<PlaylistSyncItem> remote, bool allowDuplicates,
         IReadOnlyList<PlaylistSyncItem>? acknowledged = null, bool orderConflict = false,
-        IReadOnlyList<PlaylistSyncItem>? positioned = null, bool deferOrder = false)
+        IReadOnlyList<PlaylistSyncItem>? positioned = null, bool deferOrder = false,
+        IReadOnlyList<PlaylistSyncItem>? confirmedYouTubeOccurrences = null)
     {
-        var receipts = EntryReceipts(allowDuplicates, acknowledged ?? remote);
+        var receipts = EntryReceipts(allowDuplicates, acknowledged ?? remote, confirmedYouTubeOccurrences);
         if (receipts.Count == 0)
             return MergeCore(current, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder);
 
@@ -198,10 +199,11 @@ public static class PlaylistSyncMerge
     // Reserve entry keys only for receipts revalidated on this link. Other
     // occurrences keep their canonical keys and their usual ordinal matching.
     private static Dictionary<PlaylistSyncItem, Guid> EntryReceipts(bool allowDuplicates,
-        IReadOnlyList<PlaylistSyncItem> acknowledged)
+        IReadOnlyList<PlaylistSyncItem> acknowledged, IReadOnlyList<PlaylistSyncItem>? confirmedYouTubeOccurrences = null)
         => allowDuplicates
             ? acknowledged.Where(item => item.IsSpotifyAlias || item.ReadScope?.DeferredSpotify is not null)
-                .Select(Receipt).ToDictionary(item => item, item => item.DestinationBinding!.EntryId) : [];
+                .Select(Receipt).Concat(confirmedYouTubeOccurrences ?? [])
+                .ToDictionary(item => item, item => item.DestinationBinding!.EntryId) : [];
 
     private static PlaylistSyncItem Receipt(PlaylistSyncItem item)
         => item.ReadScope?.DeferredSpotify?.Receipt ?? (item.IsSpotifyAlias ? item with { IsSpotifyAlias = false } : item);

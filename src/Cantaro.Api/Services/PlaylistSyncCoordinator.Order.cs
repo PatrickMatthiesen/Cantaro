@@ -25,7 +25,8 @@ public sealed partial class PlaylistSyncCoordinator
             var current = await ReadItemsAsync(playlistId, token);
             var merged = link.SyncMode == "from_cantaro" ? current
                 : PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
-                    read.Acknowledged, orderConflict: true, positioned: read.Positioned).Items;
+                    read.Acknowledged, orderConflict: true, positioned: read.Positioned,
+                    confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences).Items;
             if (use == "platform") merged = PlaylistSyncMerge.UseRemoteOrder(merged, read.Items, playlist.AllowDuplicateTracks);
             await PersistAtomicallyAsync(async () =>
             {
