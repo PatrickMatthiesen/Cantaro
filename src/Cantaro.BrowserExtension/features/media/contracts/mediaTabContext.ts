@@ -1,6 +1,6 @@
 import type { CatalogSubmissionStatus } from './catalogObservation';
 
-export type ContentControllerStatus =
+type ContentControllerStatus =
   | 'starting'
   | 'ready'
   | 'submitting'

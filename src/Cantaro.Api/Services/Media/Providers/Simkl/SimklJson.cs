@@ -60,11 +60,12 @@ internal static class SimklJson
     public static string MediaKind(string type) => type switch { "tv" => MediaKinds.Series, "movie" => MediaKinds.Movie, _ => MediaKinds.Anime };
     public static string ProgressDimension(string type) => type == "movie" ? MediaProgressDimensions.CompletionOnly : MediaProgressDimensions.Episode;
 
-    public static IReadOnlyList<MediaProviderLibraryItem> MapLibraryItems(JsonElement response)
+    public static IReadOnlyList<MediaProviderLibraryItem> MapLibraryItems(JsonElement response, SimklIdentity? target = null)
     {
         var items = new List<MediaProviderLibraryItem>();
         foreach (var (container, type, member) in new[] { ("shows", "tv", "show"), ("movies", "movie", "movie"), ("anime", "anime", "show") })
         {
+            if (target is { } requested && requested.Type != type) continue;
             foreach (var row in Array(Property(response, container)))
             {
                 var media = Property(row, member);
@@ -72,7 +73,7 @@ internal static class SimklJson
                     media = Property(row, "anime");
                 var ids = Property(media, "ids");
                 var id = Int(ids, "simkl") ?? Int(ids, "simkl_id");
-                if (id is not > 0) continue;
+                if (id is not > 0 || target is { } item && id != item.Id) continue;
                 var title = String(media, "title");
                 if (string.IsNullOrWhiteSpace(title)) continue;
                 var watched = type == "movie" ? null : ReadWatched(row, type);
@@ -114,6 +115,7 @@ internal static class SimklJson
                     LastRemoteUpdateAt = new[] { Date(row, "last_watched_at"), Date(row, "added_to_watchlist_at"),
                         Date(row, "user_rated_at"), Date(row, "updated_at") }.Max()
                 });
+                if (target.HasValue) return items;
             }
         }
         return items;

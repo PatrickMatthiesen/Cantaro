@@ -8,18 +8,50 @@ interface ContentContext {
   onInvalidated(callback: () => void): void;
 }
 
+const NAVIGATION_EVENTS = ['yt-navigate-finish', 'popstate'] as const;
+const SIDE_PANEL_SELECTOR = 'ytmusic-player-page #side-panel';
+
 export function startYouTubeLyrics(ctx: ContentContext): void {
   let disposed = false;
   let consentRevision = 0;
   let enabled = false;
   let activeVideoId: string | null = null;
   let drawer: YouTubeLyricsDrawer | null = null;
-  let locationTimer: ReturnType<typeof setInterval> | null = null;
+  let listeningToNavigation = false;
+  let sidePanelObserver: MutationObserver | null = null;
+
+  const stopSidePanelObserver = () => {
+    sidePanelObserver?.disconnect();
+    sidePanelObserver = null;
+  };
+
+  const watchForSidePanel = () => {
+    if (sidePanelObserver || disposed || !enabled || typeof MutationObserver === 'undefined') return;
+    const root = document.querySelector('ytmusic-app') ?? document.body ?? document.documentElement;
+    if (!root) return;
+    sidePanelObserver = new MutationObserver(() => {
+      if (document.querySelector(SIDE_PANEL_SELECTOR)) syncLocation();
+    });
+    sidePanelObserver.observe(root, { childList: true, subtree: true });
+  };
+
+  const startPageListeners = () => {
+    if (listeningToNavigation) return;
+    listeningToNavigation = true;
+    for (const event of NAVIGATION_EVENTS) {
+      window.addEventListener(event, handleLocationChange, true);
+    }
+    window.navigation?.addEventListener('currententrychange', handleLocationChange);
+  };
 
   const stopPageListeners = () => {
-    if (locationTimer === null) return;
-    clearInterval(locationTimer);
-    locationTimer = null;
+    stopSidePanelObserver();
+    if (!listeningToNavigation) return;
+    listeningToNavigation = false;
+    for (const event of NAVIGATION_EVENTS) {
+      window.removeEventListener(event, handleLocationChange, true);
+    }
+    window.navigation?.removeEventListener('currententrychange', handleLocationChange);
   };
 
   const removeDrawer = () => {
@@ -34,11 +66,17 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
     const url = window.location.href;
     const nextVideoId = youtubeVideoId(url);
     if (!nextVideoId) {
+      stopSidePanelObserver();
       removeDrawer();
       return;
     }
     const isMusic = new URL(url).hostname === 'music.youtube.com';
-    const container = isMusic ? document.querySelector('ytmusic-player-page #side-panel') : document.body;
+    const container = isMusic ? document.querySelector(SIDE_PANEL_SELECTOR) : document.body;
+    if (isMusic && !container) {
+      watchForSidePanel();
+    } else {
+      stopSidePanelObserver();
+    }
     if (!drawer) {
       if (!container) return;
       activeVideoId = nextVideoId;
@@ -68,7 +106,7 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
     if (disposed || enabled === isAllowed) return;
     enabled = isAllowed;
     if (enabled) {
-      if (locationTimer === null) locationTimer = setInterval(handleLocationChange, 500);
+      startPageListeners();
       syncLocation();
     } else {
       removeDrawer();
@@ -91,5 +129,7 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
   void getRuntimeConsentStatus().then(status => {
     if (disposed || consentRevision !== initialRevision) return;
     setConsent(status.authenticated && status.musicLyricsAllowed);
-  }).catch(() => setConsent(false));
+  }).catch(() => {
+    if (consentRevision === initialRevision) setConsent(false);
+  });
 }

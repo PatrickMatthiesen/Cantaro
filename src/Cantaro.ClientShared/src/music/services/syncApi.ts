@@ -91,10 +91,11 @@ function syncJobQuery({ service, status, cursor, limit }: MusicSyncJobListOption
 }
 
 export const syncApi = {
-  async getSyncStatus(service?: string): Promise<SyncStatusResponse> {
+  async getSyncStatus(service?: string, signal?: AbortSignal): Promise<SyncStatusResponse> {
     const query = service ? `?service=${encodeURIComponent(service)}` : '';
     const response = await fetch(`/api/sync/status${query}`, {
       credentials: 'include',
+      signal,
     });
 
     if (!response.ok) {
@@ -151,10 +152,10 @@ export const syncApi = {
     return response.json();
   },
 
-  async listSyncJobs(options: MusicSyncJobListOptions = {}): Promise<MusicSyncJobListResponse> {
+  async listSyncJobs(options: MusicSyncJobListOptions = {}, signal?: AbortSignal): Promise<MusicSyncJobListResponse> {
     const query = syncJobQuery(options);
     const suffix = query.size > 0 ? `?${query.toString()}` : '';
-    const response = await fetch(`/api/sync/jobs${suffix}`, { credentials: 'include' });
+    const response = await fetch(`/api/sync/jobs${suffix}`, { credentials: 'include', signal });
     if (!response.ok) {
       throw new Error(response.status === 401 ? 'Not authenticated' : 'Failed to fetch sync history');
     }

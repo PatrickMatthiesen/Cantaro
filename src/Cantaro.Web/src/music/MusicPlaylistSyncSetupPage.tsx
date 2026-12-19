@@ -5,15 +5,12 @@ import {
   platformCatalog,
   platformManager,
   syncApi,
-  type MusicSyncJobResponse,
-  type MusicLibraryResponse,
   type PlatformId,
   type PlatformPlaylist,
   type SyncStatusResponse,
 } from '@cantaro/client-shared/music';
 import { GlassCard, StatusBadge } from '@cantaro/client-shared/ui';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { MusicLibraryPanel } from './MusicLibraryPanel';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MusicPageShell } from './MusicPageShell';
 import { writePlaylistSyncActivityFocus } from './playlistSyncProgress';
 import { useConnectedMusicPlatforms } from './useConnectedMusicPlatforms';
@@ -44,7 +41,7 @@ function syncUnavailableMessage(status: SyncStatusResponse | null): string {
 }
 
 function selectSourcePlatform(
-  requestedPlatformId: PlatformId | undefined,
+  requestedPlatformId: PlatformId | null | undefined,
   connectedPlatformIds: PlatformId[],
   fallbackPlatformId: PlatformId,
 ): PlatformId {
@@ -55,19 +52,17 @@ function selectSourcePlatform(
   return fallbackPlatformId;
 }
 
-function selectInitialSourcePlatform(requestedPlatformId: PlatformId | undefined, fallbackPlatformId: PlatformId): PlatformId {
-  return requestedPlatformId ?? fallbackPlatformId;
-}
-
 function SourcePlatformSelector({
   sourcePlatformId,
   connectedPlatformIds,
   selectedPlaylists,
+  disabled,
   onChange,
 }: {
   sourcePlatformId: PlatformId;
   connectedPlatformIds: PlatformId[];
   selectedPlaylists: PlatformPlaylist[];
+  disabled: boolean;
   onChange: (platformId: PlatformId) => void;
 }) {
   const connectedSourcePlatforms = platformCatalog.filter((platform) => platform.implemented && connectedPlatformIds.includes(platform.id));
@@ -84,6 +79,7 @@ function SourcePlatformSelector({
                 <button
                   key={platform.id}
                   type="button"
+                  disabled={disabled}
                   className={`flex items-center gap-3 border px-3 py-3 text-left transition ${
                     isSelected ? 'border-personal-accent bg-surface' : 'border-border-subtle bg-surface/55 hover:bg-surface-hover'
                   } border-x-0 rounded-none`}
@@ -321,12 +317,10 @@ function SyncPreview({
   sourcePlatformId,
   selectedPlaylists,
   syncStatus,
-  syncResult,
 }: {
   sourcePlatformId: PlatformId;
   selectedPlaylists: PlatformPlaylist[];
   syncStatus: SyncStatusResponse | null;
-  syncResult: MusicSyncJobResponse | null;
 }) {
   const totalSongs = selectedPlaylists.reduce((sum, playlist) => sum + playlist.itemCount, 0);
 
@@ -357,12 +351,6 @@ function SyncPreview({
       {syncStatus?.overall.message ? (
         <div className="mt-4 border-y border-warning-border bg-warning-surface px-4 py-3 text-sm font-semibold text-warning-content">{syncStatus.overall.message}</div>
       ) : null}
-
-      {syncResult ? (
-        <div className="mt-4 border-y border-success-border bg-success-surface px-4 py-3 text-sm font-semibold text-success-content">
-          Import queued for {syncResult.playlistCount} playlist(s). Follow progress in Recent sync activity.
-        </div>
-      ) : null}
     </GlassCard>
   );
 }
@@ -374,134 +362,177 @@ function useSourcePlatformSelection(
 ) {
   const firstConnectedSource = platformCatalog.find((platform) => platform.implemented && connectedPlatformIds.includes(platform.id))?.id ?? 'youtube';
   const preferredSource = selectSourcePlatform(initialSourcePlatformId, connectedPlatformIds, firstConnectedSource);
-  const [sourcePlatformId, setSourcePlatformId] = useState<PlatformId>(() => selectInitialSourcePlatform(initialSourcePlatformId, firstConnectedSource));
+  const [selectedPlatformId, setSelectedPlatformId] = useState<PlatformId | null>(null);
 
-  useEffect(() => {
-    if (!isCheckingConnectedAccounts) {
-      setSourcePlatformId(preferredSource);
-    }
-  }, [isCheckingConnectedAccounts, preferredSource]);
+  const sourcePlatformId = selectSourcePlatform(selectedPlatformId, connectedPlatformIds, preferredSource);
+  const activeConnectedSource = !isCheckingConnectedAccounts && connectedPlatformIds.includes(sourcePlatformId)
+    ? sourcePlatformId
+    : null;
 
-  return { sourcePlatformId, setSourcePlatformId };
+  return {
+    activeConnectedSource,
+    sourcePlatformId,
+    setSourcePlatformId: setSelectedPlatformId,
+  };
 }
 
-function useSyncSetupData(sourcePlatformId: PlatformId) {
+function useSyncSetupData(
+  sourcePlatformId: PlatformId | null,
+  isCheckingConnectedAccounts: boolean,
+) {
   const [playlists, setPlaylists] = useState<PlatformPlaylist[]>([]);
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<string>>(new Set());
   const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
-  const [syncResult, setSyncResult] = useState<MusicSyncJobResponse | null>(null);
   const [isLoadingPlaylists, setIsLoadingPlaylists] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadedSource, setLoadedSource] = useState<PlatformId | null>(null);
 
   useEffect(() => {
-    let isMounted = true;
+    if (isCheckingConnectedAccounts) {
+      setIsLoadingPlaylists(true);
+      return;
+    }
+
+    if (!sourcePlatformId) {
+      setPlaylists([]);
+      setSelectedPlaylistIds(new Set());
+      setSyncStatus(null);
+      setError(null);
+      setLoadedSource(null);
+      setIsLoadingPlaylists(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const targetPlatformId = sourcePlatformId;
 
     async function loadSetupData() {
       setIsLoadingPlaylists(true);
       setError(null);
       setSelectedPlaylistIds(new Set());
-      setSyncResult(null);
 
       try {
         const [status, platformPlaylists] = await Promise.all([
-          syncApi.getSyncStatus(sourcePlatformId).catch(() => null),
-          platformManager.playlists(sourcePlatformId, false),
+          syncApi.getSyncStatus(targetPlatformId, controller.signal),
+          platformManager.playlists(targetPlatformId, controller.signal),
         ]);
 
-        if (!isMounted) return;
+        if (controller.signal.aborted) return;
         setSyncStatus(status);
         const outboundPlaylistIds = new Set(status?.playlists.filter((playlist) => playlist.syncMode === 'from_cantaro').map((playlist) => playlist.servicePlaylistId));
         setPlaylists(platformPlaylists.filter((playlist) => !outboundPlaylistIds.has(playlist.id)));
       } catch (loadError) {
-        if (!isMounted) return;
+        if (controller.signal.aborted) return;
         setPlaylists([]);
-      setError(getSyncErrorMessage(loadError, 'Failed to load playlists'));
+        setError(getSyncErrorMessage(loadError, 'Failed to load playlists'));
       } finally {
-        if (isMounted) setIsLoadingPlaylists(false);
+        if (!controller.signal.aborted) {
+          setLoadedSource(targetPlatformId);
+          setIsLoadingPlaylists(false);
+        }
       }
     }
 
     void loadSetupData();
 
     return () => {
-      isMounted = false;
+      controller.abort();
     };
-  }, [sourcePlatformId]);
+  }, [isCheckingConnectedAccounts, sourcePlatformId]);
 
-  return { playlists, selectedPlaylistIds, syncStatus, syncResult, isLoadingPlaylists, error, setError, setSelectedPlaylistIds, setSyncResult, setSyncStatus };
+  const isCurrentSource = loadedSource === sourcePlatformId;
+  return {
+    playlists: isCurrentSource ? playlists : [],
+    selectedPlaylistIds,
+    syncStatus: isCurrentSource ? syncStatus : null,
+    isLoadingPlaylists: isLoadingPlaylists || !isCurrentSource,
+    error: isCurrentSource ? error : null,
+    setError,
+    setSelectedPlaylistIds,
+    setSyncStatus,
+  };
+}
+
+async function submitSyncSetup(
+  platformId: PlatformId,
+  playlistIds: Set<string>,
+  signal: AbortSignal,
+  publishStatus: (status: SyncStatusResponse | null) => void,
+  onStarted: (jobId: string) => void,
+): Promise<string | null> {
+  const status = await syncApi.getSyncStatus(platformId, signal).catch(() => null);
+  signal.throwIfAborted();
+  publishStatus(status);
+  if (!status?.overall.canSyncNow) return syncUnavailableMessage(status);
+
+  const job = await syncApi.createSyncJob({
+    service: platformId,
+    servicePlaylistIds: Array.from(playlistIds),
+  });
+  signal.throwIfAborted();
+  onStarted(job.id);
+  return null;
 }
 
 function useSyncJob({
-  isSyncing,
   selectedPlaylistIds,
   sourcePlatformId,
   setError,
   setIsSyncing,
-  setSyncResult,
   setSyncStatus,
 }: {
-  isSyncing: boolean;
   selectedPlaylistIds: Set<string>;
   sourcePlatformId: PlatformId;
   setError: (message: string | null) => void;
   setIsSyncing: (isSyncing: boolean) => void;
-  setSyncResult: (result: MusicSyncJobResponse | null) => void;
   setSyncStatus: (status: SyncStatusResponse | null) => void;
 }) {
   const navigate = useNavigate();
+  const activeRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    activeRequest.current?.abort();
+  }, []);
 
   return useCallback(async () => {
-    if (selectedPlaylistIds.size === 0 || isSyncing) return;
+    if (selectedPlaylistIds.size === 0 || activeRequest.current) return;
+    const request = new AbortController();
+    activeRequest.current = request;
 
     setIsSyncing(true);
     setError(null);
-    setSyncResult(null);
 
-    const latestStatus = await syncApi.getSyncStatus(sourcePlatformId).catch(() => null);
-    setSyncStatus(latestStatus);
-
-    if (!latestStatus?.overall.canSyncNow) {
-      setError(syncUnavailableMessage(latestStatus));
-      setIsSyncing(false);
-      return;
-    }
-
-    try {
-      const job = await syncApi.createSyncJob({
-        service: sourcePlatformId,
-        servicePlaylistIds: Array.from(selectedPlaylistIds),
-      });
-      writePlaylistSyncActivityFocus(job.id);
+    const failure = await submitSyncSetup(sourcePlatformId, selectedPlaylistIds, request.signal, setSyncStatus, (jobId) => {
+      writePlaylistSyncActivityFocus(jobId);
       void navigate({ to: '/music/platforms' });
-    } catch (syncError) {
-      const errorMessage = getSyncErrorMessage(syncError, 'Failed to import playlists');
-      setError(errorMessage);
-    } finally {
+    }).catch((error: unknown) => getSyncErrorMessage(error, 'Failed to import playlists'));
+    activeRequest.current = null;
+    if (!request.signal.aborted) {
+      setError(failure);
       setIsSyncing(false);
     }
-  }, [isSyncing, navigate, selectedPlaylistIds, setError, setIsSyncing, setSyncResult, setSyncStatus, sourcePlatformId]);
+  }, [navigate, selectedPlaylistIds, setError, setIsSyncing, setSyncStatus, sourcePlatformId]);
 }
 
 function useSyncSetupController(initialSourcePlatformId?: PlatformId) {
   const { connectedPlatformIds, isCheckingConnectedAccounts } = useConnectedMusicPlatforms();
   const sourceSelection = useSourcePlatformSelection(initialSourcePlatformId, connectedPlatformIds, isCheckingConnectedAccounts);
-  const setupData = useSyncSetupData(sourceSelection.sourcePlatformId);
+  const setupData = useSyncSetupData(sourceSelection.activeConnectedSource, isCheckingConnectedAccounts);
   const [isSyncing, setIsSyncing] = useState(false);
   const selectedPlaylists = useMemo(
     () => setupData.playlists.filter((playlist) => setupData.selectedPlaylistIds.has(playlist.id)),
     [setupData.playlists, setupData.selectedPlaylistIds],
   );
-  const canSync = setupData.selectedPlaylistIds.size > 0 && !isSyncing && Boolean(setupData.syncStatus?.overall.canSyncNow);
+  const canSync = !!sourceSelection.activeConnectedSource && !setupData.isLoadingPlaylists
+    && setupData.selectedPlaylistIds.size > 0 && !isSyncing && Boolean(setupData.syncStatus?.overall.canSyncNow);
   const handleSelectAll = useCallback(() => {
     setupData.setSelectedPlaylistIds((previous) => previous.size === setupData.playlists.length ? new Set() : new Set(setupData.playlists.map((playlist) => playlist.id)));
   }, [setupData]);
   const handleSync = useSyncJob({
-    isSyncing,
     selectedPlaylistIds: setupData.selectedPlaylistIds,
     sourcePlatformId: sourceSelection.sourcePlatformId,
     setError: setupData.setError,
     setIsSyncing,
-    setSyncResult: setupData.setSyncResult,
     setSyncStatus: setupData.setSyncStatus,
   });
 
@@ -555,7 +586,7 @@ function SyncSetupHeader({
 
 function SyncSetupGrid({ controller }: { controller: SyncSetupController }) {
   return (
-    <main className="grid gap-5 xl:grid-cols-2">
+    <div className="grid gap-5 xl:grid-cols-2">
       <PlaylistPicker
         sourcePlatformId={controller.sourcePlatformId}
         playlists={controller.playlists}
@@ -568,9 +599,8 @@ function SyncSetupGrid({ controller }: { controller: SyncSetupController }) {
         sourcePlatformId={controller.sourcePlatformId}
         selectedPlaylists={controller.selectedPlaylists}
         syncStatus={controller.syncStatus}
-        syncResult={controller.syncResult}
       />
-    </main>
+    </div>
   );
 }
 
@@ -596,15 +626,16 @@ function ConnectFirstNotice({
   );
 }
 
-function SyncSetupSurface({ library, controller }: { library: MusicLibraryResponse; controller: SyncSetupController }) {
+function SyncSetupSurface({ controller }: { controller: SyncSetupController }) {
   return (
-    <MusicPageShell library={library}>
+    <MusicPageShell>
       <div className="space-y-6">
         <SyncSetupHeader canSync={controller.canSync} isSyncing={controller.isSyncing} onSync={() => void controller.handleSync()} />
         <SourcePlatformSelector
           sourcePlatformId={controller.sourcePlatformId}
           connectedPlatformIds={controller.connectedPlatformIds}
           selectedPlaylists={controller.selectedPlaylists}
+          disabled={controller.isSyncing}
           onChange={controller.setSourcePlatformId}
         />
         {controller.error ? (
@@ -622,9 +653,5 @@ function SyncSetupSurface({ library, controller }: { library: MusicLibraryRespon
 export function MusicPlaylistSyncSetupPage({ initialSourcePlatformId }: { initialSourcePlatformId?: PlatformId }) {
   const controller = useSyncSetupController(initialSourcePlatformId);
 
-  return (
-    <MusicLibraryPanel>
-      {(library) => <SyncSetupSurface library={library} controller={controller} />}
-    </MusicLibraryPanel>
-  );
+  return <SyncSetupSurface controller={controller} />;
 }

@@ -15,12 +15,10 @@ import { getEpisodeRows } from "./episodeRows";
 import { filterWatchProviders } from "../../services/watchProviderVisibility";
 import type { StreamingServiceId } from "../../services/streamingServices";
 import {
-  DetailErrorState,
-  DetailLoadingState,
-  DetailPageLayout,
   EntryLinkDialog,
   MediaHero,
 } from "./MediaEntryDetailHero";
+import { DetailErrorState, DetailLoadingState, DetailPageLayout } from "./MediaEntryDetailStates";
 import { EpisodesSection } from "./EpisodesSection";
 import {
   CharactersSection,
@@ -299,7 +297,7 @@ function MediaEntryDetailContent(props: MediaEntryDetailContentProps) {
 
   return (
     <>
-      <DetailPageLayout embedded={props.embedded}>
+      <DetailPageLayout>
         <div className="mx-auto w-full max-w-360">
           <section className="min-w-0">
             <MediaHero
@@ -391,17 +389,16 @@ export function MediaEntryDetailPageView({
   snackbar,
   ...contentProps
 }: MediaEntryDetailPageViewProps) {
-  const { embedded, onNavigateBack, onLoadEntry } = contentProps;
+  const { onNavigateBack, onLoadEntry } = contentProps;
 
   if (isLoading) {
-    return <DetailLoadingState embedded={embedded} />;
+    return <DetailLoadingState />;
   }
 
   if (error || !entry) {
     return (
       <DetailErrorState
         error={error}
-        embedded={embedded}
         onNavigateBack={onNavigateBack}
         onRetry={onLoadEntry}
       />

@@ -19,7 +19,7 @@ import {
   SanitizedSynopsis,
 } from "../../components/media-entry-detail/EntryDisplayPrimitives";
 import { SearchLinkDialog } from "../../components/SearchLinkDialog";
-import { ActionButton, IconButton } from "../../../ui";
+import { IconButton } from "../../../ui";
 import {
   formatNextReleaseDisplay,
   mediaKindLabel,
@@ -29,75 +29,6 @@ import type {
   MediaProviderLinkSummaryDto,
 } from "../../services/mediaApi";
 import { progressKindLabel } from "./mediaEntryDetailModel";
-
-export function DetailPageLayout({
-  children,
-  className = "",
-  embedded = false,
-}: {
-  children: ReactNode;
-  className?: string;
-  embedded?: boolean;
-}) {
-  return (
-    <div
-      className={`${embedded ? "" : "min-h-screen bg-canvas px-4 py-6 sm:px-8"} ${className}`}
-    >
-      {children}
-    </div>
-  );
-}
-
-export function DetailLoadingState({
-  embedded = false,
-}: {
-  embedded?: boolean;
-}) {
-  return (
-    <DetailPageLayout embedded={embedded}>
-      <div
-        className="mx-auto min-h-[34rem] w-full max-w-360 animate-pulse bg-surface-subtle"
-        aria-label="Loading media details"
-        aria-busy="true"
-      />
-    </DetailPageLayout>
-  );
-}
-
-export function DetailErrorState({
-  error,
-  embedded = false,
-  onNavigateBack,
-  onRetry,
-}: {
-  error: string | null;
-  embedded?: boolean;
-  onNavigateBack: () => void;
-  onRetry: () => Promise<void>;
-}) {
-  return (
-    <DetailPageLayout embedded={embedded}>
-      <section className="mx-auto grid min-h-[28rem] max-w-3xl content-center gap-5 text-center">
-        <div>
-          <h1 className="text-2xl font-bold text-content">
-            Media details unavailable
-          </h1>
-          <p className="mt-2 text-content-muted">
-            {error ?? "Entry not found"}
-          </p>
-        </div>
-        <div className="flex flex-wrap justify-center gap-3">
-          <ActionButton tone="secondary" onClick={onNavigateBack}>
-            <ArrowLeft size={18} aria-hidden /> Back to library
-          </ActionButton>
-          <ActionButton tone="personal" onClick={() => void onRetry()}>
-            Try again
-          </ActionButton>
-        </div>
-      </section>
-    </DetailPageLayout>
-  );
-}
 
 export function EntryLinkDialog({
   showLinkDialog,

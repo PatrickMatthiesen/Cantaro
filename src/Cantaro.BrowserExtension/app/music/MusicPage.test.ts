@@ -57,13 +57,24 @@ it('uses hydrated playlists and keeps add and remove visible in the library and 
   const reopenedDetails = Promise.withResolvers<MusicLibrarySong>();
   const details = vi.fn()
     .mockReturnValueOnce(initialDetails.promise)
-    .mockResolvedValueOnce({ ...song, playlists: [favorites, queue] })
     .mockReturnValueOnce(reopenedDetails.promise);
+  let snapshot = library;
   const request = vi.spyOn(cantaroApiClient, 'request').mockImplementation(async (path, init) => {
-    if (path === '/api/music/library') return library;
+    if (path === '/api/music/library') return snapshot;
     if (path === '/api/music/library/songs/track-id') return details();
     if (path === '/api/music/tracks/track-id/lyrics') return lyrics;
-    if (init?.method === 'POST' || init?.method === 'DELETE') return undefined;
+    if (init?.method === 'POST' || init?.method === 'DELETE') {
+      const memberships = init.method === 'POST' ? [favorites, queue] : [queue];
+      snapshot = {
+        ...library,
+        songs: [{ ...song, playlists: memberships }],
+        playlists: library.playlists.map(playlist => ({
+          ...playlist,
+          entryCount: memberships.filter(membership => membership.playlistId === playlist.id).length,
+        })),
+      };
+      return undefined;
+    }
     throw new Error(`Unexpected request: ${path}`);
   });
 
@@ -85,11 +96,101 @@ it('uses hydrated playlists and keeps add and remove visible in the library and 
   expect(container.querySelector('[aria-label="Remove from Queue"]')).not.toBeNull();
   await clickButton('Remove from Favorites');
   await clickButton('Confirm');
-  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/favorites/songs/track-id?entryId=favorite', { method: 'DELETE' });
-  await act(async () => reopenedDetails.resolve({ ...song, playlists: [favorites, queue] }));
+  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/favorites/entries/favorite', { method: 'DELETE' });
+  await act(async () => reopenedDetails.resolve({
+    ...song,
+    playlists: [favorites, queue],
+    relatedRecordings: [{ id: 'track:live', title: 'Test song (Live)', artist: 'Artist', versionLabels: ['Live'], relationshipLabels: ['Live version'], inLibrary: false }],
+  }));
   expect(container.querySelector('[aria-label="Remove from Favorites"]')).toBeNull();
+  expect(container.textContent).toContain('Test song (Live)');
   await clickButton('Back to music');
   expect(container.textContent).toContain('1 playlist');
+});
+
+it('keeps the song detail view stable when removing its last playlist entry evicts it from the library', async () => {
+  const details = Promise.withResolvers<MusicLibrarySong>();
+  let evicted = false;
+  vi.spyOn(cantaroApiClient, 'request').mockImplementation(async (path, init) => {
+    if (path === '/api/music/library') {
+      return {
+        ...library,
+        summary: { ...library.summary, songCount: evicted ? 0 : 1 },
+        songs: evicted ? [] : [{ ...song, playlists: [favorites] }],
+      };
+    }
+    if (path === '/api/music/library/songs/track-id') return details.promise;
+    if (path === '/api/music/tracks/track-id/lyrics') return lyrics;
+    if (path === '/api/music/library/playlists/favorites/entries/favorite' && init?.method === 'DELETE') {
+      evicted = true;
+      return undefined;
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  });
+
+  await renderMusic();
+  await clickButton('Test song');
+  await clickButton('Remove from Favorites');
+  await clickButton('Confirm');
+
+  expect(container.textContent).toContain('Not currently in a playlist.');
+  expect(container.textContent).toContain('Removed from Favorites.');
+
+  await act(async () => details.resolve({
+    ...song,
+    playlists: [favorites],
+    relatedRecordings: [{ id: 'track:acoustic', title: 'Test song (Acoustic)', artist: 'Artist', versionLabels: ['Acoustic'], relationshipLabels: ['Acoustic version'], inLibrary: false }],
+  }));
+  expect(container.textContent).toContain('Not currently in a playlist.');
+  expect(container.textContent).toContain('Test song (Acoustic)');
+
+  await clickButton('Back to music');
+  expect(container.textContent).not.toContain('Not currently in a playlist.');
+});
+
+it('removes one observation occurrence and reloads positions for all songs in the playlist', async () => {
+  const duplicate = { ...favorites, entryId: 'duplicate', position: 1 };
+  const following = { ...favorites, entryId: 'following', position: 2 };
+  const observation = { ...song, id: 'observation:private', playlists: [favorites, duplicate] };
+  const nextSong = { ...song, id: 'track:next', title: 'Next song', playlists: [following] };
+  const nextDetails = Promise.withResolvers<MusicLibrarySong>();
+  let removed = false;
+  const request = vi.spyOn(cantaroApiClient, 'request').mockImplementation(async (path, init) => {
+    if (path === '/api/music/library') {
+      return {
+        ...library,
+        summary: { ...library.summary, songCount: 2 },
+        songs: removed ? [
+          { ...observation, playlists: [{ ...duplicate, position: 0 }] },
+          { ...nextSong, playlists: [{ ...following, position: 1 }] },
+        ] : [observation, nextSong],
+        playlists: [{ ...library.playlists[0], allowDuplicateTracks: true, entryCount: removed ? 2 : 3 }, library.playlists[1]],
+      };
+    }
+    if (path === '/api/music/library/playlists/favorites/entries/favorite' && init?.method === 'DELETE') {
+      removed = true;
+      return undefined;
+    }
+    if (path === '/api/music/library/songs/next') return nextDetails.promise;
+    if (path.startsWith('/api/music/tracks/')) return lyrics;
+    throw new Error(`Unexpected request: ${path}`);
+  });
+
+  await renderMusic();
+  expect(container.textContent).not.toContain('2 playlists');
+  await clickButton('Test song');
+  expect(container.querySelector('[aria-label="Add to another playlist"]')).toBeNull();
+  expect(container.querySelectorAll('[aria-label="Remove from Favorites"]')).toHaveLength(2);
+  await clickButton('Remove from Favorites');
+  await clickButton('Confirm');
+
+  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/favorites/entries/favorite', { method: 'DELETE' });
+  expect(container.querySelectorAll('[aria-label="Remove from Favorites"]')).toHaveLength(1);
+  expect(container.textContent).toContain('Favorites #1');
+  await clickButton('Back to music');
+  await clickButton('Next song');
+  expect(container.textContent).toContain('Favorites #2');
+  await act(async () => nextDetails.resolve({ ...nextSong, playlists: [{ ...following, position: 1 }] }));
 });
 
 it('displays lyrics for an observation-backed library song', async () => {

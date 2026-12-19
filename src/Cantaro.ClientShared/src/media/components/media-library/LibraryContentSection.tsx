@@ -4,7 +4,7 @@ import type { MediaLibraryDensity } from '../../pages/MediaLibraryPage';
 import type { MediaApiError } from '../../services/mediaApi.errors';
 import type { MediaLibraryListItemDto, MediaLibraryQueryParams } from '../../services/mediaApi';
 
-export interface LibraryContentSectionProps {
+interface LibraryContentSectionProps {
     error: MediaApiError | null;
     isLoading: boolean;
     hasCurrentData: boolean;

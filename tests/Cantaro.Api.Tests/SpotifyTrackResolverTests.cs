@@ -270,10 +270,10 @@ public sealed class SpotifyTrackResolverTests
             var observation = new TrackObservation
             {
                 Id = Guid.NewGuid(), OwnerUserId = 2101, SourceType = item.SourceType, ExternalId = item.ExternalId,
-                TrackId = original.Id, MatchStatus = TrackMatchingStatuses.Matched,
-                ResolutionNotes = ownerResult.StartsWith("manual", StringComparison.Ordinal)
-                    ? "Created canonical track from observation during manual review." : null
+                TrackId = original.Id, MatchStatus = TrackMatchingStatuses.Matched
             };
+            if (ownerResult.StartsWith("manual", StringComparison.Ordinal))
+                ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
             ObservationInput.SetPublic(observation, item);
             fixture.DbContext.TrackObservations.Add(observation);
             await fixture.DbContext.SaveChangesAsync();

@@ -3,7 +3,6 @@ import {
   MusicPlatformIcon,
   MusicUiIcon,
   platformCatalog,
-  platformManager,
   syncApi,
   type MusicLibraryResponse,
   type MusicSyncJobResponse,
@@ -11,19 +10,19 @@ import {
   type SyncStatusResponse,
 } from '@cantaro/client-shared/music';
 import { GlassCard, SegmentedSwitch, StatusBadge, type SegmentedSwitchOption } from '@cantaro/client-shared/ui';
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { MusicLibraryPanel } from './MusicLibraryPanel';
 import { MusicPageShell } from './MusicPageShell';
 import { formatRelativeTime, isPlatformId, latestTimestamp, platformName } from './musicPresentation';
 import {
   consumePlaylistSyncActivityFocus,
-  playlistSyncDataRefreshEventName,
   progressFromSyncJob,
   requestPlaylistSyncDataRefresh,
   writePlaylistSyncActivityFocus,
   type PlaylistSyncProgress,
 } from './playlistSyncProgress';
 import { useConnectedMusicPlatforms } from './useConnectedMusicPlatforms';
+import { useAddPlatformMenu, useOverviewSyncStatus, usePlaylistSyncJobs } from './useMusicPlatformsOverview';
 
 type SyncOverviewView = 'platform' | 'syncGroup';
 
@@ -99,104 +98,6 @@ function AddPlatformMenu({ menuRef, isOpen, platformsToAdd, onToggle, onSelectPl
       ) : null}
     </div>
   );
-}
-
-function useAddPlatformMenu() {
-  const [showAddPlatformMenu, setShowAddPlatformMenu] = useState(false);
-  const addPlatformMenuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const handleDocumentMouseDown = (event: MouseEvent) => {
-      if (addPlatformMenuRef.current && !addPlatformMenuRef.current.contains(event.target as Node)) {
-        setShowAddPlatformMenu(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handleDocumentMouseDown);
-    return () => document.removeEventListener('mousedown', handleDocumentMouseDown);
-  }, []);
-
-  const handleSelectPlatform = useCallback(async (platform: (typeof platformCatalog)[number]) => {
-    setShowAddPlatformMenu(false);
-    if (!platform.implemented) return;
-
-    try {
-      await platformManager.connect(platform.id, {
-        route: `/music/platforms/sync?source=${platform.id}`,
-        trigger: 'add-platform-menu',
-      });
-    } catch {
-      setShowAddPlatformMenu(false);
-    }
-  }, []);
-
-  return {
-    addPlatformMenuRef,
-    showAddPlatformMenu,
-    handleSelectPlatform,
-    toggleAddPlatformMenu: () => setShowAddPlatformMenu((previous) => !previous),
-  };
-}
-
-function useOverviewSyncStatus() {
-  const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
-
-  const loadSyncStatus = useCallback(() => {
-    syncApi.getSyncStatus()
-      .then((status) => setSyncStatus(status))
-      .catch(() => setSyncStatus(null));
-  }, []);
-
-  useEffect(() => {
-    loadSyncStatus();
-
-    window.addEventListener(playlistSyncDataRefreshEventName, loadSyncStatus);
-    return () => window.removeEventListener(playlistSyncDataRefreshEventName, loadSyncStatus);
-  }, [loadSyncStatus]);
-
-  return syncStatus;
-}
-
-function usePlaylistSyncJobs() {
-  const [jobs, setJobs] = useState<MusicSyncJobResponse[]>([]);
-  const activeJobIdsRef = useRef<Set<string>>(new Set());
-
-  const loadJobs = useCallback(() => {
-    void syncApi.listSyncJobs({ limit: 10 }).then(({ items }) => {
-      const nextActiveJobIds = new Set(
-        items.filter((job) => job.status === 'queued' || job.status === 'running').map((job) => job.id),
-      );
-      const completedSinceLastLoad = Array.from(activeJobIdsRef.current)
-        .some((jobId) => !nextActiveJobIds.has(jobId));
-      activeJobIdsRef.current = nextActiveJobIds;
-      setJobs(items);
-      if (completedSinceLastLoad) requestPlaylistSyncDataRefresh();
-    }).catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') loadJobs();
-    };
-    loadJobs();
-    window.addEventListener('focus', loadJobs);
-    window.addEventListener(playlistSyncDataRefreshEventName, loadJobs);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      window.removeEventListener('focus', loadJobs);
-      window.removeEventListener(playlistSyncDataRefreshEventName, loadJobs);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [loadJobs]);
-
-  const hasActiveJob = jobs.some((job) => job.status === 'queued' || job.status === 'running');
-  useEffect(() => {
-    if (!hasActiveJob) return;
-    const intervalId = window.setInterval(loadJobs, 2000);
-    return () => window.clearInterval(intervalId);
-  }, [hasActiveJob, loadJobs]);
-
-  return jobs;
 }
 
 function MetricCard({

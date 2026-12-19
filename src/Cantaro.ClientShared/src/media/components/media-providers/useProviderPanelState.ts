@@ -37,7 +37,6 @@ function toMediaImportDto(event: MediaLibraryImportEventDto): MediaImportDto {
 
 const importFailedMessage = 'The provider could not be refreshed. Try again when the provider is available.';
 const importReconnectMessage = 'Reconnect this provider in Settings to refresh its library.';
-
 function providerImportError(error: unknown): string {
   return (error as { code?: string } | null)?.code === 'platform_reconnect_required'
     ? importReconnectMessage
@@ -48,22 +47,37 @@ function useProviderStatus(providerId: string) {
   const [status, setStatus] = useState<MediaProviderAccountStatusDto | null>(null);
   const [isLoadingStatus, setIsLoadingStatus] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const loadStatus = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsLoadingStatus(true);
     setError(null);
 
     try {
-      setStatus(await mediaApi.getProviderStatus(providerId));
+      const nextStatus = await mediaApi.getProviderStatus(providerId, controller.signal);
+      if (!controller.signal.aborted) {
+        setStatus(nextStatus);
+      }
     } catch {
-      setError('Cantaro couldn’t check this connection. Retry when the provider is available.');
+      if (!controller.signal.aborted) {
+        setError('Cantaro couldn’t check this connection. Retry when the provider is available.');
+      }
     } finally {
-      setIsLoadingStatus(false);
+      if (!controller.signal.aborted) {
+        setIsLoadingStatus(false);
+      }
     }
   }, [providerId]);
 
   useEffect(() => {
     void loadStatus();
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
   }, [loadStatus]);
 
   return {
@@ -76,100 +90,115 @@ function useProviderStatus(providerId: string) {
   };
 }
 
-function useProviderImport(providerId: string, setError: (error: string | null) => void) {
-  const [isImporting, setIsImporting] = useState(false);
+function useProviderImport(
+  providerId: string,
+  isConnected: boolean,
+  setError: (error: string | null) => void,
+) {
+  const [isWaitingForImport, setIsWaitingForImport] = useState(false);
+  const [monitorRevision, setMonitorRevision] = useState(0);
+  const [isObservedImportRunning, setIsObservedImportRunning] = useState(false);
   const [lastImport, setLastImport] = useState<MediaImportDto | null>(null);
   const importAbortControllerRef = useRef<AbortController | null>(null);
+  const stopMonitoringRef = useRef<(() => void) | null>(null);
+
+  const recordCompletedImport = useCallback((event: MediaLibraryImportEventDto) => {
+    setLastImport(toMediaImportDto(event));
+    writeStoredValue(remoteCheckTimestampKey(providerId), event.occurredAt);
+  }, [providerId]);
+
+  const applyObservedImport = useCallback((event: MediaLibraryImportEventDto) => {
+    switch (event.status) {
+      case 'running':
+        setIsObservedImportRunning(true);
+        break;
+      case 'completed':
+        recordCompletedImport(event);
+        setIsObservedImportRunning(false);
+        break;
+      case 'failed':
+        setError(importFailedMessage);
+        setIsObservedImportRunning(false);
+        break;
+      case 'reconnect_required':
+        setError(importReconnectMessage);
+        setIsObservedImportRunning(false);
+        break;
+    }
+  }, [recordCompletedImport, setError]);
 
   useEffect(() => {
-    let eventSource: EventSource | null = null;
-    let isMounted = true;
+    if (!isConnected || importAbortControllerRef.current) return;
 
-    void mediaApi.subscribeToImportEvents(
-      providerId,
-      undefined,
-      (event: MediaLibraryImportEventDto) => {
-        if (!isMounted) {
-          return;
-        }
-
-        if (event.status === 'running') {
-          setIsImporting(true);
-          return;
-        }
-
-        if (event.status === 'completed') {
-          setLastImport(toMediaImportDto(event));
-          writeStoredValue(remoteCheckTimestampKey(providerId), event.occurredAt);
-          setIsImporting(false);
-          return;
-        }
-
-        if (event.status === 'failed') {
-          setError(importFailedMessage);
-          setIsImporting(false);
-          return;
-        }
-
-        if (event.status === 'reconnect_required') {
-          setError(importReconnectMessage);
-          setIsImporting(false);
-        }
-      },
-      () => {
-        if (isMounted) {
-          setIsImporting(false);
-        }
-      },
-    ).then((source) => {
-      if (isMounted) eventSource = source;
-      else source.close();
-    }).catch(() => {
-      if (isMounted) {
-        setError('Cantaro couldn’t check this provider’s refresh status.');
-        setIsImporting(false);
-      }
-    });
+    const controller = new AbortController();
+    let retryTimer: ReturnType<typeof setTimeout>;
+    let retryDelay = 1_000;
+    const retry = () => {
+      if (controller.signal.aborted) return;
+      setIsObservedImportRunning(false);
+      retryTimer = setTimeout(connect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 30_000);
+    };
+    const connect = () => {
+      void mediaApi.subscribeToImportEvents(providerId, undefined, (event) => {
+        if (controller.signal.aborted) return;
+        retryDelay = 1_000;
+        applyObservedImport(event);
+      }, retry, controller.signal).catch(retry);
+    };
+    const stop = () => {
+      controller.abort();
+      clearTimeout(retryTimer);
+    };
+    stopMonitoringRef.current = stop;
+    connect();
 
     return () => {
-      isMounted = false;
-      eventSource?.close();
+      stop();
+      stopMonitoringRef.current = null;
     };
-  }, [providerId, setError]);
+  }, [applyObservedImport, isConnected, monitorRevision, providerId]);
+
+  useEffect(() => {
+    if (isConnected) return;
+    importAbortControllerRef.current?.abort();
+    setIsObservedImportRunning(false);
+  }, [isConnected]);
 
   useEffect(() => () => {
     importAbortControllerRef.current?.abort();
     importAbortControllerRef.current = null;
-  }, []);
+  }, [providerId]);
 
   const handleImport = useCallback(async (): Promise<MediaImportRequestDto | null> => {
     if (importAbortControllerRef.current) return null;
-    const abortController = new AbortController();
-    importAbortControllerRef.current = abortController;
-    setIsImporting(true);
+    // The import-scoped stream can replay a completion that arrives before it opens.
+    stopMonitoringRef.current?.();
+    const controller = new AbortController();
+    importAbortControllerRef.current = controller;
+    setIsObservedImportRunning(false);
+    setIsWaitingForImport(true);
     setError(null);
 
     try {
-      const event = await mediaApi.importLibraryAndWait(providerId, abortController.signal);
-      if (abortController.signal.aborted) return null;
-      setLastImport(toMediaImportDto(event));
-      writeStoredValue(remoteCheckTimestampKey(providerId), event.occurredAt);
+      const event = await mediaApi.importLibraryAndWait(providerId, controller.signal);
+      controller.signal.throwIfAborted();
+      recordCompletedImport(event);
       return { providerId, importId: event.importId, status: event.status };
     } catch (error) {
-      if (!abortController.signal.aborted) {
-        setError(providerImportError(error));
-      }
+      if (!controller.signal.aborted) setError(providerImportError(error));
       return null;
     } finally {
-      if (importAbortControllerRef.current === abortController) {
+      if (importAbortControllerRef.current === controller) {
         importAbortControllerRef.current = null;
-        setIsImporting(false);
+        setIsWaitingForImport(false);
+        setMonitorRevision((revision) => revision + 1);
       }
     }
-  }, [providerId, setError]);
+  }, [providerId, recordCompletedImport, setError]);
 
   return {
-    isImporting,
+    isImporting: isWaitingForImport || isObservedImportRunning,
     lastImport,
     setLastImport,
     handleImport,
@@ -394,10 +423,11 @@ function useProviderDisconnect(
 export function useProviderPanelState(providerId: string) {
   const hasTriggeredConnectedPreview = useRef(false);
   const { status, setStatus, isLoadingStatus, error, setError, reloadStatus } = useProviderStatus(providerId);
-  const { isImporting, lastImport, setLastImport, handleImport } = useProviderImport(providerId, setError);
+  const isConnected = Boolean(status?.isConnected);
+  const { isImporting, lastImport, setLastImport, handleImport } = useProviderImport(providerId, isConnected, setError);
   const initialSync = useProviderInitialSync(
     providerId,
-    Boolean(status?.isConnected),
+    isConnected,
     handleImport,
     setError,
     hasTriggeredConnectedPreview,

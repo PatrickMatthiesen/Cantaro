@@ -16,26 +16,54 @@ public static class TrackObservationParser
 
     public static ParsedTrackMetadata Parse(
         ObservationInput observation,
-        TrackObservationMetadata? metadata)
+        TrackObservationMetadata? metadata) => Parse(observation, metadata, out _);
+
+    private static ParsedTrackMetadata Parse(
+        ObservationInput observation,
+        TrackObservationMetadata? metadata,
+        out bool hasExplicitArtistFirstEvidence)
     {
-        var effectiveTitle = TrackObservationDisplayFormatter.GetQueueTitle(
-            observation,
-            metadata);
-        var effectiveArtist = TrackObservationDisplayFormatter.GetQueueArtist(
-            observation,
-            metadata);
+        var parsedOriginal = ParseExplicitYouTubeAttribution(observation, metadata);
+        hasExplicitArtistFirstEvidence = parsedOriginal is not null;
+        if (parsedOriginal is not null)
+        {
+            return parsedOriginal;
+        }
+
         var hasStructuredProviderArtist = observation.SourceType.Equals("spotify", StringComparison.OrdinalIgnoreCase)
             || observation.SourceType.Equals("musicbrainz", StringComparison.OrdinalIgnoreCase);
         return TrackMetadataParser.Parse(
-            effectiveTitle,
-            effectiveArtist,
-            parseArtistFromTitle: !hasStructuredProviderArtist);
+            TrackObservationDisplayFormatter.GetStoredQueueTitle(observation, metadata),
+            TrackObservationDisplayFormatter.GetStoredQueueArtist(observation, metadata),
+            parseArtistFromTitle: !hasStructuredProviderArtist,
+            uploader: null,
+            out _);
+    }
+
+    internal static ParsedTrackMetadata? ParseExplicitYouTubeAttribution(
+        ObservationInput observation,
+        TrackObservationMetadata? metadata)
+    {
+        if (!string.Equals(observation.SourceType, "youtube", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // Stored artist fields may already contain the performers rather than the uploader.
+        var uploader = metadata?.ChannelTitle ?? metadata?.OriginalArtist ?? observation.Artist;
+        var parsed = TrackMetadataParser.Parse(
+            metadata?.OriginalTitle ?? observation.Title,
+            uploader,
+            parseArtistFromTitle: true,
+            uploader,
+            out var hasExplicitArtistFirstEvidence);
+        return hasExplicitArtistFirstEvidence ? parsed : null;
     }
 
     public static IReadOnlyList<ParsedTrackMetadata> ParseSearchHypotheses(ObservationInput observation)
     {
         var metadata = ReadMetadata(observation);
-        var primary = Parse(observation, metadata);
+        var primary = Parse(observation, metadata, out var hasExplicitArtistFirstEvidence);
         var titleHypotheses = new List<ParsedTrackMetadata>();
         if (!string.Equals(observation.SourceType, "youtube", StringComparison.OrdinalIgnoreCase))
         {
@@ -48,12 +76,13 @@ public static class TrackObservationParser
             return [primary];
         }
 
-        var originalSemantics = TrackMetadataParser.ExtractTitleSemantics(originalTitle);
+        var originalSemantics = TrackMetadataParser.ExtractTitleSemantics(originalTitle, primary.VersionMarkers);
 
         // A video title can put the song first even though the usual dash form puts the artist first.
         // A pipe-delimited cover title followed by a work title is a different form: the suffix is
         // context, not an artist attribution.
-        foreach (var separator in TrackMetadataParser.StripEmbeddedWorkContext(originalTitle) is null
+        foreach (var separator in !hasExplicitArtistFirstEvidence
+            && TrackMetadataParser.StripEmbeddedWorkContext(originalTitle) is null
             ? ArtistTitleSeparators
             : [])
         {
@@ -126,7 +155,9 @@ public static class TrackObservationParser
             .Where(hypothesis => hypothesis is not null)
             .Cast<ParsedTrackMetadata>()
             .ToList();
-        var titleAsArtistFirst = TrackMetadataParser.Parse(originalTitle, null);
+        var titleAsArtistFirst = hasExplicitArtistFirstEvidence
+            ? primary
+            : TrackMetadataParser.Parse(originalTitle, null);
         var hasConflictingArtistEvidence = descriptionEvidence.HasConflictingAttributions
             || descriptionHypotheses.Any(descriptionHypothesis =>
                 titleAsArtistFirst.ParsedArtistFromTitle

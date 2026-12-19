@@ -41,16 +41,31 @@ public sealed record ObservationInput
         catch (JsonException) { return new(); }
     }
 
+    internal static ObservationMatchProvenance? ReadMatchProvenance(TrackObservation observation)
+    {
+        if (observation.MatchProvenanceJson is null) return null;
+        try { return JsonSerializer.Deserialize<ObservationMatchProvenance>(observation.MatchProvenanceJson); }
+        catch (JsonException) { return null; }
+    }
+
+    internal static void RecordMatch(TrackObservation observation, ObservationMatchProvenance provenance) =>
+        observation.MatchProvenanceJson = JsonSerializer.Serialize(provenance);
+
     public static bool HasReviewedResult(TrackObservation observation) =>
-        observation.ResolutionNotes == "Created canonical track from observation during manual review."
-        || observation.ResolutionNotes == "Confirmed recording during playlist review."
-        || observation.AcceptedCandidateId != null
-        && (observation.ResolutionNotes == "Resolved by manual candidate selection."
-            || (observation.ResolutionNotes?.StartsWith("Created a ", StringComparison.Ordinal) == true
-                && observation.ResolutionNotes.Contains("version Track", StringComparison.Ordinal)));
+        ReadMatchProvenance(observation)?.Kind == ObservationMatchKind.Manual;
 
     public static void SetPublic(TrackObservation observation, ProviderCatalogItem item)
     {
+        if (observation is { InputKind: ObservationInputKind.Private, TrackId: not null,
+                MatchStatus: TrackMatchingStatuses.Matched, AcceptedCandidateId: null }
+            && (observation.MatchProvenanceJson is null
+                || ReadMatchProvenance(observation)?.Kind == ObservationMatchKind.OwnerSource)
+            && ProviderCatalogPolicy.ReadFacts(item, DateTimeOffset.UtcNow) is { } facts
+            && Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow) is { } previousInput
+            && TrackMatchDecisionEngine.Evaluate(previousInput, [ProviderCatalogPolicy.Candidate(item, facts)],
+                new Configuration.TrackMatchingOptions()).Decision.AcceptedCandidate is not null)
+            RecordMatch(observation, new(ObservationMatchKind.OwnerSource, item.Id, CatalogRevision: item.Revision));
+
         observation.InputKind = ObservationInputKind.Public;
         observation.ProviderCatalogItemId = item.Id;
         observation.ProviderCatalogItem = item;
@@ -117,3 +132,11 @@ public sealed record ObservationInput
         }
     };
 }
+
+internal enum ObservationMatchKind { Manual = 1, ExactProvider, LocalMetadata, Candidate, Invalidated, OwnerSource }
+
+internal sealed record ObservationMatchProvenance(
+    ObservationMatchKind Kind,
+    Guid? CatalogItemId = null,
+    Guid? ObservationId = null,
+    long? CatalogRevision = null);

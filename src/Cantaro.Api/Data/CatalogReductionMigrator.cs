@@ -59,7 +59,7 @@ public static class CatalogReductionMigrator
         await ExecuteAsync(connection, transaction, sql, ct);
 
         // A non-retrying context participates in the already owned transaction.
-        // Queries use the new model only after its schema exists.
+        // Project fingerprint inputs from the reduction schema before later migrations run.
         await using var current = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseNpgsql(connection).Options);
         await current.Database.UseTransactionAsync(transaction, ct);
@@ -68,10 +68,58 @@ public static class CatalogReductionMigrator
             foreach (var batch in choice.ValidEntryIds.Chunk(256))
             {
                 var entries = await current.PlaylistEntries.AsNoTracking()
-                    .Include(e => e.TrackObservation).ThenInclude(o => o!.ProviderCatalogItem)
-                    .Include(e => e.Track).ThenInclude(t => t!.ProviderItems)
                     .Where(e => batch.Contains(e.Id) && e.PlaylistId == choice.PlaylistId
-                        && e.OwnerUserId == choice.UserId).ToListAsync(ct);
+                        && e.OwnerUserId == choice.UserId)
+                    .Select(e => new PlaylistEntry
+                    {
+                        Id = e.Id,
+                        OwnerUserId = e.OwnerUserId,
+                        TrackId = e.TrackId,
+                        TrackObservationId = e.TrackObservationId,
+                        TrackObservation = e.TrackObservation == null ? null : new TrackObservation
+                        {
+                            OwnerUserId = e.TrackObservation.OwnerUserId,
+                            InputKind = e.TrackObservation.InputKind,
+                            TrackId = e.TrackObservation.TrackId,
+                            SourceType = e.TrackObservation.SourceType,
+                            ExternalId = e.TrackObservation.ExternalId,
+                            ProviderCatalogItemId = e.TrackObservation.ProviderCatalogItemId,
+                            ProviderCatalogItem = e.TrackObservation.ProviderCatalogItem == null ? null : new ProviderCatalogItem
+                            {
+                                SourceType = e.TrackObservation.ProviderCatalogItem.SourceType,
+                                ExternalId = e.TrackObservation.ProviderCatalogItem.ExternalId,
+                                FactsJson = "{}",
+                                Revision = e.TrackObservation.ProviderCatalogItem.Revision
+                            },
+                            Title = e.TrackObservation.Title,
+                            Artist = e.TrackObservation.Artist,
+                            DurationSeconds = e.TrackObservation.DurationSeconds,
+                            PrivateInputJson = e.TrackObservation.PrivateInputJson,
+                            MatchStatus = e.TrackObservation.MatchStatus
+                        },
+                        Track = e.Track == null ? null : new Track
+                        {
+                            Isrc = e.Track.Isrc,
+                            MbidRecording = e.Track.MbidRecording,
+                            VersionFlags = e.Track.VersionFlags,
+                            ProviderItems = e.Track.ProviderItems.Select(source => new ProviderCatalogItem
+                            {
+                                Id = source.Id,
+                                TrackId = source.TrackId,
+                                SourceType = source.SourceType,
+                                ExternalId = source.ExternalId,
+                                FactsJson = "{}",
+                                Revision = source.Revision,
+                                AssociationState = source.AssociationState,
+                                AssociationRevision = source.AssociationRevision,
+                                AssociationFactsRevision = source.AssociationFactsRevision,
+                                VisibilityState = source.VisibilityState,
+                                VerificationMethod = source.VerificationMethod,
+                                VerifiedAt = source.VerifiedAt,
+                                RevalidateAfter = source.RevalidateAfter
+                            }).ToList()
+                        }
+                    }).ToListAsync(ct);
                 if (entries.Count != batch.Length)
                     throw new InvalidOperationException($"Catalog conversion changed membership for playlist link {choice.LinkId}.");
                 foreach (var entry in entries)

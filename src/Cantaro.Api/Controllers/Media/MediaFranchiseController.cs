@@ -34,7 +34,7 @@ public sealed class MediaFranchiseController(
         Guid mediaTitleId,
         CancellationToken cancellationToken)
     {
-        var user = await _userManager.GetUserAsync(User);
+        int? userId = int.TryParse(_userManager.GetUserId(User), out var parsedUserId) ? parsedUserId : null;
         var root = await _dbContext.MediaTitles
             .AsNoTracking()
             .Where(title => title.Id == mediaTitleId)
@@ -52,7 +52,7 @@ public sealed class MediaFranchiseController(
 
         if (root is null)
         {
-            var existing = await _graphService.GetAsync(user?.Id, mediaTitleId, cancellationToken);
+            var existing = await _graphService.GetAsync(userId, mediaTitleId, cancellationToken);
             return existing is null
                 ? NotFound(new { error = "Media title not found." })
                 : Ok(existing);
@@ -60,7 +60,7 @@ public sealed class MediaFranchiseController(
 
         if (root.RelationsLastVerifiedAt is null)
         {
-            if (user is null)
+            if (userId is null)
             {
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new
                 {
@@ -79,7 +79,7 @@ public sealed class MediaFranchiseController(
                 }
 
                 await _relationSyncService.SyncAsync(
-                    user.Id,
+                    userId.Value,
                     provider,
                     root.ExternalId,
                     new MediaTitleRelationSyncService.RefreshRoot(
@@ -108,17 +108,17 @@ public sealed class MediaFranchiseController(
 
         var freshnessCutoff = DateTimeOffset.UtcNow.AddHours(-6);
         var hasFreshGraph = root.RelationsLastVerifiedAt >= freshnessCutoff;
-        var graph = await _graphService.GetAsync(user?.Id, mediaTitleId, cancellationToken);
+        var graph = await _graphService.GetAsync(userId, mediaTitleId, cancellationToken);
         if (graph is null)
         {
             return NotFound(new { error = "Media title not found." });
         }
 
-        if (user is not null
+        if (userId is not null
             && root.RelationsLastVerifiedAt is not null
             && (!hasFreshGraph || !graph.Continuity.IsComplete))
         {
-            _relationGraphRefreshQueue.Enqueue(user.Id, AniListProvider, root.ExternalId);
+            _relationGraphRefreshQueue.Enqueue(userId.Value, AniListProvider, root.ExternalId);
         }
 
         return Ok(graph);

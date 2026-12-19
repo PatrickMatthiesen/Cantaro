@@ -10,13 +10,6 @@ namespace Cantaro.Api.Tests;
 
 public partial class MediaObservationsApiTests
 {
-    [Theory]
-    [InlineData("series")]
-    [InlineData("season")]
-    [InlineData("ordinal")]
-    public Task Submit_DelayedWatchDoesNotPublishSuccessorAcrossScopesOnSqlite(string conflict) =>
-        WithSqliteObservationDatabaseAsync(db => AssertDelayedWatchDoesNotPublishSuccessorAsync(db, conflict));
-
     [PostgresTheory]
     [InlineData("series")]
     [InlineData("season")]
@@ -84,14 +77,6 @@ public partial class MediaObservationsApiTests
         Assert.Equal(4, watched.ProviderEpisodeNumber);
         Assert.Equal(observedAt, watched.LastSeenAt);
     }
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public Task CorrectedSuccessorScopeChangesAutomaticWatchAndPlaybackOnSqlite(bool catalogCorrection, bool manualOverride) =>
-        WithSqliteObservationDatabaseAsync(db => AssertCorrectedSuccessorScopeAsync(db, catalogCorrection, manualOverride));
 
     [PostgresTheory]
     [InlineData(false, false)]

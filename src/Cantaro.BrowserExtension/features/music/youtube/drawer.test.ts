@@ -268,4 +268,39 @@ describe('YouTube lyrics drawer', () => {
     drawer.dispose();
   });
 
+  it('attaches global pointermove listeners only while dragging or resizing', () => {
+    const { document, window } = parseHTML('<html><body></body></html>');
+    const viewport = Object.assign(new EventTarget(), { innerWidth: 1000, innerHeight: 800 });
+    const addListener = vi.spyOn(viewport, 'addEventListener');
+    const removeListener = vi.spyOn(viewport, 'removeEventListener');
+    Object.defineProperty(document, 'defaultView', { value: viewport });
+    const drawer = mountYouTubeLyricsDrawer({
+      document: document as unknown as Document,
+      shadowMode: 'open',
+      getCurrentVideoId: () => 'abcdefghijk',
+      requestLyrics: async () => response('Words'),
+    });
+    const root = getDrawerRoot(document as unknown as Document);
+    const pointer = (type: string, x: number, y: number) => {
+      const event = new window.Event(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { button: 0, clientX: x, clientY: y });
+      return event;
+    };
+
+    expect(addListener).not.toHaveBeenCalledWith('pointermove', expect.any(Function));
+
+    root.querySelector('.heading')!.dispatchEvent(pointer('pointerdown', 800, 400));
+    expect(addListener).toHaveBeenCalledWith('pointermove', expect.any(Function));
+
+    viewport.dispatchEvent(new Event('pointerup'));
+    expect(removeListener).toHaveBeenCalledWith('pointermove', expect.any(Function));
+
+    addListener.mockClear();
+    removeListener.mockClear();
+    root.querySelector('.resize')!.dispatchEvent(pointer('pointerdown', 600, 400));
+    expect(addListener).toHaveBeenCalledWith('pointermove', expect.any(Function));
+    drawer.dispose();
+    expect(removeListener).toHaveBeenCalledWith('pointermove', expect.any(Function));
+  });
+
 });

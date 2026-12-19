@@ -50,7 +50,6 @@ export type FranchiseGraphState =
 export interface MediaEntryDetailContentProps {
   mediaTitleId: string;
   entry: MediaEntryDetailModel;
-  embedded: boolean;
   preferredMediaReleaseTrack?: string;
   disabledWatchProviders?: readonly string[];
   aioStreamsInstanceUrl?: string;

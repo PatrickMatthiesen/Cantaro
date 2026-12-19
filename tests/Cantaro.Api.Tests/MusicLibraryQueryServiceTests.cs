@@ -1,10 +1,17 @@
+using System.Security.Claims;
 using System.Text.Json;
+using Cantaro.Api.Controllers;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -181,7 +188,8 @@ public class MusicLibraryQueryServiceTests
         db.PlaylistEntries.Add(MakeEntry(playlist, null, observation.Id, 0, null, now));
         await db.SaveChangesAsync();
 
-        var result = await new MusicLibraryQueryService(db).GetLibraryAsync(user.Id, CancellationToken.None);
+        var service = new MusicLibraryQueryService(db);
+        var result = await service.GetLibraryAsync(user.Id, default);
 
         var song = Assert.Single(result.Songs);
         Assert.Equal($"observation:{observation.Id}", song.Id);
@@ -196,6 +204,9 @@ public class MusicLibraryQueryServiceTests
         Assert.Equal("youtube", identity.Source);
         Assert.Equal("video-1", identity.ExternalId);
         Assert.Equal(2, song.PlatformLinks.Count);
+        var lookup = await service.LookupSongAsync(user.Id, "YouTube", "video-1", default);
+        Assert.Equal(JsonSerializer.Serialize(song), JsonSerializer.Serialize(lookup));
+        Assert.Null(await service.LookupSongAsync(user.Id, "youtube", "Video-1", default));
     }
 
     [Fact]
@@ -264,6 +275,119 @@ public class MusicLibraryQueryServiceTests
         Assert.Empty(unknownSong.SourceIdentities);
     }
 
+    [PostgresFact]
+    public async Task LookupSong_ReturnsOnlyAnUnambiguousUserLibrarySong()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(751, "lookup-owner@example.test");
+        var other = TestUserFactory.Create(752, "lookup-other@example.test");
+        var ownerPlaylist = MakePlaylist(owner.Id, "Owner playlist", now);
+        var otherPlaylist = MakePlaylist(other.Id, "Other playlist", now);
+        var track = new Track { Id = Guid.NewGuid() };
+        var source = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "youtube", ExternalId = "Video-1", Revision = 1,
+            FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts { Title = "Public song", Artist = "Artist" }),
+            VisibilityState = CatalogVisibility.Public, VerificationMethod = CatalogVerificationMethods.YouTubePublicVideo,
+            VerifiedAt = now, RevalidateAfter = now.AddDays(1)
+        };
+        track.ProviderItems.Add(CatalogFixture.Associate(source, track.Id, RecordingAssociationState.Verified, source.Revision));
+        var observation = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = owner.Id, SourceType = "youtube", ExternalId = "Video-1",
+            InputKind = ObservationInputKind.Private, MatchStatus = TrackMatchingStatuses.Pending,
+            Title = "Unmatched song", PrivateInputJson = "{}"
+        };
+        db.AddRange(owner, other, ownerPlaylist, otherPlaylist, track, observation);
+        db.PlaylistEntries.Add(MakeEntry(ownerPlaylist, track.Id, null, 0, "cantaro", now));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        using var store = new UserStore<User, IdentityRole<int>, ApplicationDbContext, int>(db);
+        using var manager = new UserManager<User>(store, Options.Create(new IdentityOptions()), new PasswordHasher<User>(),
+            [], [], new UpperInvariantLookupNormalizer(), new IdentityErrorDescriber(), null!, NullLogger<UserManager<User>>.Instance);
+        var service = new MusicLibraryQueryService(db);
+        var controller = new MusicLibraryController(service, manager)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, other.Id.ToString())], "test"));
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "Video-1", default)).Result);
+
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, owner.Id.ToString())], "test"));
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "video-1", default)).Result);
+        var expected = Assert.Single((await service.GetLibraryAsync(owner.Id, default)).Songs);
+        var result = Assert.IsType<OkObjectResult>((await controller.LookupSong("youtube", "Video-1", default)).Result);
+        Assert.Equal(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(result.Value));
+
+        db.PlaylistEntries.Add(MakeEntry(ownerPlaylist, null, observation.Id, 1, "youtube", now));
+        await db.SaveChangesAsync();
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "Video-1", default)).Result);
+    }
+
+    [Fact]
+    public async Task LookupSong_OfflineValidatesParametersScopesToUserAndMatchesLibraryShape()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(753, "lookup-offline-owner@example.test");
+        var other = TestUserFactory.Create(754, "lookup-offline-other@example.test");
+        var ownerPlaylist = MakePlaylist(owner.Id, "Owner playlist", now);
+        var otherPlaylist = MakePlaylist(other.Id, "Other playlist", now);
+        var track = new Track { Id = Guid.NewGuid() };
+        var source = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "youtube", ExternalId = "AbCdEf12345", Revision = 1,
+            FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts { Title = "Matched Song", Artist = "Artist" }),
+            VisibilityState = CatalogVisibility.Public, VerificationMethod = CatalogVerificationMethods.YouTubePublicVideo,
+            VerifiedAt = now, RevalidateAfter = now.AddDays(1)
+        };
+        track.ProviderItems.Add(CatalogFixture.Associate(source, track.Id, RecordingAssociationState.Verified, source.Revision));
+        var notMusicObservation = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = owner.Id, SourceType = "youtube", ExternalId = "NotMusic123",
+            InputKind = ObservationInputKind.Private, MatchStatus = TrackMatchingStatuses.NotMusic,
+            Title = "Podcast", PrivateInputJson = "{}"
+        };
+        db.AddRange(owner, other, ownerPlaylist, otherPlaylist, track, notMusicObservation);
+        db.PlaylistEntries.AddRange(
+            MakeEntry(ownerPlaylist, track.Id, null, 0, "cantaro", now),
+            MakeEntry(ownerPlaylist, null, notMusicObservation.Id, 1, "youtube", now));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        using var store = new UserStore<User, IdentityRole<int>, ApplicationDbContext, int>(db);
+        using var manager = new UserManager<User>(store, Options.Create(new IdentityOptions()), new PasswordHasher<User>(),
+            [], [], new UpperInvariantLookupNormalizer(), new IdentityErrorDescriber(), null!, NullLogger<UserManager<User>>.Instance);
+        var service = new MusicLibraryQueryService(db);
+        var controller = new MusicLibraryController(service, manager)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, owner.Id.ToString())], "test"));
+
+        Assert.IsType<BadRequestObjectResult>((await controller.LookupSong(" ", "AbCdEf12345", default)).Result);
+        Assert.IsType<BadRequestObjectResult>((await controller.LookupSong("youtube", "", default)).Result);
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("spotify", "AbCdEf12345", default)).Result);
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "abcdef12345", default)).Result);
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "NotMusic123", default)).Result);
+
+        var expected = Assert.Single((await service.GetLibraryAsync(owner.Id, default)).Songs);
+        var ok = Assert.IsType<OkObjectResult>((await controller.LookupSong("YouTube", "AbCdEf12345", default)).Result);
+        Assert.Equal(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(ok.Value));
+
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, other.Id.ToString())], "test"));
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "AbCdEf12345", default)).Result);
+    }
+
     [Fact]
     public async Task GetLibraryAsync_ExcludesEntriesMarkedAsNotMusic()
     {
@@ -305,12 +429,20 @@ public class MusicLibraryQueryServiceTests
         var other = TestUserFactory.Create(705, "other@example.com");
         var playlist = MakePlaylist(owner.Id, "Owner playlist", now);
         var track = new Track {  Id = Guid.NewGuid(), CreatedAt = now, UpdatedAt = now  };
-        db.AddRange(owner, other, playlist, track);
+        AttachPublicFacts(track, new ProviderCatalogFacts { Title = "Public recording" }, now);
+        var privateTrack = new Track { Id = Guid.NewGuid() };
+        var privatePlaylist = MakePlaylist(other.Id, "Private playlist", now);
+        var staleTrack = new Track { Id = Guid.NewGuid() };
+        AttachPublicFacts(staleTrack, new ProviderCatalogFacts { Title = "Stale recording" }, now.AddDays(-2));
+        db.AddRange(owner, other, playlist, track, privateTrack, privatePlaylist, staleTrack,
+            MakeEntry(privatePlaylist, privateTrack.Id, null, 0, "cantaro", now));
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         var service = new MusicLibraryQueryService(db);
 
         Assert.False(await service.AddCanonicalSongToPlaylistAsync(track.Id, playlist.Id, other.Id, default));
+        Assert.False(await service.AddCanonicalSongToPlaylistAsync(privateTrack.Id, playlist.Id, owner.Id, default));
+        Assert.False(await service.AddCanonicalSongToPlaylistAsync(staleTrack.Id, playlist.Id, owner.Id, default));
         Assert.True(await service.AddCanonicalSongToPlaylistAsync(track.Id, playlist.Id, owner.Id, default));
         Assert.True(await service.AddCanonicalSongToPlaylistAsync(track.Id, playlist.Id, owner.Id, default));
 
@@ -358,28 +490,116 @@ public class MusicLibraryQueryServiceTests
         var playlist = MakePlaylist(owner.Id, "Duplicates", now);
         playlist.AllowDuplicateTracks = true;
         playlist.SyncEnabled = true;
+        playlist.NextSyncAt = now.AddDays(1);
         var track = new Track {  Id = Guid.NewGuid(), CreatedAt = now, UpdatedAt = now  };
+        AttachPublicFacts(track, new ProviderCatalogFacts { Title = "Public recording" }, now);
         db.AddRange(owner, playlist, track);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         var service = new MusicLibraryQueryService(db);
 
         Assert.True(await service.AddCanonicalSongToPlaylistAsync(track.Id, playlist.Id, owner.Id, default));
+        var firstDue = (await db.Playlists.SingleAsync(item => item.Id == playlist.Id)).NextSyncAt;
         Assert.True(await service.AddCanonicalSongToPlaylistAsync(track.Id, playlist.Id, owner.Id, default));
         var entries = await db.PlaylistEntries.Where(item => item.PlaylistId == playlist.Id)
             .OrderBy(item => item.Position).ToListAsync();
         Assert.Equal(2, entries.Count);
         Assert.Equal([0, 1], entries.Select(item => item.Position));
-        Assert.True(await service.RemoveCanonicalSongFromPlaylistAsync(
-            track.Id, playlist.Id, owner.Id, default, entries[0].Id));
+        Assert.True(await service.RemoveEntryFromPlaylistAsync(entries[0].Id, playlist.Id, owner.Id, default));
 
         var remaining = Assert.Single(await db.PlaylistEntries.Where(item => item.PlaylistId == playlist.Id).ToListAsync());
         Assert.Equal(entries[1].Id, remaining.Id);
         Assert.Equal(0, remaining.Position);
         var updated = await db.Playlists.SingleAsync(item => item.Id == playlist.Id);
         Assert.Equal(3, updated.SyncRevision);
-        Assert.NotNull(updated.NextSyncAt);
-        Assert.InRange(updated.NextSyncAt.Value, now.AddHours(23), DateTimeOffset.UtcNow.AddHours(25));
+        Assert.Equal(firstDue, updated.NextSyncAt);
+        Assert.InRange(updated.NextSyncAt!.Value, now.AddSeconds(30), DateTimeOffset.UtcNow.AddSeconds(30));
+    }
+
+    [PostgresFact]
+    public async Task Postgres_RemoveUnmatchedMiddleEntryCompactsPositionsAndRespectsCooldown()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(710, "postgres-remove-owner@example.test");
+        var other = TestUserFactory.Create(711, "postgres-remove-other@example.test");
+        var playlist = MakePlaylist(owner.Id, "Synced playlist", now);
+        playlist.SyncEnabled = true;
+        playlist.NextSyncAt = now.AddDays(1);
+        playlist.AllowDuplicateTracks = true;
+        var otherPlaylist = MakePlaylist(owner.Id, "Other playlist", now);
+        var track = new Track { Id = Guid.NewGuid() };
+        var unmatched = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = owner.Id, SourceType = "youtube", ExternalId = "pending",
+            MatchStatus = TrackMatchingStatuses.Pending
+        };
+        var first = MakeEntry(playlist, track.Id, null, 0, "cantaro", now);
+        var middle = MakeEntry(playlist, null, unmatched.Id, 1, "youtube", now);
+        var third = MakeEntry(playlist, track.Id, null, 2, "cantaro", now);
+        var fourth = MakeEntry(playlist, track.Id, null, 3, "cantaro", now);
+        var cooldown = now.AddHours(1);
+        var account = new ConnectedServiceAccount
+        {
+            Id = 71, UserId = owner.Id, Service = "spotify", ExternalAccountId = "test-account",
+            ConnectionState = "connected"
+        };
+        db.AddRange(owner, other, playlist, otherPlaylist, track, unmatched, first, middle, third, fourth, account,
+            new ServicePlaylistMapping
+            {
+                Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = owner.Id, ConnectedServiceAccountId = account.Id,
+                Service = account.Service, ExternalAccountId = account.ExternalAccountId, ServicePlaylistId = "synced",
+                State = "active", SyncMode = "bidirectional", LastSyncStatus = "rate_limited", NextAttemptAt = cooldown
+            });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var service = new MusicLibraryQueryService(db);
+
+        Assert.False(await service.RemoveEntryFromPlaylistAsync(middle.Id, playlist.Id, other.Id, default));
+        Assert.False(await service.RemoveEntryFromPlaylistAsync(middle.Id, otherPlaylist.Id, owner.Id, default));
+        Assert.True(await service.RemoveEntryFromPlaylistAsync(middle.Id, playlist.Id, owner.Id, default));
+        Assert.False(await service.RemoveEntryFromPlaylistAsync(middle.Id, playlist.Id, owner.Id, default));
+
+        var entries = await db.PlaylistEntries.AsNoTracking().Where(entry => entry.PlaylistId == playlist.Id)
+            .OrderBy(entry => entry.Position).ToListAsync();
+        Assert.Equal([first.Id, third.Id, fourth.Id], entries.Select(entry => entry.Id));
+        Assert.Equal([0, 1, 2], entries.Select(entry => entry.Position));
+        var updated = await db.Playlists.AsNoTracking().SingleAsync(item => item.Id == playlist.Id);
+        Assert.Equal(1, updated.SyncRevision);
+        Assert.Equal(await db.ServicePlaylistMappings.Select(link => link.NextAttemptAt).SingleAsync(), updated.NextSyncAt);
+    }
+
+    [Fact]
+    public async Task RemoveEntry_ReturnsConflictWhileSyncHoldsThePlaylistLease()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(712, "leased-playlist@example.test");
+        var playlist = MakePlaylist(owner.Id, "Currently syncing", now);
+        playlist.SyncLeaseExpiresAt = now.AddMinutes(5);
+        playlist.SyncLeaseId = Guid.NewGuid();
+        var entry = MakeEntry(playlist, null, null, 0, "cantaro", now);
+        db.AddRange(owner, playlist, entry);
+        await db.SaveChangesAsync();
+
+        using var store = new UserStore<User, IdentityRole<int>, ApplicationDbContext, int>(db);
+        using var manager = new UserManager<User>(store, Options.Create(new IdentityOptions()), new PasswordHasher<User>(),
+            [], [], new UpperInvariantLookupNormalizer(), new IdentityErrorDescriber(), null!, NullLogger<UserManager<User>>.Instance);
+        var controller = new MusicLibraryController(new MusicLibraryQueryService(db), manager)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, owner.Id.ToString())], "test"))
+                }
+            }
+        };
+        Assert.IsType<ConflictObjectResult>(await controller.RemoveEntry(playlist.Id, entry.Id, default));
+        Assert.True(await db.PlaylistEntries.AnyAsync(item => item.Id == entry.Id));
     }
 
     [Fact]
@@ -1329,7 +1549,7 @@ public class MusicLibraryQueryServiceTests
                 Assert.True(await service.RemoveCanonicalSongFromPlaylistAsync(trackId, importedPlaylist.Id, requester.Id, default, ownEntry.Id));
         }
         db.ChangeTracker.Clear();
-        var expectedArtwork = phase == "owned" ? ownedArtwork : null;
+        var expectedArtwork = phase is "owned" or "removed" ? ownedArtwork : null;
         var detail = Assert.IsType<MusicLibrarySongDto>(await service.GetCanonicalSongAsync(trackId, requester.Id, default));
         Assert.Equal(expectedArtwork, detail.ThumbnailUrl);
         Assert.Equal("Song", detail.Title);

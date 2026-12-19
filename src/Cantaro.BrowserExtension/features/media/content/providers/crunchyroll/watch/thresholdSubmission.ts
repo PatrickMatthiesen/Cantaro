@@ -1,4 +1,4 @@
-export type ThresholdSubmissionDecision = 'submit' | 'paused' | 'stale';
+type ThresholdSubmissionDecision = 'submit' | 'paused' | 'stale';
 
 export async function decideThresholdSubmission(
   isTrackingPaused: () => Promise<boolean>,

@@ -35,10 +35,11 @@ function ConfiguredMusicPage({ musicLyricsAllowed }: { musicLyricsAllowed: boole
         key={page.selectedSong.id}
         song={page.selectedSong}
         librarySongs={page.library.songs}
-        onSelectSong={(song) => page.setRoute({ kind: 'song', songId: song.id })}
+        onSelectSong={page.openSong}
         onUpdateSong={page.updateSong}
+        onRefreshLibrary={page.refreshLibrary}
         playlists={page.library.playlists}
-        onBack={() => page.setRoute({ kind: 'home' })}
+        onBack={page.closeSong}
       />
     );
   }
@@ -58,7 +59,7 @@ function ConfiguredMusicPage({ musicLyricsAllowed }: { musicLyricsAllowed: boole
       <MusicResults
         songs={page.results}
         hasLibrarySongs={page.library.songs.length > 0}
-        onSelect={(song) => page.setRoute({ kind: 'song', songId: song.id })}
+        onSelect={page.openSong}
       />
     </section>
   );

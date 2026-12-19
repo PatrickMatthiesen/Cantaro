@@ -23,7 +23,9 @@ internal static class PlaylistDestinationIdentityResolver
         string service,
         PlaylistEntry entry,
         Func<ObservationInput, CancellationToken, Task<IReadOnlyList<TrackMatchSearchCandidate>>> searchAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSearch = true,
+        Func<string, bool>? canSelect = null)
     {
         var identity = await dbContext.PlaylistEntries.AsNoTracking()
             .Where(item => item.Id == entry.Id && item.Playlist!.UserId == account.UserId)
@@ -35,7 +37,7 @@ internal static class PlaylistDestinationIdentityResolver
         try
         {
             return await ResolveStoredAsync(dbContext, options, materializeObservationAsync,
-                reconcileObservationAsync, account, service, entry, searchAsync, cancellationToken);
+                reconcileObservationAsync, account, service, entry, searchAsync, cancellationToken, allowSearch, canSelect);
         }
         finally { gate.Release(); }
     }
@@ -49,7 +51,7 @@ internal static class PlaylistDestinationIdentityResolver
         string service,
         PlaylistEntry entry,
         Func<ObservationInput, CancellationToken, Task<IReadOnlyList<TrackMatchSearchCandidate>>> searchAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool allowSearch, Func<string, bool>? canSelect)
     {
         var stored = await dbContext.PlaylistEntries.AsNoTracking()
             .Include(item => item.Playlist)
@@ -63,48 +65,79 @@ internal static class PlaylistDestinationIdentityResolver
             return null;
 
         var exactObservation = stored.TrackObservation;
-        if (exactObservation is not null && exactObservation.OwnerUserId != account.UserId) return null;
+        if (exactObservation is not null && (exactObservation.OwnerUserId != account.UserId
+            || exactObservation.MatchStatus == TrackMatchingStatuses.NotMusic)) return null;
+        var associations = new ProviderRecordingAssociations(dbContext, options);
         var ownedInput = ObservationInput.Read(exactObservation, account.UserId, DateTimeOffset.UtcNow);
         var track = stored.Track;
         var trackId = track?.Id;
+        var canReuseObservation = exactObservation?.TrackId is not null
+            && await associations.CanReuseObservationResultAsync(exactObservation, account.UserId, cancellationToken);
+        if (exactObservation is { TrackId: not null } && !canReuseObservation
+            && !ObservationInput.HasReviewedResult(exactObservation)
+            && !ProviderRecordingAssociations.IsLegacyPrivateResult(exactObservation))
+        {
+            var observation = await dbContext.TrackObservations.SingleAsync(item => item.Id == exactObservation.Id, cancellationToken);
+            if (observation.TrackId == exactObservation.TrackId && observation.MatchStatus == TrackMatchingStatuses.Matched
+                && !ObservationInput.HasReviewedResult(observation))
+            {
+                ProviderRecordingAssociations.InvalidateResult(observation);
+                await new PlaylistCanonicalReconciliationService(dbContext).ReconcileObservationAsync(observation.Id, null, cancellationToken);
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await new TrackMatchQueue(dbContext, TimeProvider.System).EnqueueAsync(observation.Id, cancellationToken);
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+            return null;
+        }
 
-        // A source item can already have been identified by another playlist or user,
-        // even if this playlist entry has not yet been reconciled.
+        TrackIdentityMatch? local = null;
         if (track is null && exactObservation is not null && ownedInput is not null)
         {
-            var parsed = TrackObservationParser.Parse(ownedInput!);
-            var sourceMetadata = ownedInput!.Metadata;
-            var local = await new TrackIdentityResolver(dbContext, Options.Create(options)).ResolveExistingAsync(
-                new TrackIdentityQuery(exactObservation.SourceType, exactObservation.ExternalId,
-                    ownedInput!.Title, ownedInput.Artist, ownedInput.DurationSeconds,
-                    Isrc: sourceMetadata?.Isrc, ArtistCredits: parsed.ArtistCredits, RawMetadata: JsonSerializer.Serialize(ownedInput.Metadata),
-                    OwnerUserId: account.UserId),
-                cancellationToken);
-            track = local?.Track;
+            if (canReuseObservation) track = exactObservation.Track;
+            else
+            {
+                var parsed = TrackObservationParser.Parse(ownedInput);
+                local = await new TrackIdentityResolver(dbContext, Options.Create(options)).ResolveExistingAsync(
+                    new TrackIdentityQuery(exactObservation.SourceType, exactObservation.ExternalId,
+                        ownedInput.Title, ownedInput.Artist, ownedInput.DurationSeconds,
+                        Isrc: ownedInput.Metadata.Isrc, MusicBrainzRecordingId: ownedInput.Metadata.MbidRecording,
+                        ArtistCredits: parsed.ArtistCredits, RawMetadata: JsonSerializer.Serialize(ownedInput.Metadata),
+                        OwnerUserId: account.UserId, ExcludedObservationId: exactObservation.Id),
+                    cancellationToken);
+                track = local?.Track;
+            }
             trackId = track?.Id;
         }
         if (trackId is not null && exactObservation is not null
             && stored.TrackId is null)
         {
-            var sourceMapping = await dbContext.ProviderCatalogItems.SingleOrDefaultAsync(source =>
+            var sourceMapping = await dbContext.ProviderCatalogItems.AsNoTracking().SingleOrDefaultAsync(source =>
                 source.SourceType == exactObservation.SourceType && source.ExternalId == exactObservation.ExternalId,
                 cancellationToken);
-            if (sourceMapping is not null && ProviderCatalogPolicy.IsVerified(sourceMapping, DateTimeOffset.UtcNow)
-                && sourceMapping.TrackId != trackId) return null;
+            if (sourceMapping is { AssociationState: RecordingAssociationState.Conflicted }
+                || ProviderCatalogPolicy.IsVerified(sourceMapping, DateTimeOffset.UtcNow)
+                    && sourceMapping!.TrackId != trackId) return null;
             var observation = await dbContext.TrackObservations.SingleAsync(item => item.Id == exactObservation.Id, cancellationToken);
+            if (observation.MatchStatus == TrackMatchingStatuses.NotMusic
+                || (observation.TrackId is not null && observation.TrackId != trackId)) return null;
             observation.TrackId = trackId;
             observation.MatchStatus = TrackMatchingStatuses.Matched;
             observation.UpdatedAt = DateTimeOffset.UtcNow;
+            if (local is not null && !ObservationInput.HasReviewedResult(observation))
+                ObservationInput.RecordMatch(observation, local.Provenance(local.Kind == TrackIdentityMatchKind.ExactSource
+                    ? ObservationMatchKind.ExactProvider : ObservationMatchKind.LocalMetadata));
             await reconcileObservationAsync(observation.Id, trackId.Value, cancellationToken);
             await dbContext.SaveChangesAsync(cancellationToken);
             stored.TrackId = trackId;
             stored.Track = track;
             exactObservation.TrackId = trackId;
+            exactObservation.MatchStatus = observation.MatchStatus;
+            exactObservation.MatchProvenanceJson = observation.MatchProvenanceJson;
         }
         var authorizedId = await PlaylistDestinationIdentityEvidence.FindAsync(
             dbContext, account, service, stored, cancellationToken);
-        if (authorizedId is not null) return authorizedId;
-        if (trackId is null && exactObservation is null) return null;
+        if (authorizedId is not null && canSelect?.Invoke(authorizedId) != false) return authorizedId;
+        if (!allowSearch || trackId is null && exactObservation is null) return null;
 
         var now = DateTimeOffset.UtcNow;
         var publicFacts = ProviderCatalogPolicy.SharedFacts(track, now);
@@ -118,71 +151,102 @@ internal static class PlaylistDestinationIdentityResolver
                 .OrderBy(item => item.Id)
                 .Include(item => item.TrackObservation).ThenInclude(input => input!.ProviderCatalogItem)
                 .Select(item => item.TrackObservation);
-            await foreach (var supporting in supportingInputs.AsAsyncEnumerable().WithCancellation(cancellationToken))
+            foreach (var supporting in await supportingInputs.ToListAsync(cancellationToken))
             {
                 var input = ObservationInput.Read(supporting, account.UserId, now);
                 if (string.IsNullOrWhiteSpace(input?.Title) || string.IsNullOrWhiteSpace(input.Artist)) continue;
-                ownedInput = input;
-                break;
+                if (await associations.CanReuseObservationResultAsync(supporting!, account.UserId, cancellationToken))
+                {
+                    ownedInput = input;
+                    break;
+                }
             }
         }
         if (publicFacts is null && ownedInput is null && trackId is { } originalId)
             ownedInput = (await OwnedCandidateAnchorInput.LoadAsync(dbContext, account.UserId, [originalId], cancellationToken))
                 .GetValueOrDefault(originalId);
+        if (publicFacts is null && ownedInput is null && trackId is { } detachedId)
+            ownedInput = (await OwnedDetachedTrackInput.LoadAsync(dbContext, account.UserId, detachedId, now, cancellationToken))
+                .FirstOrDefault(input => !string.IsNullOrWhiteSpace(input.Title) && !string.IsNullOrWhiteSpace(input.Artist));
         var title = publicFacts?.Title ?? (ownedInput?.Title);
         var artist = publicFacts?.Artist ?? (ownedInput?.Artist);
         if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist))
             return null;
 
         var evidence = ownedInput ?? ObservationInput.FromFacts("cantaro", trackId!.Value.ToString(), publicFacts!);
+        string? borrowedIsrc = null;
+        if (service == "spotify" && ownedInput is not null && track is not null
+            && (exactObservation?.TrackId is null || exactObservation.TrackId == track.Id))
+        {
+            var isrcs = VerifiedIsrcs(track.ProviderItems, now);
+            var ownedIsrc = TrackIdentityResolver.NormalizeIsrc(ownedInput.Metadata.Isrc);
+            if (isrcs.Length > 1 || isrcs.Length == 1 && ownedIsrc is not null && ownedIsrc != isrcs[0])
+                return null;
+            if (ownedIsrc is null && isrcs.Length == 1)
+            {
+                borrowedIsrc = isrcs[0];
+                // ObservationInput owns its operation metadata. This does not update the stored observation.
+                evidence.Metadata.Isrc = borrowedIsrc;
+            }
+        }
         var candidates = await searchAsync(evidence, cancellationToken);
         var assessment = Assess(evidence,
             candidates.Where(candidate => candidate.CandidateSource == service).ToArray(), options);
-        if (assessment.Accepted is not { } top) return null;
+        // Check the winner before it can create a recording association. Keep all
+        // candidates in the assessment so a collision cannot make a weaker match win.
+        if (assessment.Accepted is not { } top || canSelect?.Invoke(top.Candidate.ExternalId) == false) return null;
+        if (top.Candidate.ProviderCatalogItemId is not null
+            && await associations.LoadCandidateAsync(top.Candidate, cancellationToken) is null) return null;
 
-        var existing = await dbContext.ProviderCatalogItems.SingleOrDefaultAsync(
-            source => source.SourceType == service && source.ExternalId == top.Candidate.ExternalId,
-            cancellationToken);
-        if (existing is not null && !ProviderCatalogPolicy.IsVerified(existing, DateTimeOffset.UtcNow)) existing = null;
-        if (existing is not null && trackId is not null && existing.TrackId != trackId)
+        var destination = dbContext.ProviderCatalogItems.Where(source =>
+            source.SourceType == service && source.ExternalId == top.Candidate.ExternalId);
+        // Keep EF relationship fixup for a canonical track materialized by local reconciliation.
+        // The separate, untracked restriction check below determines export eligibility.
+        var existing = await (trackId is null ? destination.AsNoTracking() : destination).SingleOrDefaultAsync(cancellationToken);
+        var restrictions = await PlaylistDestinationIdentityEvidence.LoadRestrictionsAsync(dbContext, account.UserId,
+            service, [top.Candidate.ExternalId], DateTimeOffset.UtcNow, cancellationToken);
+        // An unresolved observation can use a verified mapping during materialization.
+        var expectedTrackId = trackId ?? restrictions.GetValueOrDefault(top.Candidate.ExternalId);
+        if (PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, top.Candidate.ExternalId, expectedTrackId))
             return null;
 
-        // Only the copied pre-search evidence can authorize artist enrichment.
-        // The fresh mapping lookup above still rejects conflicting ownership.
-        var materializingObservation = trackId is null;
-        if (materializingObservation)
+        if (borrowedIsrc is not null)
         {
-            if (exactObservation is null) return null;
-            if (existing is not null)
-            {
-                var trackedObservation = await dbContext.TrackObservations.SingleAsync(
-                    observation => observation.Id == exactObservation.Id, cancellationToken);
-                trackedObservation.TrackId = existing.TrackId;
-                trackedObservation.MatchStatus = TrackMatchingStatuses.Matched;
-                trackedObservation.UpdatedAt = DateTimeOffset.UtcNow;
-                await reconcileObservationAsync(trackedObservation.Id,
-                    existing.TrackId!.Value, cancellationToken);
-                trackId = existing.TrackId;
-            }
-            else
-            {
-                trackId = await materializeObservationAsync(exactObservation.Id, top.Candidate, cancellationToken);
-                // Materialization saves all accepted identities together. Re-read after it
-                // rather than inserting a duplicate mapping with the same provider key.
-                existing = await dbContext.ProviderCatalogItems.SingleOrDefaultAsync(
-                    source => source.SourceType == service && source.ExternalId == top.Candidate.ExternalId,
-                    cancellationToken);
-                if (!ProviderCatalogPolicy.IsVerified(existing, DateTimeOffset.UtcNow)) existing = null;
-            }
+            var current = DateTimeOffset.UtcNow;
+            var sources = await ProviderCatalogPolicy.CurrentSources(dbContext.ProviderCatalogItems.AsNoTracking(), current)
+                .Where(source => source.TrackId == trackId).ToListAsync(cancellationToken);
+            var isrcs = VerifiedIsrcs(sources, current);
+            if (isrcs.Length != 1 || isrcs[0] != borrowedIsrc) return null;
         }
 
-        var resolvedTrackId = trackId ?? throw new InvalidOperationException("Matching did not create a canonical track.");
-        if (existing is not null && existing.TrackId != resolvedTrackId) return null;
+        if (trackId is null)
+        {
+            if (exactObservation is null) return null;
+            var selected = top.Candidate;
+            var current = DateTimeOffset.UtcNow;
+            if (selected.ProviderCatalogItemId is null && ProviderCatalogPolicy.IsVerified(existing, current)
+                && ProviderCatalogPolicy.ReadFacts(existing, current) is { } facts)
+            {
+                selected = ProviderCatalogPolicy.Candidate(existing!, facts);
+                if (!associations.Matches(evidence, selected)) return null;
+            }
+            trackId = await materializeObservationAsync(exactObservation.Id, selected, cancellationToken);
+            restrictions = await PlaylistDestinationIdentityEvidence.LoadRestrictionsAsync(dbContext, account.UserId,
+                service, [top.Candidate.ExternalId], DateTimeOffset.UtcNow, cancellationToken);
+            if (PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, top.Candidate.ExternalId, trackId))
+                return null;
+        }
+
         // Search selections and manual destination choices stay scoped to this
         // playlist. They never create a reusable provider-to-recording assertion.
         await dbContext.SaveChangesAsync(cancellationToken);
         return top.Candidate.ExternalId;
     }
+
+    private static string[] VerifiedIsrcs(IEnumerable<ProviderCatalogItem> sources, DateTimeOffset now)
+        => sources.Where(source => ProviderCatalogPolicy.IsVerified(source, now))
+            .Select(source => TrackIdentityResolver.NormalizeIsrc(ProviderCatalogPolicy.ReadFacts(source, now)?.Isrc))
+            .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
 
     internal static PlaylistDestinationMatchAssessment Assess(
         ObservationInput evidence, IReadOnlyList<TrackMatchSearchCandidate> candidates, TrackMatchingOptions options)

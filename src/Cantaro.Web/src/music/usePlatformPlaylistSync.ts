@@ -80,6 +80,7 @@ interface PollingContext {
   failuresRef: RefObject<Map<string, number>>;
   inFlightRef: RefObject<Set<string>>;
   stoppedRef: RefObject<Set<string>>;
+  stopPolling: (jobId: string) => void;
   setJobs: JobSetter;
   setErrors: ErrorSetter;
   reload: () => Promise<void>;
@@ -108,7 +109,7 @@ function recordPollFailure(context: PollingContext, playlistId: string, jobId: s
   const failures = (context.failuresRef.current.get(jobId) ?? 0) + 1;
   context.failuresRef.current.set(jobId, failures);
   if (failures >= maxConsecutivePollErrors) {
-    context.stoppedRef.current.add(jobId);
+    context.stopPolling(jobId);
     setPlaylistError(context.setErrors, playlistId, errorText(error, 'Could not check sync progress.'));
   }
 }
@@ -118,7 +119,7 @@ async function pollJob(context: PollingContext, playlistId: string, job: MusicSy
   const attempts = (context.attemptsRef.current.get(job.id) ?? 0) + 1;
   context.attemptsRef.current.set(job.id, attempts);
   if (attempts > maxPolls) {
-    context.stoppedRef.current.add(job.id);
+    context.stopPolling(job.id);
     setPlaylistError(context.setErrors, playlistId, 'Sync is still running. Check Recent sync activity for updates.');
     return;
   }
@@ -132,28 +133,43 @@ async function pollJob(context: PollingContext, playlistId: string, job: MusicSy
   }
 }
 
-function useJobPolling(jobsRef: RefObject<JobMap>, setJobs: JobSetter, setErrors: ErrorSetter, reload: () => Promise<void>) {
+function useJobPolling(
+  jobs: JobMap,
+  jobsRef: RefObject<JobMap>,
+  setJobs: JobSetter,
+  setErrors: ErrorSetter,
+  reload: () => Promise<void>,
+) {
   const attemptsRef = useRef(new Map<string, number>());
   const failuresRef = useRef(new Map<string, number>());
   const inFlightRef = useRef(new Set<string>());
   const stoppedRef = useRef(new Set<string>());
+  const [stoppedJobs, setStoppedJobs] = useState<Set<string>>(() => new Set());
+  const hasPollableJob = Array.from(jobs.values()).some((job) => isActive(job) && !stoppedJobs.has(job.id));
 
   useEffect(() => {
+    if (!hasPollableJob) return;
     let active = true;
     const context: PollingContext = {
       jobsRef, attemptsRef, failuresRef, inFlightRef, stoppedRef, setJobs, setErrors, reload,
       isMounted: () => active,
+      stopPolling: (jobId) => {
+        stoppedRef.current.add(jobId);
+        setStoppedJobs(new Set(stoppedRef.current));
+      },
     };
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       for (const [playlistId, job] of jobsRef.current.entries()) {
         void pollJob(context, playlistId, job);
       }
     }, pollIntervalMs);
     return () => { active = false; window.clearInterval(timer); };
-  }, [jobsRef, reload, setErrors, setJobs]);
+  }, [hasPollableJob, jobsRef, reload, setErrors, setJobs]);
 
   return useCallback(() => {
     stoppedRef.current.clear();
+    setStoppedJobs(new Set());
     attemptsRef.current.clear();
     failuresRef.current.clear();
   }, []);
@@ -172,7 +188,7 @@ export function usePlatformPlaylistSync(service: SyncService) {
   const [submitting, setSubmitting] = useState<Set<string>>(() => new Set());
   const submittingRef = useRef<Set<string>>(new Set());
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const resumePolling = useJobPolling(jobsRef, setJobs, setErrors, reloadStatus);
+  const resumePolling = useJobPolling(jobs, jobsRef, setJobs, setErrors, reloadStatus);
   const mappings = useMemo(() => syncMappings(status, service), [status, service]);
   const pending = useMemo(() => pendingPlaylistIds(submitting, jobs), [submitting, jobs]);
 

@@ -28,12 +28,13 @@ public class TrackMatchScorerTests
             DurationSeconds = 205
         };
 
-        var result = TrackMatchScorer.Score(observation, candidate, new TrackMatchingOptions());
+        var options = new TrackMatchingOptions();
+        var result = TrackMatchScorer.Score(observation, candidate, options);
 
-        Assert.DoesNotContain("live", result.ObservationMetadata.VersionMarkers);
-        Assert.DoesNotContain("live", result.CandidateMetadata.VersionMarkers);
+        Assert.Equal(["version:jon bellion"], result.ObservationMetadata.VersionMarkers);
+        Assert.Equal(["version:jon bellion"], result.CandidateMetadata.VersionMarkers);
         Assert.True(result.HasCompatibleSemantics);
-        Assert.Equal(0m, result.SemanticAdjustment);
+        Assert.Equal(options.VersionMarkerMatchBonus, result.SemanticAdjustment);
     }
 
     [Fact]
@@ -220,6 +221,62 @@ public class TrackMatchScorerTests
             Isrc = "USABC2400001", DurationSeconds = 191
         };
         Assert.False(TrackMatchScorer.Score(observation, candidate, new TrackMatchingOptions()).IsAutoMatchEligible);
+    }
+
+    [Theory]
+    [InlineData("Out of My Mind [Last Heroes Remix]", "Out of My Mind (Different Artist Remix)", false)]
+    [InlineData("Out of My Mind [Last Heroes Remix]", "Out of My Mind - Different Artist Remix", false)]
+    [InlineData("Out of My Mind [Last Heroes Remix]", "Out of My Mind (Remix)", false)]
+    [InlineData("Out of My Mind (Remix)", "Out of My Mind - Last Heroes Remix", false)]
+    [InlineData("Out of My Mind [Last Heroes Remix]", "Out of My Mind (Last Heroes Remix)", true)]
+    [InlineData("Out of My Mind [Last Heroes Remix]", "Out of My Mind - Last Heroes Remix", true)]
+    [InlineData("Out of My Mind - Last Heroes Remix", "Out of My Mind (Last Heroes Remix)", true)]
+    [InlineData("Artist - Out of My Mind - Last Heroes Remix", "Out of My Mind (Last Heroes Remix)", true)]
+    [InlineData("Out of My Mind [Remix]", "Out of My Mind (Remix)", true)]
+    [InlineData("Out of My Mind [Club Remix]", "Out of My Mind (Remix)", true)]
+    [InlineData("Artist - Mortals Funk Remix", "Mortals Funk Remix", true)]
+    public void Score_RequiresCompatibleNamedRemixes(string observationTitle, string candidateTitle, bool expected)
+    {
+        var observation = new ObservationInput
+        {
+            SourceType = "youtube", ExternalId = "video", Title = observationTitle,
+            Artist = "Artist", DurationSeconds = 200
+        };
+        var candidate = new TrackMatchSearchCandidate
+        {
+            CandidateSource = "spotify", ExternalId = "track", Title = candidateTitle,
+            Artist = "Artist", ArtistCredits = ["Artist"], DurationSeconds = 200
+        };
+
+        var options = new TrackMatchingOptions();
+        var result = TrackMatchScorer.Score(observation, candidate, options);
+
+        Assert.Equal(expected, result.HasCompatibleSemantics);
+        Assert.Equal(expected, result.IsAutoMatchEligible);
+        Assert.Equal(expected ? options.VersionMarkerMatchBonus : options.VersionMismatchPenalty, result.SemanticAdjustment);
+        if (expected) Assert.True(result.Score >= options.AutoMatchThreshold);
+    }
+
+    [Fact]
+    public void Score_KeepsNamedRemixerAndFeaturedArtistFromTheOriginalTitle()
+    {
+        var observation = new ObservationInput
+        {
+            SourceType = "youtube", ExternalId = "video", Title = "Out of My Mind",
+            Artist = "Gryffin", DurationSeconds = 200,
+            Metadata = new TrackObservationMetadata { OriginalTitle = "Out of My Mind [Last Heroes Remix] (ft. ZOHARA)" }
+        };
+        var candidate = new TrackMatchSearchCandidate
+        {
+            CandidateSource = "spotify", ExternalId = "track", Title = "Out of My Mind - Last Heroes Remix",
+            Artist = "Gryffin, ZOHARA", ArtistCredits = ["Gryffin", "ZOHARA"], DurationSeconds = 200
+        };
+
+        var result = TrackMatchScorer.Score(observation, candidate, new TrackMatchingOptions());
+
+        Assert.Equal(["remix", "remix:last heroes"], result.ObservationMetadata.VersionMarkers);
+        Assert.Equal(["gryffin", "zohara"], result.ObservationMetadata.ArtistCredits);
+        Assert.True(result.IsAutoMatchEligible);
     }
 
     [Theory]

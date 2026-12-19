@@ -14,13 +14,12 @@ public sealed class LyricsController(LyricsService lyricsService, UserManager<Us
     [HttpGet("{songId}/lyrics")]
     public async Task<ActionResult<LyricsResult>> GetLyrics(string songId, CancellationToken cancellationToken)
     {
-        var user = await userManager.GetUserAsync(User);
-        if (user is null)
+        if (!int.TryParse(userManager.GetUserId(User), out var userId))
         {
             return Unauthorized();
         }
 
-        var result = await lyricsService.GetLyricsAsync(user.Id, songId, cancellationToken);
+        var result = await lyricsService.GetLyricsAsync(userId, songId, cancellationToken);
         return result is null ? NotFound() : Ok(result);
     }
 }

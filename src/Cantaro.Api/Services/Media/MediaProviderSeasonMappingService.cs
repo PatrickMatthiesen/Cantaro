@@ -47,7 +47,7 @@ public sealed class MediaProviderSeasonMappingService(
         WithWriteAsync(dbContext, write, cancellationToken);
 
     internal static Task<T> WithWriteAsync<T>(
-        ApplicationDbContext db, Func<Task<T>> write, CancellationToken cancellationToken)
+        ApplicationDbContext db, Func<Task<T>> write, CancellationToken cancellationToken, bool readOnlyMapping = false)
     {
         if (db.Database.CurrentTransaction is not null || !db.Database.IsRelational())
         {
@@ -61,7 +61,8 @@ public sealed class MediaProviderSeasonMappingService(
             if (db.Database.IsNpgsql())
             {
                 await db.Database.ExecuteSqlRawAsync(
-                    "SELECT pg_advisory_xact_lock(2174315046981611)", cancellationToken);
+                    readOnlyMapping ? "SELECT pg_advisory_xact_lock_shared(2174315046981611)"
+                        : "SELECT pg_advisory_xact_lock(2174315046981611)", cancellationToken);
             }
 
             var result = await write();

@@ -435,9 +435,7 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
   const closeDrawer = () => {
     if (!open) return;
     open = false;
-    drag = null;
-    move = null;
-    header.style.cursor = '';
+    onPointerUp();
     ++activeRequest;
     render();
     launcher.focus();
@@ -448,16 +446,33 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
       closeDrawer();
     }
   };
+  let pointerListenersAttached = false;
+  const attachPointerListeners = () => {
+    if (pointerListenersAttached) return;
+    pointerListenersAttached = true;
+    doc.defaultView?.addEventListener('pointermove', onPointerMove);
+    doc.defaultView?.addEventListener('pointerup', onPointerUp);
+    doc.defaultView?.addEventListener('pointercancel', onPointerUp);
+  };
+  const detachPointerListeners = () => {
+    if (!pointerListenersAttached) return;
+    pointerListenersAttached = false;
+    doc.defaultView?.removeEventListener('pointermove', onPointerMove);
+    doc.defaultView?.removeEventListener('pointerup', onPointerUp);
+    doc.defaultView?.removeEventListener('pointercancel', onPointerUp);
+  };
   const changeSize = (widthDelta: number, heightDelta = widthDelta) => setSize(panelWidth + widthDelta, panelHeight + heightDelta);
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return;
     drag = { x: event.clientX, y: event.clientY, width: panelWidth, height: panelHeight };
+    attachPointerListeners();
     event.preventDefault();
   };
   const onMoveStart = (event: PointerEvent) => {
     if (event.button !== 0 || (event.target as Element).closest('button')) return;
     move = { x: event.clientX, y: event.clientY, right, bottom };
     header.style.cursor = 'grabbing';
+    attachPointerListeners();
     event.preventDefault();
   };
   const onMoveKey = (event: KeyboardEvent) => {
@@ -481,7 +496,12 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
     const start = drag;
     setSize(start.width + start.x - x, start.height + start.y - y);
   };
-  const onPointerUp = () => { drag = null; move = null; header.style.cursor = ''; };
+  const onPointerUp = () => {
+    drag = null;
+    move = null;
+    header.style.cursor = '';
+    detachPointerListeners();
+  };
   const onResizeKey = (event: KeyboardEvent) => {
     const amount = event.shiftKey ? 80 : 32;
     const increments: Record<string, [number, number]> = {
@@ -505,9 +525,6 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
   heading.addEventListener('keydown', onMoveKey);
   resize.addEventListener('pointerdown', onPointerDown);
   resize.addEventListener('keydown', onResizeKey);
-  doc.defaultView?.addEventListener('pointermove', onPointerMove);
-  doc.defaultView?.addEventListener('pointerup', onPointerUp);
-  doc.defaultView?.addEventListener('pointercancel', onPointerUp);
   doc.defaultView?.addEventListener('resize', onViewportResize);
   doc.addEventListener('fullscreenchange', syncFullscreen);
   smaller.addEventListener('click', () => changeSize(-40));
@@ -544,9 +561,7 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
       heading.removeEventListener('keydown', onMoveKey);
       resize.removeEventListener('pointerdown', onPointerDown);
       resize.removeEventListener('keydown', onResizeKey);
-      doc.defaultView?.removeEventListener('pointermove', onPointerMove);
-      doc.defaultView?.removeEventListener('pointerup', onPointerUp);
-      doc.defaultView?.removeEventListener('pointercancel', onPointerUp);
+      onPointerUp();
       doc.defaultView?.removeEventListener('resize', onViewportResize);
       doc.removeEventListener('fullscreenchange', syncFullscreen);
       host.remove();

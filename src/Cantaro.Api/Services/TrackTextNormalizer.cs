@@ -81,6 +81,43 @@ public static partial class TrackTextNormalizer
         return AreNormalizedTitlesEquivalent(normalizedLeft, normalizedRight);
     }
 
+    internal static bool AreEquivalentProviderTitleFormats(string left, string right)
+    {
+        // Keep the entire parsed title, including bracketed text, for these comparisons.
+        left = WhitespaceRegex().Replace(left, " ").Trim();
+        right = WhitespaceRegex().Replace(right, " ").Trim();
+        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return string.Equals(
+                InternalAmpersandRegex().Replace(left, "and"),
+                InternalAmpersandRegex().Replace(right, "and"),
+                StringComparison.OrdinalIgnoreCase)
+            || HasEquivalentSoundtrackCredit(left, right)
+            || HasEquivalentSoundtrackCredit(right, left);
+    }
+
+    private static bool HasEquivalentSoundtrackCredit(string parenthesizedTitle, string dashTitle)
+    {
+        var credit = ParenthesizedSoundtrackCreditRegex().Match(parenthesizedTitle);
+        if (!credit.Success || credit.Index == 0)
+        {
+            return false;
+        }
+
+        var title = parenthesizedTitle[..credit.Index].TrimEnd();
+        if (!dashTitle.StartsWith(title, StringComparison.OrdinalIgnoreCase)
+            || dashTitle.Length <= title.Length + 3)
+        {
+            return false;
+        }
+
+        return dashTitle.AsSpan(title.Length, 3) is " - " or " \u2013 " or " \u2014 "
+            && dashTitle.AsSpan(title.Length + 3).Equals(credit.Groups["credit"].ValueSpan.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool AreNormalizedTitlesEquivalent(string normalizedLeft, string normalizedRight)
     {
         if (string.IsNullOrEmpty(normalizedLeft) || string.IsNullOrEmpty(normalizedRight))
@@ -113,4 +150,10 @@ public static partial class TrackTextNormalizer
 
     [GeneratedRegex(@"\s+", RegexOptions.Compiled)]
     private static partial Regex WhitespaceRegex();
+
+    [GeneratedRegex(@"(?<=[\p{L}\p{M}\p{N}] )&(?= [\p{L}\p{N}])")]
+    private static partial Regex InternalAmpersandRegex();
+
+    [GeneratedRegex(@"\((?<credit>[^()]*\bfrom [^()]+)\)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ParenthesizedSoundtrackCreditRegex();
 }

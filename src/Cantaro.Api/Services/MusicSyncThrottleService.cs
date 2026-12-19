@@ -14,11 +14,15 @@ public sealed class MusicSyncThrottleService
     {
         public object SyncRoot { get; } = new();
         public List<UsageEvent> Events { get; } = [];
+        public bool Removed { get; set; }
     }
 
     private sealed record UsageEvent(DateTimeOffset OccurredAt, int SongsSynced);
 
     private readonly ConcurrentDictionary<string, Bucket> _usageByUserAndService = new();
+    private long _lastSweepTicksUtc;
+
+    internal int ActiveBucketCount => _usageByUserAndService.Count;
 
     public MusicSyncThrottleStatus GetStatus(int userId, string service, DateTimeOffset now)
     {
@@ -44,23 +48,87 @@ public sealed class MusicSyncThrottleService
         songsSynced = Math.Min(songsSynced, MaxSongsCountedPerSyncRun);
         if (songsSynced <= 0) return;
 
-        var bucket = _usageByUserAndService.GetOrAdd(BuildKey(userId, service), _ => new Bucket());
+        var key = BuildKey(userId, service);
         var cutoff = now.AddMinutes(-SyncWindowMinutes);
-        lock (bucket.SyncRoot)
+        while (true)
         {
-            bucket.Events.RemoveAll(item => item.OccurredAt < cutoff);
-            bucket.Events.Add(new UsageEvent(now, songsSynced));
+            var bucket = _usageByUserAndService.GetOrAdd(key, _ => new Bucket());
+            lock (bucket.SyncRoot)
+            {
+                if (bucket.Removed)
+                {
+                    continue;
+                }
+
+                bucket.Events.RemoveAll(item => item.OccurredAt < cutoff);
+                bucket.Events.Add(new UsageEvent(now, songsSynced));
+                break;
+            }
         }
+
+        SweepExpiredBucketsIfDue(now, cutoff);
     }
 
     private int GetSongsSyncedInWindow(int userId, string service, DateTimeOffset now)
     {
-        var bucket = _usageByUserAndService.GetOrAdd(BuildKey(userId, service), _ => new Bucket());
+        var key = BuildKey(userId, service);
+        if (!_usageByUserAndService.TryGetValue(key, out var bucket))
+        {
+            return 0;
+        }
+
         var cutoff = now.AddMinutes(-SyncWindowMinutes);
         lock (bucket.SyncRoot)
         {
+            if (bucket.Removed)
+            {
+                return 0;
+            }
+
             bucket.Events.RemoveAll(item => item.OccurredAt < cutoff);
+            if (bucket.Events.Count == 0)
+            {
+                bucket.Removed = true;
+                _usageByUserAndService.TryRemove(new KeyValuePair<string, Bucket>(key, bucket));
+                return 0;
+            }
+
             return bucket.Events.Sum(item => item.SongsSynced);
+        }
+    }
+
+    private void SweepExpiredBucketsIfDue(DateTimeOffset now, DateTimeOffset cutoff)
+    {
+        var nowTicks = now.UtcTicks;
+        var lastSweep = Interlocked.Read(ref _lastSweepTicksUtc);
+        var sweepIntervalTicks = TimeSpan.FromMinutes(SyncWindowMinutes).Ticks;
+        if (lastSweep != 0 && nowTicks - lastSweep < sweepIntervalTicks)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastSweepTicksUtc, nowTicks, lastSweep) != lastSweep)
+        {
+            return;
+        }
+
+        foreach (var entry in _usageByUserAndService)
+        {
+            var bucket = entry.Value;
+            lock (bucket.SyncRoot)
+            {
+                if (bucket.Removed)
+                {
+                    continue;
+                }
+
+                bucket.Events.RemoveAll(item => item.OccurredAt < cutoff);
+                if (bucket.Events.Count == 0)
+                {
+                    bucket.Removed = true;
+                    _usageByUserAndService.TryRemove(entry);
+                }
+            }
         }
     }
 

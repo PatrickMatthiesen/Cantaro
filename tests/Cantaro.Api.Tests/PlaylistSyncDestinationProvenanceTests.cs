@@ -332,7 +332,7 @@ public sealed class PlaylistSyncDestinationProvenanceTests
         public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId,
             CancellationToken cancellationToken) => Task.CompletedTask;
         public Task ReconcileAsync(PlatformAccountContext account, string playlistId,
-            IReadOnlyList<string> trackIds, CancellationToken cancellationToken)
+            IReadOnlyList<string> trackIds, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
         {
             Writes.Add(trackIds.ToArray());
             provider.RemoteIds = trackIds.ToList();

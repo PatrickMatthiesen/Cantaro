@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { providerAvailabilityKey } from '../components/media-entry-detail/providerAvailability';
 import { mediaApi } from '../services/mediaApi';
 import { mediaKindLabel } from '../services/mediaFormatting';
 import { subscribeToMediaProgressUpdates } from '../services/mediaProgressEvents';
+import { useProviderAvailability } from './media-entry-detail/useProviderAvailability';
 import { MediaEntryDetailPageView } from './media-entry-detail/MediaEntryDetailView';
 import {
   useContinueWatching,
   useEntryDetailState,
   useEpisodeCatalog,
   useFranchiseGraph,
-  useProviderAvailability,
   useProviderUnlinkAction,
   useScoreSaveAction,
   useStatusSaveAction,
@@ -43,7 +44,6 @@ export function MediaEntryDetailPage({
   onNavigateTitle,
   activeTab,
   onTabChange,
-  embedded = false,
   onHeadingChange,
 }: MediaEntryDetailPageProps) {
   const [localActiveTab, setLocalActiveTab] = useState<DetailTabId>('overview');
@@ -56,6 +56,7 @@ export function MediaEntryDetailPage({
     error,
     loadEntry,
     reloadEntry,
+    refreshViewerState,
     refreshTitleMetadata,
     progressEpisodes,
     setProgressEpisodes,
@@ -68,27 +69,38 @@ export function MediaEntryDetailPage({
   } = useEntryDetailState(mediaTitleId);
   const {
     availabilityByProviderLink,
+    isRefreshingSeasonCatalog,
     seasonCatalogHydrationRevision,
     reload: reloadProviderAvailability,
   } = useProviderAvailability(entry, refreshTitleMetadata);
-  const { state: episodeCatalog, reload: reloadEpisodes } = useEpisodeCatalog(entry);
+  const simklLinks = entry?.providerLinks.filter((link) => link.provider.toLowerCase() === 'simkl') ?? [];
+  const isHydratingCatalog = simklLinks.some((link) => {
+    if (link.lastVerifiedAt) return false;
+    const status = availabilityByProviderLink[providerAvailabilityKey(link.provider, link.externalId)]?.status;
+    return status === undefined || status === 'loading';
+  });
+  const { state: episodeCatalog, reload: reloadEpisodes } = useEpisodeCatalog(entry, !isHydratingCatalog);
+  const needsFranchiseGraph = resolvedActiveTab === 'overview' || resolvedActiveTab === 'franchise';
   const { state: loadedFranchiseGraph, reload: reloadFranchise } = useFranchiseGraph(
     entry,
     franchiseMediaTitleId,
+    needsFranchiseGraph,
   );
-  const franchiseGraph = loadedFranchiseGraph.status === 'loaded'
-    ? {
-      ...loadedFranchiseGraph,
-      value: {
-        ...loadedFranchiseGraph.value,
-        currentMediaTitleId: mediaTitleId,
-        nodes: loadedFranchiseGraph.value.nodes.map((node) => ({
-          ...node,
-          isCurrent: node.mediaTitleId === mediaTitleId,
-        })),
-      },
-    }
-    : loadedFranchiseGraph;
+  const franchiseGraph = useMemo(() => (
+    loadedFranchiseGraph.status === 'loaded'
+      ? {
+        ...loadedFranchiseGraph,
+        value: {
+          ...loadedFranchiseGraph.value,
+          currentMediaTitleId: mediaTitleId,
+          nodes: loadedFranchiseGraph.value.nodes.map((node) => ({
+            ...node,
+            isCurrent: node.mediaTitleId === mediaTitleId,
+          })),
+        },
+      }
+      : loadedFranchiseGraph
+  ), [loadedFranchiseGraph, mediaTitleId]);
   const continueWatching = useContinueWatching(entry, episodeCatalog);
   const { snackbar, showSnackbar } = useTimedSnackbar();
   useRemoteEntryRefresh(entry, reloadEntry, showSnackbar);
@@ -117,21 +129,25 @@ export function MediaEntryDetailPage({
   const [showLinkDialog, setShowLinkDialog] = useState(false);
   const [isAddingToLibrary, setIsAddingToLibrary] = useState(false);
 
+  const reloadEpisodesRef = useRef(reloadEpisodes);
+  useLayoutEffect(() => {
+    reloadEpisodesRef.current = reloadEpisodes;
+  }, [reloadEpisodes]);
+
   useEffect(() => subscribeToMediaProgressUpdates((notification) => {
-    if (notification.mediaTitleId && notification.mediaTitleId !== mediaTitleId) {
+    if (notification.mediaTitleId && notification.mediaTitleId.toLowerCase() !== mediaTitleId.toLowerCase()) {
       return;
     }
-    void Promise.all([
-      reloadEntry(),
-      Promise.resolve(reloadEpisodes()),
-      Promise.resolve(reloadProviderAvailability()),
-    ]);
-  }), [mediaTitleId, reloadEntry, reloadEpisodes, reloadProviderAvailability]);
+    void refreshViewerState().then((refreshed) => {
+      if (refreshed) reloadEpisodesRef.current();
+    }).catch(() => undefined);
+  }), [mediaTitleId, refreshViewerState]);
 
+  const handledHydrationRevision = useRef(seasonCatalogHydrationRevision);
   useEffect(() => {
-    if (seasonCatalogHydrationRevision > 0) {
-      reloadEpisodes();
-    }
+    if (handledHydrationRevision.current === seasonCatalogHydrationRevision) return;
+    handledHydrationRevision.current = seasonCatalogHydrationRevision;
+    reloadEpisodes();
   }, [reloadEpisodes, seasonCatalogHydrationRevision]);
 
   const handleAddToLibrary = async () => {
@@ -172,7 +188,6 @@ export function MediaEntryDetailPage({
       aioStreamsInstanceUrl={aioStreamsInstanceUrl}
       onNavigateBack={onNavigateBack}
       onNavigateTitle={onNavigateTitle}
-      embedded={embedded}
       entry={entry}
       isLoading={isLoading}
       error={error}
@@ -190,7 +205,9 @@ export function MediaEntryDetailPage({
       progressVolumes={progressVolumes}
       selectedStatus={selectedStatus}
       continueWatching={continueWatching}
-      episodeCatalog={episodeCatalog}
+      episodeCatalog={isRefreshingSeasonCatalog && episodeCatalog.status === 'loaded'
+        ? { ...episodeCatalog, refreshStatus: 'refreshing' }
+        : episodeCatalog}
       franchiseGraph={franchiseGraph}
       activeTab={resolvedActiveTab}
       onTabChange={handleTabChange}
@@ -205,7 +222,7 @@ export function MediaEntryDetailPage({
       onAddToLibrary={() => void handleAddToLibrary()}
       onUnlink={(providerId) => void handleUnlink(providerId)}
       onReloadEpisodes={() => {
-        reloadEpisodes();
+        if (simklLinks.length === 0) reloadEpisodes();
         reloadProviderAvailability();
       }}
       onReloadFranchise={reloadFranchise}

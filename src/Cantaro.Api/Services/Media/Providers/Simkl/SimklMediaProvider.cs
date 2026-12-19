@@ -14,9 +14,11 @@ public sealed class SimklMediaProvider(
     TokenEncryptionService encryption,
     SimklTokenRefreshGate refreshGate,
     SimklImportGate importGate,
-    IAniListAvailabilityEnricher aniListAvailabilityEnricher) : IMediaProvider
+    IAniListAvailabilityEnricher aniListAvailabilityEnricher,
+    SimklEpisodeCatalogCache? episodeCatalogCache = null) : IMediaProvider
 {
     private const string ProviderName = MediaObservationSiteIdentifiers.Simkl;
+    private const int MaxParallelEpisodeCatalogFetches = 4;
     private static readonly string[] LibraryCategories = ["shows", "movies", "anime"];
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     public string ProviderId => ProviderName;
@@ -220,9 +222,10 @@ public sealed class SimklMediaProvider(
             var query = CreateLibraryItemsQuery();
             query["date_from"] = cursor.All;
             using var page = await GetAuthenticatedAsync(expected.UserId, "/sync/all-items", query, cancellationToken, expected);
-            foreach (var item in SimklJson.MapLibraryItems(page.RootElement))
+            var deltaItems = SimklJson.MapLibraryItems(page.RootElement);
+            await ApplyEpisodeCatalogsAsync(expected, deltaItems, cancellationToken);
+            foreach (var item in deltaItems)
             {
-                await ApplyEpisodeCatalogAsync(expected.UserId, item, cancellationToken, expected);
                 items[item.ProviderMediaId] = item;
             }
             if (removed.Any(x => !string.Equals(x.Value, cursor.Removed.GetValueOrDefault(x.Key), StringComparison.Ordinal)))
@@ -246,9 +249,9 @@ public sealed class SimklMediaProvider(
         foreach (var category in LibraryCategories)
         {
             var categoryItems = await ReadCategoryAsync(expected, category, cancellationToken);
+            await ApplyEpisodeCatalogsAsync(expected, categoryItems, cancellationToken);
             foreach (var item in categoryItems)
             {
-                await ApplyEpisodeCatalogAsync(expected.UserId, item, cancellationToken, expected);
                 items[item.ProviderMediaId] = item;
             }
         }
@@ -435,7 +438,8 @@ public sealed class SimklMediaProvider(
     {
         if (request.ProgressEpisodes is not { } count) throw new InvalidOperationException("SIMKL progress requires an episode count.");
         var expected = request.WriteAccount ?? MediaProviderWriteAccount.From(await RequireAccountAsync(userId, cancellationToken));
-        var (result, _) = await WriteProgressAsync(expected, request.ProviderMediaId, count, null, cancellationToken);
+        var (result, _) = await WriteProgressAsync(expected, request.ProviderMediaId, count, null, cancellationToken,
+            knownVersion: request.LastKnownRemoteUpdateAt);
         return result;
     }
 
@@ -449,7 +453,7 @@ public sealed class SimklMediaProvider(
         var checkVersion = expectedVersion.HasValue || expectMissing;
         if (checkVersion || request.UpdateStatus && !request.UpdateProgress)
         {
-            remoteItem = await ReadLiveItemAsync(expected, id, cancellationToken);
+            remoteItem = await ReadLiveItemAsync(expected, id, cancellationToken, expectedVersion);
             if (checkVersion && (expectMissing ? remoteItem is not null
                 : remoteItem?.LastRemoteUpdateAt != expectedVersion))
             {
@@ -496,7 +500,7 @@ public sealed class SimklMediaProvider(
             {
                 // Record the version left by these writes so a score retry can
                 // skip completed steps and still reject an intervening edit.
-                var current = await ReadLiveItemAsync(expected, id, cancellationToken);
+                var current = await ReadLiveItemAsync(expected, id, cancellationToken, remoteItem?.LastRemoteUpdateAt);
                 var observedEpisodes = (current?.WatchedEpisodes ?? []).Select(SimklJson.EpisodeKey).ToHashSet();
                 if (current?.LastRemoteUpdateAt is not { } version
                     || request.UpdateProgress && current.HasIncompleteSimklWatchHistory
@@ -540,7 +544,7 @@ public sealed class SimklMediaProvider(
 
     private async Task<(MediaProviderMutationResult Result, IReadOnlyList<MediaProviderWatchedEpisode>? Episodes)> WriteProgressAsync(MediaProviderWriteAccount expected, string providerMediaId, int? progress,
         IReadOnlyList<MediaProviderWatchedEpisode>? exactEpisodes, CancellationToken cancellationToken,
-        IReadOnlyList<MediaProviderWatchedEpisode>? verifiedEpisodes = null)
+        IReadOnlyList<MediaProviderWatchedEpisode>? verifiedEpisodes = null, DateTimeOffset? knownVersion = null)
     {
         var id = SimklJson.ParseId(providerMediaId);
         if (id.Type == "movie")
@@ -554,13 +558,15 @@ public sealed class SimklMediaProvider(
             }
             return (Result(providerMediaId), null);
         }
-        var current = verifiedEpisodes ?? (await ReadLiveItemAsync(expected, id, cancellationToken))?.WatchedEpisodes ?? [];
+        var current = verifiedEpisodes ?? (await ReadLiveItemAsync(expected, id, cancellationToken, knownVersion))?.WatchedEpisodes ?? [];
         IReadOnlyList<MediaProviderWatchedEpisode> target;
         if (exactEpisodes is not null) target = exactEpisodes;
         else
         {
             if (progress is null or < 0) throw new InvalidOperationException("SIMKL progress requires a nonnegative episode count.");
-            var catalog = await ReadEpisodeCatalogAsync(expected.UserId, id, cancellationToken, expected);
+            // Catalog ordering defines which remote episode history records the write can remove.
+            var catalog = (await ReadEpisodeCatalogSnapshotAsync(
+                expected.UserId, id, cancellationToken, expected)).RegularEpisodes;
             if (progress > catalog.Count) throw new InvalidOperationException("SIMKL episode count exceeds its regular episode catalog.");
             var oldPrefix = 0;
             var currentKeys = current.Select(SimklJson.EpisodeKey).ToHashSet();
@@ -590,33 +596,90 @@ public sealed class SimklMediaProvider(
     }
 
     private async Task<MediaProviderLibraryItem?> ReadLiveItemAsync(MediaProviderWriteAccount expected, SimklIdentity id,
+        CancellationToken cancellationToken, DateTimeOffset? knownVersion = null)
+    {
+        var path = $"/sync/all-items/{SimklJson.ListType(id.Type)}";
+        Dictionary<string, string?> query = id.Type == "movie" ? [] : CreateLibraryItemsQuery();
+        if (knownVersion is { } version && version > DateTimeOffset.MinValue.AddSeconds(1))
+        {
+            // Include the second of the baseline update. An omitted title is inconclusive,
+            // so verify with the full category before treating the title as absent.
+            query["date_from"] = version.UtcDateTime.AddSeconds(-1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            if (await ReadItemAsync() is { } item) return item;
+            query.Remove("date_from");
+        }
+        return await ReadItemAsync();
+
+        async Task<MediaProviderLibraryItem?> ReadItemAsync()
+        {
+            using var page = await GetAuthenticatedAsync(expected.UserId, path, query, cancellationToken, expected);
+            return SimklJson.MapLibraryItems(page.RootElement, id).FirstOrDefault();
+        }
+    }
+
+    private async Task ApplyEpisodeCatalogsAsync(
+        MediaProviderWriteAccount expected,
+        IReadOnlyList<MediaProviderLibraryItem> items,
         CancellationToken cancellationToken)
     {
-        var items = await ReadCategoryAsync(expected, SimklJson.ListType(id.Type), cancellationToken);
-        return items.FirstOrDefault(item => item.ProviderMediaId == id.ProviderMediaId);
-    }
+        var toResolve = new List<(MediaProviderLibraryItem Item, SimklIdentity Identity)>();
+        foreach (var item in items)
+        {
+            if (item.MediaKind != MediaKinds.Series || item.WatchedEpisodes is null)
+            {
+                continue;
+            }
 
-    private async Task ApplyEpisodeCatalogAsync(int userId, MediaProviderLibraryItem item, CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount)
-    {
-        if (item.MediaKind != MediaKinds.Series || item.WatchedEpisodes is null) return;
-        var id = SimklJson.ParseId(item.ProviderMediaId);
-        var catalog = await ReadEpisodeCatalogAsync(userId, id, cancellationToken, writeAccount);
-        SimklJson.ApplyCatalog(item, catalog);
-    }
+            if (item.WatchedEpisodes.Count == 0)
+            {
+                SimklJson.ApplyCatalog(item, []);
+                continue;
+            }
 
-    private async Task<IReadOnlyList<MediaProviderWatchedEpisode>> ReadEpisodeCatalogAsync(int userId, SimklIdentity id, CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount)
-        => (await ReadEpisodeCatalogSnapshotAsync(userId, id, cancellationToken, writeAccount)).RegularEpisodes;
+            toResolve.Add((item, SimklJson.ParseId(item.ProviderMediaId)));
+        }
+
+        if (toResolve.Count == 0) return;
+
+        // The shared DbContext can resolve one token at a time. HTTP requests run concurrently.
+        using var tokenLock = new SemaphoreSlim(1, 1);
+        await Parallel.ForEachAsync(toResolve.GroupBy(pair => pair.Identity), new ParallelOptions
+        {
+            MaxDegreeOfParallelism = MaxParallelEpisodeCatalogFetches,
+            CancellationToken = cancellationToken
+        }, async (group, token) =>
+        {
+            var snapshot = episodeCatalogCache?.Get(group.Key);
+            if (snapshot is not null)
+            {
+                var known = snapshot.RegularEpisodes.Concat(snapshot.Specials).Select(SimklJson.EpisodeKey).ToHashSet();
+                if (group.SelectMany(pair => pair.Item.WatchedEpisodes!).Any(episode => !known.Contains(SimklJson.EpisodeKey(episode))))
+                {
+                    snapshot = null;
+                }
+            }
+            snapshot ??= await ReadEpisodeCatalogSnapshotAsync(expected.UserId, group.Key, token, expected, tokenLock);
+            foreach (var (item, _) in group)
+            {
+                SimklJson.ApplyCatalog(item, snapshot.RegularEpisodes);
+            }
+        });
+    }
 
     private async Task<MediaProviderEpisodeCatalogSnapshot> ReadEpisodeCatalogSnapshotAsync(
         int userId,
         SimklIdentity id,
-        CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount = null)
+        CancellationToken cancellationToken,
+        MediaProviderWriteAccount? writeAccount = null,
+        SemaphoreSlim? tokenLock = null)
     {
         using var page = await GetAuthenticatedAsync(userId,
             $"/{(id.Type == "tv" ? "tv" : "anime")}/episodes/{id.Id}",
             new Dictionary<string, string?> { ["extended"] = "full" },
-            cancellationToken, writeAccount);
-        return SimklJson.MapEpisodeCatalogSnapshot(page.RootElement, id.Type);
+            cancellationToken, writeAccount, tokenLock);
+        var snapshot = SimklJson.MapEpisodeCatalogSnapshot(page.RootElement, id.Type);
+        episodeCatalogCache?.Set(id, snapshot);
+        return snapshot;
     }
 
     private static MediaProviderMutationResult Result(string id, string? appliedStatus = null, int? appliedProgress = null)
@@ -624,23 +687,46 @@ public sealed class SimklMediaProvider(
             AppliedStatus = appliedStatus, AppliedProgressEpisodes = appliedProgress };
 
     private Task<JsonDocument> GetAuthenticatedAsync(int userId, string path,
-        IReadOnlyDictionary<string, string?>? query, CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount = null)
-        => AuthenticatedAsync(userId, token => api.GetAsync(path, token, query, cancellationToken), cancellationToken, writeAccount);
+        IReadOnlyDictionary<string, string?>? query, CancellationToken cancellationToken,
+        MediaProviderWriteAccount? writeAccount = null, SemaphoreSlim? tokenLock = null)
+        => AuthenticatedAsync(userId, token => api.GetAsync(path, token, query, cancellationToken), cancellationToken, writeAccount, tokenLock);
 
     private Task<JsonDocument> PostAuthenticatedAsync(int userId, string path, object body,
         CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount)
         => AuthenticatedAsync(userId, token => api.PostAsync(path, token, body, cancellationToken), cancellationToken, writeAccount);
 
     private async Task<JsonDocument> AuthenticatedAsync(int userId, Func<string, Task<JsonDocument>> request,
-        CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount)
+        CancellationToken cancellationToken, MediaProviderWriteAccount? writeAccount, SemaphoreSlim? tokenLock = null)
     {
         var expected = writeAccount ?? MediaProviderWriteAccount.From(await RequireAccountAsync(userId, cancellationToken));
-        var token = await ResolveAccessTokenAsync(expected, cancellationToken);
+        var token = await ResolveTokenSerializedAsync(expected, null, cancellationToken, tokenLock);
         try { return await request(token); }
         catch (SimklRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            var refreshed = await ResolveAccessTokenAsync(expected, cancellationToken, token);
+            var refreshed = await ResolveTokenSerializedAsync(expected, token, cancellationToken, tokenLock);
             return await request(refreshed);
+        }
+    }
+
+    private async Task<string> ResolveTokenSerializedAsync(
+        MediaProviderWriteAccount expected,
+        string? rejectedToken,
+        CancellationToken cancellationToken,
+        SemaphoreSlim? tokenLock)
+    {
+        if (tokenLock is null)
+        {
+            return await ResolveAccessTokenAsync(expected, cancellationToken, rejectedToken);
+        }
+
+        await tokenLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await ResolveAccessTokenAsync(expected, cancellationToken, rejectedToken);
+        }
+        finally
+        {
+            tokenLock.Release();
         }
     }
 

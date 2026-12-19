@@ -254,7 +254,7 @@ function buildProgressObservation(
   };
 }
 
-export interface SelectedPlayerReleaseTrack {
+interface SelectedPlayerReleaseTrack {
   audioLabel?: string;
   subtitleLabel?: string;
   releaseTrack?: string;
@@ -265,8 +265,7 @@ export function readSelectedPlayerTracks(
   selectionTarget?: Element,
 ): SelectedPlayerReleaseTrack {
   const selectedLabel = (menuLabel: string) => {
-    const menu = Array.from(doc.querySelectorAll<HTMLElement>('[role="menu"]'))
-      .find(element => element.getAttribute('aria-label') === menuLabel);
+    const menu = doc.querySelector<HTMLElement>(`[role="menu"][aria-label="${menuLabel}"]`);
     const targetItem = selectionTarget?.closest<HTMLElement>('[role="menuitemradio"]');
     if (targetItem && targetItem.closest('[role="menu"]') === menu) {
       return targetItem.getAttribute('aria-label') ?? targetItem.textContent?.trim();
@@ -371,9 +370,26 @@ function readNextEpisode(
   };
 }
 
+const SHOW_TEXT_NODE_FILTER = 4;
+const NEXT_EPISODE_LABEL = /^next episode\s*:?$/i;
+
+function findNextEpisodeLabel(doc: Document): HTMLElement | null {
+  if (!doc.body) return null;
+  const walker = doc.createTreeWalker(doc.body, SHOW_TEXT_NODE_FILTER);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.nodeValue?.trimStart() ?? '';
+    if (!/^next\b/i.test(text)) continue;
+    const element = node.parentElement;
+    const label = [element?.parentElement, element].find(candidate =>
+      candidate && NEXT_EPISODE_LABEL.test(candidate.textContent?.trim() ?? '') && isVisible(candidate),
+    );
+    if (label) return label;
+  }
+  return null;
+}
+
 function findLabelledNextEpisodeLink(doc: Document): HTMLAnchorElement | null {
-  const label = Array.from(doc.querySelectorAll<HTMLElement>('body *'))
-    .find(element => /^next episode\s*:?$/i.test(element.textContent?.trim() ?? '') && isVisible(element));
+  const label = findNextEpisodeLabel(doc);
   if (!label) return null;
 
   let container: HTMLElement | null = label.parentElement;

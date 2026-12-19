@@ -9,27 +9,21 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewReplacementReadsTests : PlaylistUnmatchedReviewTestBase
 {
-    public static IEnumerable<object[]> CrossLinkReadCases(bool postgres)
+    public static IEnumerable<object[]> CrossLinkReadCases()
     {
         foreach (var service in new[] { "spotify", "youtube" })
         foreach (var oldFirst in new[] { true, false })
         foreach (var sameLocal in new[] { true, false })
-            yield return [service, oldFirst, sameLocal, postgres];
+            yield return [service, oldFirst, sameLocal];
     }
 
-    [Theory]
-    [MemberData(nameof(CrossLinkReadCases), false)]
-    public Task CrossLinkRead_ProductionReattachScopesMembershipWithoutCopyingManualPermission(
-        string service, bool oldFirst, bool sameLocal, bool postgres)
-        => CheckCrossLinkReadAsync(service, oldFirst, sameLocal, postgres);
-
     [PostgresTheory]
-    [MemberData(nameof(CrossLinkReadCases), true)]
-    public Task CrossLinkRead_PostgresProductionReattachScopesMembershipWithoutCopyingManualPermission(
-        string service, bool oldFirst, bool sameLocal, bool postgres)
-        => CheckCrossLinkReadAsync(service, oldFirst, sameLocal, postgres);
+    [MemberData(nameof(CrossLinkReadCases))]
+    public Task CrossLinkRead_ProductionReattachScopesMembershipWithoutCopyingManualPermission(
+        string service, bool oldFirst, bool sameLocal)
+        => CheckCrossLinkReadAsync(service, oldFirst, sameLocal, postgres: true);
 
     private static async Task CheckCrossLinkReadAsync(
         string service, bool oldFirst, bool sameLocal, bool postgres)
@@ -70,8 +64,16 @@ public sealed partial class PlaylistUnmatchedReviewTests
             {
                 var reads = 0;
                 fixture.BeforeRead = () => { if (++reads == 2) throw new HttpRequestException("Initialization interrupted after its preview"); };
-                await Assert.ThrowsAsync<HttpRequestException>(() => lifecycle.AttachAsync(scope.UserId, target, service,
+                var failure = await Record.ExceptionAsync(() => lifecycle.AttachAsync(scope.UserId, target, service,
                     "playlist", "bidirectional", "combine", preview.PreviewToken, default));
+                if (service == "youtube")
+                {
+                    var unavailable = Assert.IsType<PlatformApiException>(failure);
+                    Assert.Equal("youtube_unavailable", unavailable.Code);
+                    failure = unavailable.InnerException;
+                }
+                Assert.Equal("Initialization interrupted after its preview",
+                    Assert.IsType<HttpRequestException>(failure).Message);
                 fixture.BeforeRead = null;
             }
             else await lifecycle.AttachAsync(scope.UserId, target, service, "playlist", "bidirectional", "combine", preview.PreviewToken, default);
@@ -130,25 +132,19 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    public static IEnumerable<object[]> ReplacementReadCases(bool postgres)
+    public static IEnumerable<object[]> ReplacementReadCases()
     {
         foreach (var service in new[] { "spotify", "youtube" })
         foreach (var pending in new[] { false, true })
         foreach (var create in new[] { false, true })
-            yield return [service, pending, create, postgres];
+            yield return [service, pending, create];
     }
 
-    [Theory]
-    [MemberData(nameof(ReplacementReadCases), false)]
-    public Task ReplacementRead_ProductionAttachAndCreateRetainOldRemoteProvenance(
-        string service, bool pending, bool create, bool postgres)
-        => CheckReplacementReadAsync(service, pending, create, postgres);
-
     [PostgresTheory]
-    [MemberData(nameof(ReplacementReadCases), true)]
-    public Task ReplacementRead_PostgresProductionAttachAndCreateRetainOldRemoteProvenance(
-        string service, bool pending, bool create, bool postgres)
-        => CheckReplacementReadAsync(service, pending, create, postgres);
+    [MemberData(nameof(ReplacementReadCases))]
+    public Task ReplacementRead_ProductionAttachAndCreateRetainOldRemoteProvenance(
+        string service, bool pending, bool create)
+        => CheckReplacementReadAsync(service, pending, create, postgres: true);
 
     private static async Task CheckReplacementReadAsync(
         string service, bool pending, bool create, bool postgres)
@@ -364,20 +360,12 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    [Theory]
-    [InlineData("spotify", "observation")]
-    [InlineData("youtube", "observation")]
-    [InlineData("spotify", "recording")]
-    [InlineData("youtube", "recording")]
-    public Task CrossLinkRead_EvidenceChangeAfterProviderReadRejectsNewMembership(string service, string change)
-        => CheckChangedReadEvidenceAsync(service, change, false);
-
     [PostgresTheory]
     [InlineData("spotify", "observation")]
     [InlineData("youtube", "observation")]
     [InlineData("spotify", "recording")]
     [InlineData("youtube", "recording")]
-    public Task CrossLinkRead_PostgresEvidenceChangeAfterProviderReadRejectsNewMembership(string service, string change)
+    public Task CrossLinkRead_EvidenceChangeAfterProviderReadRejectsNewMembership(string service, string change)
         => CheckChangedReadEvidenceAsync(service, change, true);
 
     private static async Task CheckChangedReadEvidenceAsync(string service, string change, bool postgres)
@@ -474,8 +462,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
         if (!sameLocal) Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));
     }
+}
 
-    private static async Task AssertReplacementReadIsolationAsync(Scope scope, ApplicationDbContext verify, string service)
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected static async Task AssertReplacementReadIsolationAsync(Scope scope, ApplicationDbContext verify, string service)
     {
         Assert.False(await verify.ProviderCatalogItems.AnyAsync(source => source.SourceType == service && source.ExternalId == "chosen-id"));
         Assert.False(await verify.TrackObservations.AnyAsync(observation => observation.SourceType == service && observation.ExternalId == "chosen-id"));
@@ -488,7 +479,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.All(await verify.Playlists.ToArrayAsync(), playlist => Assert.Null(playlist.SyncLeaseId));
     }
 
-    private sealed class ReplacementReadFixture : IAsyncDisposable
+    protected sealed class ReplacementReadFixture : IAsyncDisposable
     {
         private readonly ProductionSpotifyReadScope? _spotify;
         private readonly ProductionYouTubeReadHandler? _youtube;
@@ -537,7 +528,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
                 var spotify = await ProductionSpotifyReadScope.CreateAsync(postgres: postgres);
                 return new(spotify.Scope, service, spotify: spotify);
             }
-            var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres, reusableSchema: false);
+            var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres);
             var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
             await InitializeYouTubeReadAsync(scope, handler, exportYouTube);
             return new(scope, service, youtube: handler);

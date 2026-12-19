@@ -6,9 +6,11 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type Dispatch,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
+  type SetStateAction,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { SearchGroupedResults, SearchRankedResults } from './SearchResults';
@@ -108,7 +110,7 @@ function useDesktopSearchSurface(
   desktopPanelRef: RefObject<HTMLDivElement | null>,
   desktopRootRef: RefObject<HTMLDivElement | null>,
   setDesktopOpen: (value: boolean) => void,
-  setPanelStyle: (value: CSSProperties) => void,
+  setPanelStyle: Dispatch<SetStateAction<CSSProperties>>,
 ) {
   useEffect(() => {
     if (!desktopOpen || isMobile) return;
@@ -122,16 +124,31 @@ function useDesktopSearchSurface(
 
   useLayoutEffect(() => {
     if (!desktopOpen || isMobile) return;
+    let frameId: number | null = null;
     const updatePosition = () => {
+      frameId = null;
       const rect = desktopInputRef.current?.getBoundingClientRect();
-      if (rect) setPanelStyle({ top: rect.bottom + 8, left: rect.left, width: rect.width });
+      if (!rect) return;
+      const top = rect.bottom + 8;
+      const left = rect.left;
+      const width = rect.width;
+      setPanelStyle((current) => (
+        current.top === top && current.left === left && current.width === width
+          ? current
+          : { top, left, width }
+      ));
+    };
+    const schedulePositionUpdate = () => {
+      if (frameId !== null) return;
+      frameId = window.requestAnimationFrame(updatePosition);
     };
     updatePosition();
-    window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('resize', schedulePositionUpdate);
+    window.addEventListener('scroll', schedulePositionUpdate, true);
     return () => {
-      window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', updatePosition, true);
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      window.removeEventListener('resize', schedulePositionUpdate);
+      window.removeEventListener('scroll', schedulePositionUpdate, true);
     };
   }, [desktopInputRef, desktopOpen, isMobile, setPanelStyle]);
 }

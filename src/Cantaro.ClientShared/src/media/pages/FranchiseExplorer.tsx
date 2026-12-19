@@ -398,9 +398,44 @@ function compareTableValues(left: string | number, right: string | number) {
 }
 
 function FranchiseTable({ graph, presentation, onNavigate }: LayoutProps) {
-  const branches = branchEntries(presentation);
-  const formats = [...new Set(graph.nodes.map((node) => node.mediaFormat ?? node.mediaKind))].sort();
-  const years = [...new Set(graph.nodes.map((node) => node.startYear).filter((year): year is number => year != null))].sort((left, right) => left - right);
+  const {
+    branchByTitleId,
+    continuityIds,
+    relationByTitleId,
+    formats,
+    years,
+    relations,
+  } = useMemo(() => {
+    const branches = branchEntries(presentation);
+    const branchMap = new Map<string, BranchEntry>();
+    for (const entry of branches) {
+      if (!branchMap.has(entry.branch.node.mediaTitleId)) {
+        branchMap.set(entry.branch.node.mediaTitleId, entry);
+      }
+    }
+    const continuitySet = new Set(presentation.continuityNodes.map((item) => item.mediaTitleId));
+    const relationMap = new Map<string, string>();
+    for (const node of graph.nodes) {
+      const entry = branchMap.get(node.mediaTitleId);
+      relationMap.set(
+        node.mediaTitleId,
+        entry
+          ? relationLabel(entry.branch.displayRelationType)
+          : continuitySet.has(node.mediaTitleId)
+            ? "Main series"
+            : "Related title",
+      );
+    }
+    return {
+      branchByTitleId: branchMap,
+      continuityIds: continuitySet,
+      relationByTitleId: relationMap,
+      formats: [...new Set(graph.nodes.map((node) => node.mediaFormat ?? node.mediaKind))].sort(),
+      years: [...new Set(graph.nodes.map((node) => node.startYear).filter((year): year is number => year != null))].sort((left, right) => left - right),
+      relations: [...new Set(relationMap.values())].sort(),
+    };
+  }, [graph.nodes, presentation]);
+
   const [query, setQuery] = useState("");
   const [format, setFormat] = useState("all");
   const [relation, setRelation] = useState("all");
@@ -409,16 +444,14 @@ function FranchiseTable({ graph, presentation, onNavigate }: LayoutProps) {
   const [maximumEpisodes, setMaximumEpisodes] = useState("");
   const [sort, setSort] = useState<FranchiseTableSort>("year");
   const [descending, setDescending] = useState(false);
-  const relationFor = (node: MediaFranchiseNodeDto) => {
-    const entry = branches.find(({ branch }) => branch.node.mediaTitleId === node.mediaTitleId);
-    return entry ? relationLabel(entry.branch.displayRelationType) : presentation.continuityNodes.some((item) => item.mediaTitleId === node.mediaTitleId) ? "Main series" : "Related title";
-  };
-  const relations = [...new Set(graph.nodes.map(relationFor))].sort();
-  const rows = graph.nodes.filter((node) => {
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const rows = useMemo(() => graph.nodes.filter((node) => {
+    const nodeRelation = relationByTitleId.get(node.mediaTitleId) ?? "Related title";
     const matches = [
-      node.canonicalTitle.toLowerCase().includes(query.trim().toLowerCase()),
+      node.canonicalTitle.toLowerCase().includes(normalizedQuery),
       matchesSelection(node.mediaFormat ?? node.mediaKind, format),
-      matchesSelection(relationFor(node), relation),
+      matchesSelection(nodeRelation, relation),
       matchesSelection(node.startYear, year),
       matchesMinimum(node.episodeCount, minimumEpisodes),
       matchesMaximum(node.episodeCount, maximumEpisodes),
@@ -426,11 +459,12 @@ function FranchiseTable({ graph, presentation, onNavigate }: LayoutProps) {
     return matches.every(Boolean);
   }).sort((left, right) => {
     const result = compareTableValues(
-      tableSortValue(left, sort, relationFor(left)),
-      tableSortValue(right, sort, relationFor(right)),
+      tableSortValue(left, sort, relationByTitleId.get(left.mediaTitleId) ?? "Related title"),
+      tableSortValue(right, sort, relationByTitleId.get(right.mediaTitleId) ?? "Related title"),
     );
     return descending ? -result : result;
-  });
+  }), [descending, format, graph.nodes, maximumEpisodes, minimumEpisodes, normalizedQuery, relation, relationByTitleId, sort, year]);
+
   const sortHeader = (key: typeof sort, label: string) => <button type="button" onClick={() => { if (sort === key) setDescending((value) => !value); else { setSort(key); setDescending(false); } }} className="inline-flex items-center gap-1 font-bold text-content hover:text-focus focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus">{label}{sort === key ? descending ? <ArrowDown size={14} /> : <ArrowUp size={14} /> : null}</button>;
   return (
     <div>
@@ -449,7 +483,15 @@ function FranchiseTable({ graph, presentation, onNavigate }: LayoutProps) {
           <tr className="border-b border-border-subtle"><th className="px-3 py-3">{sortHeader("title", "Title")}</th><th className="px-3 py-3">{sortHeader("year", "Release")}</th><th className="px-3 py-3">{sortHeader("format", "Format")}</th><th className="px-3 py-3">{sortHeader("episodes", "Episodes")}</th><th className="px-3 py-3">{sortHeader("relation", "Relationship")}</th></tr>
         </thead>
         <tbody className="divide-y divide-border-subtle">
-          {rows.map((node) => <FranchiseTableRow key={node.mediaTitleId} node={node} branches={branches} presentation={presentation} onNavigate={onNavigate} />)}
+          {rows.map((node) => (
+            <FranchiseTableRow
+              key={node.mediaTitleId}
+              node={node}
+              branchEntry={branchByTitleId.get(node.mediaTitleId)}
+              isMainSeries={continuityIds.has(node.mediaTitleId)}
+              onNavigate={onNavigate}
+            />
+          ))}
         </tbody>
       </table>
       </div>
@@ -457,17 +499,15 @@ function FranchiseTable({ graph, presentation, onNavigate }: LayoutProps) {
   );
 }
 
-function FranchiseTableRow({ node, branches, presentation, onNavigate }: {
+function FranchiseTableRow({ node, branchEntry, isMainSeries, onNavigate }: {
   node: MediaFranchiseNodeDto;
-  branches: BranchEntry[];
-  presentation: FranchisePresentation;
+  branchEntry: BranchEntry | undefined;
+  isMainSeries: boolean;
   onNavigate: (id: string) => void;
 }) {
-  const entry = branches.find(({ branch }) => branch.node.mediaTitleId === node.mediaTitleId);
-  const continuityIndex = presentation.continuityNodes.findIndex((item) => item.mediaTitleId === node.mediaTitleId);
-  const relationship = continuityIndex >= 0
+  const relationship = isMainSeries
     ? "Main series"
-    : entry ? `${relationLabel(entry.branch.displayRelationType)} from ${entry.source.canonicalTitle}` : "Related title";
+    : branchEntry ? `${relationLabel(branchEntry.branch.displayRelationType)} from ${branchEntry.source.canonicalTitle}` : "Related title";
   return (
     <tr className="hover:bg-surface-subtle">
       <td className="p-3"><button type="button" onClick={() => onNavigate(node.mediaTitleId)} className="flex max-w-xl items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"><span className="h-14 w-10 shrink-0 overflow-hidden bg-surface-subtle"><DetailArtwork posterUrl={node.posterUrl} title={node.canonicalTitle} className="object-cover" /></span><span><strong className="block text-pretty text-content">{node.canonicalTitle}</strong></span></button></td>

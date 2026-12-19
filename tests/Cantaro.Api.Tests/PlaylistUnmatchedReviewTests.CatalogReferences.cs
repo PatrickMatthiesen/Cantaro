@@ -5,19 +5,12 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewCatalogReferencesTests : PlaylistUnmatchedReviewTestBase
 {
-    [Fact]
-    public Task SourceReferenceRetainsAcknowledgedMembershipWithoutRenewingWritePermission()
-        => CheckSourceReferenceMembershipAsync(false);
-
     [PostgresFact]
-    public Task SourceReferencePostgresRetainsAcknowledgedMembershipWithoutRenewingWritePermission()
-        => CheckSourceReferenceMembershipAsync(true);
-
-    private static async Task CheckSourceReferenceMembershipAsync(bool postgres)
+    public async Task SourceReferenceRetainsAcknowledgedMembershipWithoutRenewingWritePermission()
     {
-        await using var fixture = await ProductionSpotifyReadScope.CreateAsync(postgres: postgres);
+        await using var fixture = await ProductionSpotifyReadScope.CreateAsync(postgres: true);
         await fixture.SyncAsync();
         Assert.Single(fixture.Writer.Writes);
         var observation = await fixture.Db.TrackObservations.SingleAsync();

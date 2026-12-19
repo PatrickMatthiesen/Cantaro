@@ -28,7 +28,7 @@ describe('watch-provider visibility preferences', () => {
   });
 
   it('uses the shared streaming-provider registry for the settings catalog', () => {
-    expect(watchProviderOptions.map(provider => provider.id)).toEqual(STREAMING_SERVICE_IDS);
+    expect(watchProviderOptions.map(provider => provider.id)).toEqual([...STREAMING_SERVICE_IDS]);
   });
 
   it('only changes the selected provider while preserving other preferences', () => {

@@ -9,7 +9,10 @@ public static class MediaCanonicalMetadataPolicy
         title.CanonicalTitle = details.Title;
         title.SortTitle = details.Title;
         title.OriginalTitle = details.NativeTitle ?? title.OriginalTitle;
-        title.Synonyms = [.. details.Synonyms];
+        if (!title.Synonyms.SequenceEqual(details.Synonyms, StringComparer.Ordinal))
+        {
+            title.Synonyms = [.. details.Synonyms];
+        }
         title.MediaKind = details.MediaKind;
         title.Synopsis = details.Synopsis ?? title.Synopsis;
         title.Format = details.Format ?? title.Format;

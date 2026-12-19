@@ -308,8 +308,9 @@ public sealed class CandidateVersionAnchorTests
         (await db.ProviderCatalogItems.SingleAsync()).RevalidateAfter = DateTimeOffset.UtcNow.AddDays(-1);
         await db.SaveChangesAsync(); db.ChangeTracker.Clear();
         Assert.Equal("Original melody", (await OwnedCandidateAnchorInput.LoadAsync(db, 42, [original], default))[original].Title);
-        Assert.True(await new MusicLibraryQueryService(db).AddCanonicalSongToPlaylistAsync(original, other.Playlist, 84, default));
-        Assert.Equal("Unknown song", (await new MusicLibraryQueryService(db).GetCanonicalSongAsync(original, 84, default))?.Title);
+        var library = new MusicLibraryQueryService(db);
+        Assert.False(await library.AddCanonicalSongToPlaylistAsync(original, other.Playlist, 84, default));
+        Assert.Null(await library.GetCanonicalSongAsync(original, 84, default));
         var lyrics = new CapturingLyrics(); await new LyricsService(db, lyrics).GetLyricsAsync(84, original, default); Assert.Null(lyrics.Lookup);
         await Service(db).AcceptCandidateAsVersionAsync(other.Observation, other.Candidate, TrackVersionFlags.Live, default);
         Assert.NotEqual(original, (await db.TrackResolutionCandidates.SingleAsync(c => c.Id == other.Candidate)).AnchorTrackId);

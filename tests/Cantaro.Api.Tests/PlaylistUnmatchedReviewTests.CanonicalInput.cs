@@ -8,27 +8,19 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewCanonicalInputTests : PlaylistUnmatchedReviewTestBase
 {
-    [Theory]
-    [InlineData("spotify", false)]
-    [InlineData("spotify", true)]
-    [InlineData("youtube", false)]
-    [InlineData("youtube", true)]
-    public Task CanonicalReview_UsesOwnedInput(string service, bool anchor)
-        => CanonicalReviewInputAsync(service, anchor, false);
-
     [PostgresTheory]
     [InlineData("spotify", false)]
     [InlineData("spotify", true)]
     [InlineData("youtube", false)]
     [InlineData("youtube", true)]
-    public Task CanonicalReview_UsesOwnedInput_Postgres(string service, bool anchor)
-        => CanonicalReviewInputAsync(service, anchor, true);
+    public Task CanonicalReview_UsesOwnedInput(string service, bool anchor)
+        => CanonicalReviewInputAsync(service, anchor);
 
-    private static async Task CanonicalReviewInputAsync(string service, bool anchor, bool postgres)
+    private static async Task CanonicalReviewInputAsync(string service, bool anchor)
     {
-        await using var scope = await Scope.CreateAsync(service, relational: !postgres, postgres: postgres);
+        await using var scope = await Scope.CreateAsync(service, postgres: true);
         var (entry, candidate) = await AddCanonicalReviewEntryAsync(scope, anchor);
         using var handler = new CanonicalInputHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
@@ -94,25 +86,38 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.Null(entry.TrackObservationId);
     }
 
-    [Theory]
-    [InlineData("other-owner", false)]
-    [InlineData("expired", false)]
-    [InlineData("withdrawn", false)]
-    [InlineData("revision", true)]
-    public Task CanonicalReview_ExcludesUnavailableInput(string change, bool anchor)
-        => CanonicalReviewExclusionAsync(change, anchor, false);
+    [Fact]
+    public async Task CanonicalReview_UsesDetachedInputOnlyWhileTheOwnerMatchIsValid()
+    {
+        await using var scope = await Scope.CreateAsync("spotify", relational: true);
+        var (entry, _) = await AddCanonicalReviewEntryAsync(scope, anchor: false);
+        var observation = scope.Entry.TrackObservation!;
+        observation.TrackId = entry.TrackId;
+        observation.MatchStatus = TrackMatchingStatuses.Matched;
+        await scope.Db.SaveChangesAsync();
+        var library = new MusicLibraryQueryService(scope.Db);
+        Assert.True(await library.RemoveEntryFromPlaylistAsync(scope.Entry.Id, scope.Entry.PlaylistId, scope.UserId, default));
+
+        var listed = Assert.Single(await scope.Review.ListAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, default));
+        Assert.Equal("Everything Goes On", listed.Title);
+        Assert.Equal("Porter Robinson", listed.Artist);
+        observation.MatchStatus = TrackMatchingStatuses.NoMatch;
+        await scope.Db.SaveChangesAsync();
+        var invalidated = Assert.Single(await scope.Review.ListAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, default));
+        Assert.Equal("Unknown track", invalidated.Title);
+    }
 
     [PostgresTheory]
     [InlineData("other-owner", false)]
     [InlineData("expired", false)]
     [InlineData("withdrawn", false)]
     [InlineData("revision", true)]
-    public Task CanonicalReview_ExcludesUnavailableInput_Postgres(string change, bool anchor)
-        => CanonicalReviewExclusionAsync(change, anchor, true);
+    public Task CanonicalReview_ExcludesUnavailableInput(string change, bool anchor)
+        => CanonicalReviewExclusionAsync(change, anchor);
 
-    private static async Task CanonicalReviewExclusionAsync(string change, bool anchor, bool postgres)
+    private static async Task CanonicalReviewExclusionAsync(string change, bool anchor)
     {
-        await using var scope = await Scope.CreateAsync("spotify", relational: !postgres, postgres: postgres);
+        await using var scope = await Scope.CreateAsync("spotify", postgres: true);
         var (entry, candidate) = await AddCanonicalReviewEntryAsync(scope, anchor);
         if (change == "revision") candidate!.ProviderCatalogRevision++;
         else if (change == "other-owner")
@@ -191,8 +196,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.True(await new MusicLibraryQueryService(scope.Db).AddCanonicalSongToPlaylistAsync(trackId, scope.Playlist.Id, scope.UserId, default));
         return (await scope.Db.PlaylistEntries.SingleAsync(e => e.PlaylistId == scope.Playlist.Id), candidate);
     }
+}
 
-    private sealed class CanonicalInputHandler : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected sealed class CanonicalInputHandler : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
     {
         public List<string> Queries { get; } = [];
         public Google.Apis.Http.ConfigurableHttpClient CreateHttpClient(Google.Apis.Http.CreateHttpClientArgs args)
@@ -223,7 +231,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    private sealed partial class Scope
+    protected sealed partial class Scope
     {
         public PlaylistUnmatchedReviewService CanonicalYouTubeReview(CanonicalInputHandler handler)
         {

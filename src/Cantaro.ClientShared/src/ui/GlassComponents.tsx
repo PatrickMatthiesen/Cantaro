@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react';
+import type { ButtonHTMLAttributes, HTMLAttributes } from 'react';
 
 const glassSurfaceClass = 'border border-border-subtle bg-surface';
 
@@ -75,58 +75,5 @@ export function StatusBadge({ status }: StatusBadgeProps) {
     <span className={`inline-flex items-center border px-2.5 py-1 text-xs font-semibold ${map[status]}`}>
       {status}
     </span>
-  );
-}
-
-interface PillProps extends HTMLAttributes<HTMLSpanElement> {
-  tone?: 'neutral' | 'info' | 'success' | 'warning';
-  size?: 'compact' | 'regular';
-}
-
-export function Pill({ tone = 'neutral', size = 'regular', className = '', children, ...rest }: PillProps) {
-  const toneClass = {
-    neutral: 'border-border-subtle bg-surface-subtle text-content-muted',
-    info: 'border-info-border bg-info-surface text-info-content',
-    success: 'border-success-border bg-success-surface text-success-content',
-    warning: 'border-warning-border bg-warning-surface text-warning-content',
-  }[tone];
-
-  return (
-    <span
-      className={`inline-flex items-center border font-semibold ${toneClass} ${size === 'compact' ? 'px-1.5 py-0.5 text-[0.6rem]' : 'px-2.5 py-1 text-xs'} ${className}`}
-      {...rest}
-    >
-      {children}
-    </span>
-  );
-}
-
-interface GradientPageShellProps {
-  children: ReactNode;
-  contentClassName?: string;
-  className?: string;
-}
-
-export function GradientPageShell({ children, contentClassName = '', className = '' }: GradientPageShellProps) {
-  return (
-    <div className={`min-h-screen bg-canvas ${className}`}>
-      <div className={`mx-auto max-w-6xl space-y-5 px-4 pt-6 pb-16 sm:px-7 ${contentClassName}`}>
-        {children}
-      </div>
-    </div>
-  );
-}
-
-interface PageLoadingStateProps {
-  message: string;
-}
-
-export function PageLoadingState({ message }: PageLoadingStateProps) {
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-canvas">
-      <div className="border-y border-border-subtle px-6 py-5">
-        <p className="text-sm font-semibold text-content">{message}</p>
-      </div>
-    </div>
   );
 }

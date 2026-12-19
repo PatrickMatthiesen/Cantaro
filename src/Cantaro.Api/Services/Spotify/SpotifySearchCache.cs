@@ -20,7 +20,7 @@ public sealed class SpotifySearchCache(IServiceScopeFactory scopes, TimeProvider
     public async Task<IReadOnlyList<SpotifyTrackSnapshot>> GetOrSearchAsync(
         string query, int limit,
         Func<CancellationToken, Task<IReadOnlyList<SpotifyTrackSnapshot>>> search,
-        CancellationToken ct)
+        CancellationToken ct, ProviderCatalogAcquisition? catalog = null)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"catalog-v2\n{Math.Clamp(limit, 1, 50)}\n{query}"));
         var key = Convert.ToHexString(hash);
@@ -33,12 +33,24 @@ public sealed class SpotifySearchCache(IServiceScopeFactory scopes, TimeProvider
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var entry = await db.SpotifySearchCacheEntries.AsNoTracking().SingleOrDefaultAsync(item => item.Key == key, ct);
+            IReadOnlySet<string>? withdrawnIds = null;
             if (entry is not null && entry.ExpiresAt > clock.GetUtcNow())
-                return JsonSerializer.Deserialize<SpotifyTrackSnapshot[]>(entry.ResultsJson)!;
+            {
+                var cached = JsonSerializer.Deserialize<SpotifyTrackSnapshot[]>(entry.ResultsJson)!;
+                if (catalog is null || cached.Length == 0) return cached;
+
+                // Refresh the query once if any referenced public lease expired.
+                // Concurrent callers recheck the refreshed result under this gate.
+                var validation = await catalog.ValidateSpotifySearchSnapshotsAsync(cached, ct);
+                if (!validation.RequiresRefresh) return validation.Current;
+                withdrawnIds = validation.WithdrawnIds;
+            }
 
             // Save each completed query independently of the matching job's
             // transaction. Failed/cancelled requests never replace stored results.
             var results = await search(ct);
+            if (catalog is not null)
+                results = await catalog.RecordSpotifySearchResponseAsync(results, withdrawnIds, ct);
             var json = JsonSerializer.Serialize(results);
             var now = clock.GetUtcNow();
             var expiresAt = now.Add(results.Count == 0 ? TimeSpan.FromDays(1) : TimeSpan.FromDays(7));
@@ -61,7 +73,9 @@ public sealed class SpotifySearchCache(IServiceScopeFactory scopes, TimeProvider
                     $"""DELETE FROM "SpotifySearchCacheEntries" WHERE "ExpiresAt" <= {now}""", persistence.Token);
             }
             ct.ThrowIfCancellationRequested();
-            return results;
+            return catalog is null
+                ? results
+                : (await catalog.ValidateSpotifySearchSnapshotsAsync(results, ct)).Current;
         }
         finally { gate.Release(); }
     }

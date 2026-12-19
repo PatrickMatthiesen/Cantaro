@@ -13,7 +13,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewProviderReadsTests : PlaylistUnmatchedReviewTestBase
 {
     [Theory]
     [InlineData(null, false)]
@@ -262,9 +262,13 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertProductionReadIsolationAsync("USABC2400002", canonicalOnly: false, postgres: true);
     }
 
+}
+
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
     // Real Spotify HTTP snapshot parsing, account checks, resolver and coordinator.
     // Keep this fixture for combined recording/artist evidence assertions in PR179.
-    private sealed class ProductionSpotifyReadScope : IAsyncDisposable
+    protected sealed class ProductionSpotifyReadScope : IAsyncDisposable
     {
         private readonly HttpClient _http;
         private readonly TokenEncryptionService _encryption;
@@ -362,7 +366,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         public async ValueTask DisposeAsync() { _http.Dispose(); await Scope.DisposeAsync(); }
     }
 
-    private sealed class ProductionSpotifyReadHandler(string name) : HttpMessageHandler
+    protected sealed class ProductionSpotifyReadHandler(string name) : HttpMessageHandler
     {
         public List<string> RemoteIds { get; set; } = [];
         public int Reads { get; private set; }
@@ -422,7 +426,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         };
     }
 
-    private sealed class ProductionSpotifyReadWriter(ProductionSpotifyReadHandler handler) : IPlaylistWriter
+    protected sealed class ProductionSpotifyReadWriter(ProductionSpotifyReadHandler handler) : IPlaylistWriter
     {
         public string PlatformId => "spotify";
         public bool ThrowAfterWrite { get; set; }
@@ -432,7 +436,8 @@ public sealed partial class PlaylistUnmatchedReviewTests
         public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken ct) => Task.CompletedTask;
         public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken ct) => Task.FromResult(CreatedPlaylistId);
         public Task ValidateDestinationAsync(PlatformAccountContext account, string id, CancellationToken ct) => Task.CompletedTask;
-        public Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids, CancellationToken ct)
+        public Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids,
+            PlaylistRemoteSnapshot expected, CancellationToken ct)
         {
             Writes.Add(ids.ToArray());
             handler.RemoteIds = ids.ToList();

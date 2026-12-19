@@ -12,7 +12,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewProvenanceTests : PlaylistUnmatchedReviewTestBase
 {
     [Theory]
     [InlineData(false)]
@@ -329,6 +329,41 @@ public sealed partial class PlaylistUnmatchedReviewTests
     }
 
     [Fact]
+    public async Task StaleAttachedObservation_RemainsInReviewAndIsNeverWritten()
+    {
+        await using var scope = await Scope.CreateAsync("spotify");
+        var current = scope.Entry.TrackObservation!;
+        current.SourceType = "spotify";
+        var otherPlaylist = new Playlist { Id = Guid.NewGuid(), UserId = scope.UserId, Name = "Owned" };
+        scope.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = scope.UserId, Playlist = otherPlaylist,
+            TrackId = scope.Entry.TrackId, TrackObservation = current
+        });
+        var previousTrack = new Track { Id = Guid.NewGuid() };
+        var staleObservation = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = scope.UserId, SourceType = "spotify", ExternalId = "stale-recording",
+            Title = "A different recording", InputKind = ObservationInputKind.Private,
+            TrackId = previousTrack.Id, MatchStatus = TrackMatchingStatuses.Matched
+        };
+        scope.Db.Tracks.Add(previousTrack);
+        scope.Db.TrackObservations.Add(staleObservation);
+        scope.Entry.TrackObservationId = staleObservation.Id;
+        await scope.Db.SaveChangesAsync();
+        scope.Db.ChangeTracker.Clear();
+
+        var entries = await scope.Review.ListAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, default);
+        Assert.Equal(scope.Entry.Id, Assert.Single(entries).EntryId);
+        var provider = new ReviewResolverProvider(scope.Db, scope.Playlist.Name);
+        var writer = new ReviewWriter(provider);
+        await RunReviewSyncAsync(scope, provider, writer);
+
+        Assert.Empty(writer.Writes);
+        Assert.Equal(1, (await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).UnresolvedCount);
+    }
+
+    [Fact]
     public async Task Confirmation_CannotFollowPlaylistAndAccountToAnotherOwner()
     {
         await using var scope = await Scope.CreateAsync("spotify");
@@ -375,18 +410,6 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.Equal(["chosen-id"], Assert.Single(writer.Writes));
     }
 
-    private static async Task RunReviewSyncAsync(Scope scope, ReviewResolverProvider provider, ReviewWriter writer, Guid? mappingId = null)
-    {
-        var linkId = mappingId ?? scope.Link.Id;
-        var link = await scope.Db.ServicePlaylistMappings.SingleAsync(item => item.Id == linkId);
-        link.BaselineName ??= scope.Playlist.Name;
-        link.BaselineJson ??= new PlaylistSyncBaseline([]).Serialize();
-        await scope.Db.SaveChangesAsync();
-        var coordinator = new PlaylistSyncCoordinator(scope.Db, [provider], [writer], TimeProvider.System,
-            NullLogger<PlaylistSyncCoordinator>.Instance);
-        await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
-    }
-
     private sealed class ReviewSearchHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -409,13 +432,31 @@ public sealed partial class PlaylistUnmatchedReviewTests
             });
         }
     }
+}
 
-    private sealed class NoDelay : ISpotifyRetryDelay
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected static PlaylistSyncCoordinator Coordinator(ApplicationDbContext db, ReviewResolverProvider provider, ReviewWriter writer)
+        => new(db, [provider], [writer], TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance);
+
+    protected static async Task RunReviewSyncAsync(Scope scope, ReviewResolverProvider provider, ReviewWriter writer, Guid? mappingId = null)
+    {
+        var linkId = mappingId ?? scope.Link.Id;
+        var link = await scope.Db.ServicePlaylistMappings.SingleAsync(item => item.Id == linkId);
+        link.BaselineName ??= scope.Playlist.Name;
+        link.BaselineJson ??= new PlaylistSyncBaseline([]).Serialize();
+        await scope.Db.SaveChangesAsync();
+        var coordinator = new PlaylistSyncCoordinator(scope.Db, [provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
+    }
+
+    protected sealed class NoDelay : ISpotifyRetryDelay
     {
         public Task DelayAsync(TimeSpan delay, CancellationToken ct) => Task.CompletedTask;
     }
 
-    private sealed class ReviewResolverProvider(ApplicationDbContext db, string name, string service = "spotify") : IPlaylistSyncProvider
+    protected sealed class ReviewResolverProvider(ApplicationDbContext db, string name, string service = "spotify") : IPlaylistSyncProvider
     {
         public string PlatformId => service;
         public int Searches { get; private set; }
@@ -472,14 +513,15 @@ public sealed partial class PlaylistUnmatchedReviewTests
         public Task DeleteAsync(PlatformAccountContext account, string id, CancellationToken ct) => Task.CompletedTask;
     }
 
-    private sealed class ReviewWriter(ReviewResolverProvider provider) : IPlaylistWriter
+    protected sealed class ReviewWriter(ReviewResolverProvider provider) : IPlaylistWriter
     {
         public string PlatformId => provider.PlatformId;
         public List<string[]> Writes { get; } = [];
         public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken ct) => Task.CompletedTask;
         public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken ct) => Task.FromResult("created");
         public Task ValidateDestinationAsync(PlatformAccountContext account, string id, CancellationToken ct) => Task.CompletedTask;
-        public Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids, CancellationToken ct)
+        public Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids,
+            PlaylistRemoteSnapshot expected, CancellationToken ct)
         {
             Writes.Add(ids.ToArray());
             provider.RemoteIds = ids.ToList();

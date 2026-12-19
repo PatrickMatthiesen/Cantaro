@@ -1,7 +1,7 @@
 import type { SeriesCatalogObservation } from '../../../../contracts/catalogObservation';
 import { stripUrlQueryAndFragment } from '../../../../contracts/observationUrl';
 
-export interface CrunchyrollEpisodeLogEntry {
+interface CrunchyrollEpisodeLogEntry {
   episodeNumber: number;
   title?: string;
   providerEpisodeId: string;
@@ -9,7 +9,7 @@ export interface CrunchyrollEpisodeLogEntry {
   releaseTrack?: string;
 }
 
-export interface CrunchyrollSeriesDiscoveryLog {
+interface CrunchyrollSeriesDiscoveryLog {
   providerSeriesId: string;
   providerSeasonId?: string;
   season: string;

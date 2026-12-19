@@ -14,7 +14,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewRejectedYouTubeReadsTests : PlaylistUnmatchedReviewTestBase
 {
     [Theory]
     [InlineData("external")]
@@ -47,7 +47,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [PostgresFact]
     public async Task RetainedYouTubeRead_PostgresLegitimateAdditionCommitsObservationAndMatchingWork()
     {
-        await using var scope = await Scope.CreateAsync("youtube", postgres: true, reusableSchema: false);
+        await using var scope = await Scope.CreateAsync("youtube", postgres: true);
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
         await InitializeYouTubeReadAsync(scope, handler);
         handler.RemoteIds.Add("fresh-id");
@@ -65,7 +65,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [PostgresFact]
     public async Task RejectedYouTubeRead_PostgresRejectsAfterQueueInsertAndRollsBackEveryWrite()
     {
-        await using var scope = await Scope.CreateAsync("youtube", postgres: true, reusableSchema: false);
+        await using var scope = await Scope.CreateAsync("youtube", postgres: true);
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
         await InitializeYouTubeReadAsync(scope, handler);
         handler.RemoteIds.Add("fresh-id");
@@ -82,40 +82,6 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.True(late.Changed, late.Failure ?? (await verify.ServicePlaylistMappings.SingleAsync()).LastError);
         Assert.Equal("error", (await verify.ServicePlaylistMappings.SingleAsync()).LastSyncStatus);
         await AssertYouTubeReadIsolationAsync(scope, verify);
-    }
-
-    private static async Task InitializeYouTubeReadAsync(Scope scope, ProductionYouTubeReadHandler handler, bool export = true)
-    {
-        if (scope.Db.Database.IsNpgsql())
-        {
-            // CreateTablesAsync omits this migration-only default. Match the
-            // production AddTrackMatchRetryCycleCount migration for raw enqueue.
-            await scope.Db.Database.ExecuteSqlRawAsync("ALTER TABLE \"TrackMatchQueueItems\" ALTER COLUMN \"RetryCount\" SET DEFAULT 0");
-        }
-        scope.Db.ChangeTracker.Clear();
-        await scope.Review.ConfirmAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, scope.Entry.Id,
-            scope.Token(new TrackMatchSearchCandidate { CandidateSource = "youtube", ExternalId = "chosen-id",
-                Title = "Everything Goes On", Artist = "Porter Robinson", DurationSeconds = 160 }), default);
-        var link = await scope.Db.ServicePlaylistMappings.SingleAsync();
-        link.BaselineJson = new PlaylistSyncBaseline([]).Serialize();
-        link.BaselineName = scope.Playlist.Name;
-        await scope.Db.SaveChangesAsync();
-        if (!export) return;
-        scope.Db.ChangeTracker.Clear();
-        await new PlaylistSyncCoordinator(scope.Db, [CreateYouTubeReadProvider(scope.Db, handler)], [new ProductionYouTubeReadWriter(handler)],
-            TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance).RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default);
-        Assert.Equal("success", (await scope.Db.ServicePlaylistMappings.SingleAsync()).LastSyncStatus);
-    }
-
-    private static YouTubePlaylistSyncProvider CreateYouTubeReadProvider(ApplicationDbContext db, ProductionYouTubeReadHandler handler)
-    {
-        var service = new YouTubeService(new ConfigurationBuilder().Build(), db,
-            new TokenEncryptionService(new EphemeralDataProtectionProvider()), NullLogger<YouTubeService>.Instance,
-            (_, _) => Task.FromResult(new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
-            { ApplicationName = "Cantaro rejected read tests", HttpClientFactory = handler })));
-        return new(db, service, new TrackMatchQueue(db, TimeProvider.System),
-            new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance),
-            new PlaylistCanonicalReconciliationService(db), Options.Create(new TrackMatchingOptions()));
     }
 
     private static async Task AssertYouTubeReadIsolationAsync(Scope scope, ApplicationDbContext verify)

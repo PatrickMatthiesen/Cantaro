@@ -38,12 +38,15 @@ public sealed class SyncJobsControllerTests
         await db.SaveChangesAsync();
 
         var services = new ServiceCollection().BuildServiceProvider();
+        var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
         var controller = new SyncJobsController(
             db,
             userManager,
             new PlatformRegistry([]),
             new MusicSyncThrottleService(),
-            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, []))
+            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator),
+            new MusicSyncJobEvents())
         {
             ControllerContext = new ControllerContext
             {
@@ -68,6 +71,50 @@ public sealed class SyncJobsControllerTests
     }
 
     [Fact]
+    public async Task StreamEvents_PublishesSavedProgressAndClosesAtCompletion()
+    {
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase($"sync-job-events-{Guid.NewGuid()}").Options;
+        await using var services = new ServiceCollection()
+            .AddSingleton(options)
+            .AddScoped<ApplicationDbContext>()
+            .BuildServiceProvider();
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var userManager = CreateUserManager(db);
+        var job = CreateJob(801, Guid.NewGuid(), DateTimeOffset.UtcNow);
+        job.Status = MusicSyncJobStatuses.Queued;
+        db.MusicSyncJobs.Add(job);
+        await db.SaveChangesAsync();
+
+        var events = new MusicSyncJobEvents();
+        var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var controller = new SyncJobsController(db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
+            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator), events);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var denied = controller.StreamEvents(job.Id, 802, timeout.Token).GetAsyncEnumerator();
+        Assert.False(await denied.MoveNextAsync());
+
+        await using var stream = controller.StreamEvents(job.Id, 801, timeout.Token).GetAsyncEnumerator();
+        Assert.True(await stream.MoveNextAsync());
+        Assert.Equal(MusicSyncJobStatuses.Queued, stream.Current.Data.Status);
+        var next = stream.MoveNextAsync().AsTask();
+
+        // A notification for a different job does not change this stream.
+        events.Publish(Guid.NewGuid());
+        Assert.False(next.IsCompleted);
+        job.Status = MusicSyncJobStatuses.Completed;
+        job.UpdatedAt = job.CreatedAt.AddSeconds(1);
+        await db.SaveChangesAsync();
+        events.Publish(job.Id);
+
+        Assert.True(await next);
+        Assert.Equal(MusicSyncJobStatuses.Completed, stream.Current.Data.Status);
+        Assert.False(await stream.MoveNextAsync());
+    }
+
+    [Fact]
     public void ToResponse_SanitizesLegacyStoredExceptions()
     {
         var job = CreateJob(801, Guid.NewGuid(), DateTimeOffset.UtcNow);
@@ -87,6 +134,124 @@ public sealed class SyncJobsControllerTests
         Assert.Equal("sync_failed", result.ErrorCode);
         Assert.Equal("Playlist could not be synced. Check the server logs for details.", result.ErrorMessage);
         Assert.DoesNotContain("Postgres", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ListGetAndEvents_DoNotLookupUserInUserStoreOffline()
+    {
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase($"sync-job-claims-{Guid.NewGuid()}")
+            .Options;
+        await using var db = new ApplicationDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var user = TestUserFactory.Create(812, "claims-offline@example.test");
+        var job = CreateJob(user.Id, Guid.NewGuid(), DateTimeOffset.UtcNow);
+        db.MusicSyncJobs.Add(job);
+        await db.SaveChangesAsync();
+
+        var throwingStore = new ThrowingFindUserStore(db);
+        using var userManager = new UserManager<User>(
+            throwingStore,
+            Options.Create(new IdentityOptions()),
+            new PasswordHasher<User>(),
+            [],
+            [],
+            new UpperInvariantLookupNormalizer(),
+            new IdentityErrorDescriber(),
+            null!,
+            NullLogger<UserManager<User>>.Instance);
+
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var controller = new SyncJobsController(
+            db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
+            services.GetRequiredService<IServiceScopeFactory>(),
+            new OutboundPlaylistSyncService(db, [], coordinator), new MusicSyncJobEvents())
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                        [new Claim(ClaimTypes.NameIdentifier, user.Id.ToString())], "test"))
+                }
+            }
+        };
+
+        var list = await controller.List(null, null, null, 1, CancellationToken.None);
+        var get = await controller.Get(job.Id, CancellationToken.None);
+        var eventsResult = await controller.Events(job.Id, CancellationToken.None);
+
+        var page = Assert.IsType<MusicSyncJobPageResponse>(Assert.IsType<OkObjectResult>(list.Result).Value);
+        Assert.Equal(job.Id, Assert.Single(page.Items).Id);
+        Assert.IsType<OkObjectResult>(get.Result);
+        Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.ServerSentEventsResult<MusicSyncJobResponse>>(eventsResult);
+    }
+
+    private sealed class ThrowingFindUserStore(ApplicationDbContext db)
+        : UserStore<User, IdentityRole<int>, ApplicationDbContext, int>(db)
+    {
+        public override Task<User?> FindByIdAsync(string userId, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("SyncJobsController should read the user id from claims instead of querying AspNetUsers.");
+    }
+
+    [PostgresFact]
+    public async Task ListGetAndEvents_ReadUserIdFromClaimsWithoutQueryingAspNetUsers()
+    {
+        var userQueries = 0;
+        var interceptor = new UserQueryCounter(() => userQueries++);
+        await using var schema = await PostgresTestSchema.CreateAsync(interceptor: interceptor);
+        var db = schema.Db;
+        using var userManager = CreateUserManager(db);
+        var user = TestUserFactory.Create(811, "claims-only@example.test");
+        db.Users.Add(user);
+        var job = CreateJob(user.Id, Guid.NewGuid(), DateTimeOffset.UtcNow);
+        db.MusicSyncJobs.Add(job);
+        await db.SaveChangesAsync();
+        userQueries = 0;
+
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var controller = new SyncJobsController(
+            db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
+            services.GetRequiredService<IServiceScopeFactory>(),
+            new OutboundPlaylistSyncService(db, [], coordinator), new MusicSyncJobEvents())
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                        [new Claim(ClaimTypes.NameIdentifier, user.Id.ToString())], "test"))
+                }
+            }
+        };
+
+        var list = await controller.List(null, null, null, 1, CancellationToken.None);
+        var get = await controller.Get(job.Id, CancellationToken.None);
+        var eventsResult = await controller.Events(job.Id, CancellationToken.None);
+
+        var page = Assert.IsType<MusicSyncJobPageResponse>(Assert.IsType<OkObjectResult>(list.Result).Value);
+        Assert.Equal(job.Id, Assert.Single(page.Items).Id);
+        Assert.IsType<OkObjectResult>(get.Result);
+        Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.ServerSentEventsResult<MusicSyncJobResponse>>(eventsResult);
+        Assert.Equal(0, userQueries);
+    }
+
+    private sealed class UserQueryCounter(Action onUserQuery) : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("AspNetUsers", StringComparison.Ordinal))
+                onUserQuery();
+            return ValueTask.FromResult(result);
+        }
     }
 
     private static MusicSyncJob CreateJob(int userId, Guid id, DateTimeOffset createdAt) => new()

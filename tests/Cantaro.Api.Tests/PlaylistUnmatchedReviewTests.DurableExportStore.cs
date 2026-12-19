@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewDurableExportStoreTests : PlaylistUnmatchedReviewTestBase
 {
     [PostgresTheory]
     [InlineData("spotify")]

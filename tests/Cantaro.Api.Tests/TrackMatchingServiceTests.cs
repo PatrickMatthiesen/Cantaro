@@ -65,7 +65,12 @@ public class TrackMatchingServiceTests
         Assert.Equal(TrackMatchingStatuses.Matched, result.MatchStatus);
         Assert.Equal("Automatically created canonical track from matched catalog result.", result.ResolutionNotes);
         Assert.Equal(rawMetadata, result.PrivateInputJson);
-        Assert.Null(result.AcceptedCandidateId);
+        var storedCandidate = await dbContext.TrackResolutionCandidates.SingleAsync();
+        Assert.Equal(storedCandidate.Id, result.AcceptedCandidateId);
+        Assert.True(storedCandidate.IsAccepted);
+        Assert.False(ObservationInput.HasReviewedResult(result));
+        Assert.True(await new ProviderRecordingAssociations(dbContext)
+            .CanReuseObservationResultAsync(result, result.OwnerUserId, CancellationToken.None));
         var track = await dbContext.Tracks.SingleAsync();
         Assert.Equal(track.Id, result.TrackId);
         Assert.Null(track.Isrc);

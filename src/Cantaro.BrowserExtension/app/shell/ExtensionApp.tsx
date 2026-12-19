@@ -13,7 +13,7 @@ import { useActiveTabContext } from './useActiveTabContext';
 import { usePopupNavigation } from './usePopupNavigation';
 import { usePopupNotice } from './usePopupNotice';
 
-export interface ExtensionAppProps {
+interface ExtensionAppProps {
   services?: ExtensionAppServices;
 }
 

@@ -6,11 +6,11 @@ import { SearchGroupedResults } from './SearchResults';
 import { searchGroups, searchTabs } from './searchGroups';
 import { getSearchResultLimit, type SearchGroupId } from './searchState';
 import { useSearchResults } from './useSearchResults';
+import { useMobileSearchViewport } from './useSearchViewport';
 
 interface SearchPageProps {
   query: string;
   activeGroup: SearchGroupId;
-  preview?: boolean;
 }
 
 const searchNavigationSections: PageNavigationSection[] = [
@@ -79,10 +79,11 @@ function EmptyQueryState() {
   );
 }
 
-export function SearchPage({ query, activeGroup, preview = false }: SearchPageProps) {
+export function SearchPage({ query, activeGroup }: SearchPageProps) {
   const normalizedQuery = query.trim();
+  const isMobile = useMobileSearchViewport();
   const results = useSearchResults(normalizedQuery, {
-    enabled: !preview,
+    enabled: !isMobile,
     includeDiscovery: true,
     limitPerGroup: getSearchResultLimit(activeGroup),
   });
@@ -92,31 +93,33 @@ export function SearchPage({ query, activeGroup, preview = false }: SearchPagePr
 
   return (
     <PageShell sidebar={<SearchSidebar />} contentClassName="search-page-content">
-      <div className="@container w-full">
-        <header className="mb-5 border-b border-border-subtle pb-5">
-          <h1 className="text-2xl font-black tracking-[-0.02em] text-content sm:text-3xl">Search Cantaro</h1>
-          <p className="mt-1 max-w-2xl text-sm leading-6 font-medium text-content-muted">
-            {normalizedQuery ? `Results for “${normalizedQuery}”, including media you can add.` : 'Find something you saved or discover media to add.'}
-          </p>
-        </header>
+      {!isMobile && (
+        <div className="@container w-full">
+          <header className="mb-5 border-b border-border-subtle pb-5">
+            <h1 className="text-2xl font-black tracking-[-0.02em] text-content sm:text-3xl">Search Cantaro</h1>
+            <p className="mt-1 max-w-2xl text-sm leading-6 font-medium text-content-muted">
+              {normalizedQuery ? `Results for “${normalizedQuery}”, including media you can add.` : 'Find something you saved or discover media to add.'}
+            </p>
+          </header>
 
-        <SearchTabs activeGroup={activeGroup} query={normalizedQuery} />
+          <SearchTabs activeGroup={activeGroup} query={normalizedQuery} />
 
-        <div className="mt-5">
-          {!normalizedQuery ? <EmptyQueryState /> : (
-            <SearchGroupedResults
-              query={normalizedQuery}
-              response={results.response}
-              error={results.error}
-              loading={results.loading}
-              groupIds={groupIds}
-              showGroupLinks={activeGroup === 'all'}
-              onRetry={results.retry}
-              idPrefix="search-page"
-            />
-          )}
+          <div className="mt-5">
+            {!normalizedQuery ? <EmptyQueryState /> : (
+              <SearchGroupedResults
+                query={normalizedQuery}
+                response={results.response}
+                error={results.error}
+                loading={results.loading}
+                groupIds={groupIds}
+                showGroupLinks={activeGroup === 'all'}
+                onRetry={results.retry}
+                idPrefix="search-page"
+              />
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </PageShell>
   );
 }

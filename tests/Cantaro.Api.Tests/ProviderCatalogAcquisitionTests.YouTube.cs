@@ -17,6 +17,31 @@ namespace Cantaro.Api.Tests;
 public sealed partial class ProviderCatalogAcquisitionTests
 {
     [Theory]
+    [InlineData("2007-03-20T14:00:00Z", 30)]
+    [InlineData("2007", 7)]
+    [InlineData(null, 7)]
+    public async Task YouTubePlaylistVerificationUsesVideoPublicationRatherThanPlaylistAddition(
+        string? publishedAt, int intervalDays)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var account = await fixture.AddYouTubeAccountAsync();
+        using var scope = fixture.OpenScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var handler = new YouTubeCatalogHandler
+        {
+            VideoPublishedAt = publishedAt,
+            PlaylistAddedAt = DateTimeOffset.UtcNow.AddDays(-2).ToString("O")
+        };
+
+        await fixture.YouTubeService(db, handler).GetSyncReadSnapshotAsync(account, "playlist", default);
+
+        var item = await fixture.Store.FindAsync("youtube", "video", default);
+        Assert.NotNull(item);
+        Assert.Equal(TimeSpan.FromDays(intervalDays), item.RevalidateAfter - item.VerifiedAt);
+        Assert.DoesNotContain("PublishedAt", item.FactsJson);
+    }
+
+    [Theory]
     [InlineData("spotify", "current")]
     [InlineData("musicbrainz", "current")]
     [InlineData("spotify", "source-changed")]
@@ -111,6 +136,85 @@ public sealed partial class ProviderCatalogAcquisitionTests
         Assert.Null(retained.AcceptedCandidateId);
         Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
         Assert.Null((await db.ProviderCatalogItems.SingleAsync()).TrackId);
+    }
+
+    [Fact]
+    public async Task YouTubeRead_StaleLocalMetadataMatchIsInvalidatedOnlyOnce()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var account = await fixture.AddYouTubeAccountAsync();
+        using var scope = fixture.OpenScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var handler = new YouTubeCatalogHandler();
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        var observationId = await db.TrackObservations.Select(item => item.Id).SingleAsync();
+        var track = new Track { Id = Guid.NewGuid() };
+        var now = DateTimeOffset.UtcNow;
+        var catalog = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "spotify", ExternalId = "local-metadata",
+            FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts
+            { Title = "Song", Artist = "Artist", DurationSeconds = 180 }),
+            NormalizedTitle = "song", NormalizedArtist = "artist", Revision = 1,
+            VisibilityState = CatalogVisibility.Public, VerificationMethod = CatalogVerificationMethods.SpotifyApplication,
+            VerifiedAt = now.AddMinutes(-1), RevalidateAfter = now.AddHours(1)
+        };
+        db.AddRange(track, CatalogFixture.Associate(catalog, track.Id));
+        await db.SaveChangesAsync();
+        var matching = new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance);
+        var result = await matching.ProcessObservationAsync(observationId, default);
+        Assert.Equal(track.Id, result.TrackId);
+        Assert.Null(result.AcceptedCandidateId);
+        Assert.Equal(ObservationMatchKind.LocalMetadata, ObservationInput.ReadMatchProvenance(result)!.Kind);
+        await db.TrackMatchQueueItems.ExecuteDeleteAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+        Assert.Equal(track.Id, (await db.TrackObservations.SingleAsync()).TrackId);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
+        (await db.ProviderCatalogItems.SingleAsync(item => item.Id == catalog.Id)).RevalidateAfter = now.AddMinutes(-1);
+        await db.SaveChangesAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+        var invalidated = await db.TrackObservations.SingleAsync();
+        Assert.Null(invalidated.TrackId);
+        Assert.Equal(TrackMatchingStatuses.Pending, invalidated.MatchStatus);
+        Assert.Null(await matching.ReevaluateStoredCandidatesAsync(observationId, default));
+        Assert.Single(await db.TrackMatchQueueItems.ToListAsync());
+        await matching.ProcessObservationAsync(observationId, default);
+        await db.TrackMatchQueueItems.ExecuteDeleteAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+        Assert.Equal(TrackMatchingStatuses.NoMatch, (await db.TrackObservations.SingleAsync()).MatchStatus);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
+    }
+
+    [Fact]
+    public async Task YouTubeRead_DoesNotReplaceNotMusicWithVerifiedProviderRecording()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var account = await fixture.AddYouTubeAccountAsync();
+        using var scope = fixture.OpenScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var handler = new YouTubeCatalogHandler();
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        var observation = await db.TrackObservations.Include(item => item.ProviderCatalogItem).SingleAsync();
+        var matching = new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance);
+        await matching.MarkNotMusicAsync(observation.Id, default);
+        var track = new Track { Id = Guid.NewGuid() };
+        db.Add(track);
+        CatalogFixture.Associate(observation.ProviderCatalogItem!, track.Id);
+        await db.SaveChangesAsync();
+
+        await ReadYouTubeAsync(fixture, db, handler, account, viaImporter: false);
+        db.ChangeTracker.Clear();
+
+        var retained = await db.TrackObservations.SingleAsync();
+        Assert.Equal(TrackMatchingStatuses.NotMusic, retained.MatchStatus);
+        Assert.Null(retained.TrackId);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
     }
 
     [Theory]
@@ -285,6 +389,8 @@ public sealed partial class ProviderCatalogAcquisitionTests
         public string? Description { get; set; }
         public string? Artwork { get; set; }
         public string Duration { get; set; } = "PT2M";
+        public string? VideoPublishedAt { get; init; }
+        public string? PlaylistAddedAt { get; init; }
         public ConfigurableHttpClient CreateHttpClient(CreateHttpClientArgs args) => new(new ConfigurableMessageHandler(this));
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -296,13 +402,13 @@ public sealed partial class ProviderCatalogAcquisitionTests
                     contentDetails = new { itemCount = 1 } } } };
             else if (path.EndsWith("/playlistItems", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = "playlist-item", snippet = new { title = Title, position = 0,
-                    videoOwnerChannelTitle = Channel, resourceId = new { videoId = "video" } },
+                    publishedAt = PlaylistAddedAt, videoOwnerChannelTitle = Channel, resourceId = new { videoId = "video" } },
                     contentDetails = new { videoId = "video" }, status = new { privacyStatus = "public" } } } };
             else if (path.EndsWith("/search", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = new { videoId = "video" } } } };
             else if (path.EndsWith("/videos", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = "video", snippet = new { title = Title, channelTitle = Channel,
-                    description = Description, thumbnails = new { high = new { url = Artwork } } },
+                    publishedAt = VideoPublishedAt, description = Description, thumbnails = new { high = new { url = Artwork } } },
                     contentDetails = new { duration = Duration }, status = new { privacyStatus = "public" } } } };
             else throw new InvalidOperationException($"Unexpected YouTube request: {request.RequestUri}");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)

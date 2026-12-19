@@ -1,15 +1,15 @@
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
 
 public sealed class TrackMatchQueueTests
 {
-    [Fact]
+    [PostgresFact]
     public async Task EnqueueAsync_IsIdempotentAndBringsScheduleForward()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -24,7 +24,7 @@ public sealed class TrackMatchQueueTests
         Assert.Equal(fixture.Now.AddMinutes(2).UtcDateTime, item.NextAttemptAt);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task EnqueueAndRecovery_IgnoreIdentityOnlyReference()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -40,7 +40,7 @@ public sealed class TrackMatchQueueTests
         Assert.Null(await fixture.Queue.TryClaimNextAsync(CancellationToken.None));
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task Claim_RespectsScheduleAndLeaseToken()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -64,7 +64,7 @@ public sealed class TrackMatchQueueTests
         Assert.Empty(await fixture.Db.TrackMatchQueueItems.AsNoTracking().ToListAsync());
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task RecoverPendingAsync_QueuesOnlyEligibleObservations()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -79,7 +79,7 @@ public sealed class TrackMatchQueueTests
         Assert.Equal(eligible.Id, item.TrackObservationId);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task DeferAsync_DoesNotConsumeRetryAttempt()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -97,7 +97,7 @@ public sealed class TrackMatchQueueTests
         Assert.Equal(fixture.Now.AddMinutes(5).UtcDateTime, item.NextAttemptAt);
     }
 
-    [Fact]
+    [PostgresFact]
     public async Task SavedPublicReferenceWithNullPrivateTitleCanBeEnqueuedAndClaimed()
     {
         await using var fixture = await QueueFixture.CreateAsync();
@@ -124,12 +124,12 @@ public sealed class TrackMatchQueueTests
 
     private sealed class QueueFixture : IAsyncDisposable
     {
-        private readonly SqliteConnection _connection;
-        private readonly MutableTimeProvider _timeProvider;
+        private readonly PostgresTestSchema _schema;
+        private readonly FakeTimeProvider _timeProvider;
 
-        private QueueFixture(SqliteConnection connection, ApplicationDbContext db, MutableTimeProvider timeProvider)
+        private QueueFixture(PostgresTestSchema schema, ApplicationDbContext db, FakeTimeProvider timeProvider)
         {
-            _connection = connection;
+            _schema = schema;
             Db = db;
             _timeProvider = timeProvider;
             Queue = new TrackMatchQueue(db, timeProvider);
@@ -141,17 +141,14 @@ public sealed class TrackMatchQueueTests
 
         public static async Task<QueueFixture> CreateAsync()
         {
-            var connection = new SqliteConnection("Data Source=:memory:");
-            await connection.OpenAsync();
-            var db = new ApplicationDbContext(
-                new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options);
-            await db.Database.EnsureCreatedAsync();
+            var schema = await PostgresTestSchema.CreateAsync();
+            var db = schema.Db;
             db.Users.Add(TestUserFactory.Create(77, "queue-owner@example.test"));
             await db.SaveChangesAsync();
             return new QueueFixture(
-                connection,
+                schema,
                 db,
-                new MutableTimeProvider(new DateTimeOffset(2026, 8, 30, 18, 0, 0, TimeSpan.Zero)));
+                new FakeTimeProvider(new DateTimeOffset(2026, 8, 30, 18, 0, 0, TimeSpan.Zero)));
         }
 
         public TrackObservation AddPendingObservation(
@@ -177,17 +174,7 @@ public sealed class TrackMatchQueueTests
 
         public void Advance(TimeSpan duration) => _timeProvider.Advance(duration);
 
-        public async ValueTask DisposeAsync()
-        {
-            await Db.DisposeAsync();
-            await _connection.DisposeAsync();
-        }
+        public ValueTask DisposeAsync() => _schema.DisposeAsync();
     }
 
-    private sealed class MutableTimeProvider(DateTimeOffset now) : TimeProvider
-    {
-        private DateTimeOffset _now = now;
-        public override DateTimeOffset GetUtcNow() => _now;
-        public void Advance(TimeSpan duration) => _now += duration;
-    }
 }

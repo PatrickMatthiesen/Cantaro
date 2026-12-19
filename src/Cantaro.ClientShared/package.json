@@ -3,18 +3,21 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "sideEffects": ["*.css"],
   "packageManager": "bun@1.4.5",
   "exports": {
     "./auth": "./src/auth/index.ts",
+    "./auth/blurred-email": "./src/auth/BlurredEmail.tsx",
     "./brand/cantaro-icon-source.png": "./src/brand/cantaro-icon-source.png",
-    "./core": "./src/core/index.ts",
     "./media": "./src/media/index.ts",
+    "./media/api": "./src/media/services/mediaApi.ts",
     "./music": "./src/music/index.ts",
     "./theme.css": "./src/theme.css",
     "./ui": "./src/ui/index.ts"
   },
   "scripts": {
-    "check": "tsc -p tsconfig.json --noEmit && bun run test",
+    "check": "tsc -p tsconfig.json --noEmit && bun run typecheck:tests && bun run test",
+    "typecheck:tests": "tsc -p tsconfig.test.json",
     "test": "bun test tests",
     "check:fallow": "bunx fallow"
   },
@@ -29,6 +32,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/bun": "~1.4.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "linkedom": "^0.18.15",

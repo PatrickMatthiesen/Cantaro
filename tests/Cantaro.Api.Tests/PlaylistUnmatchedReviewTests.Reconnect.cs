@@ -10,7 +10,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewReconnectTests : PlaylistUnmatchedReviewTestBase
 {
     [PostgresTheory]
     [InlineData("invalid_grant", null, true)]

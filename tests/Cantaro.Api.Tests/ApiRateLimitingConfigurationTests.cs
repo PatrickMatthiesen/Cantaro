@@ -5,10 +5,9 @@ using System.Security.Claims;
 using Cantaro.Api.Configuration;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.RateLimiting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -46,6 +45,8 @@ public class ApiRateLimitingConfigurationTests
     [Theory]
     [InlineData("/api/sync")]
     [InlineData("/api/sync/jobs")]
+    [InlineData("/api/music/playlists/11111111-1111-1111-1111-111111111111/sync/attach/preview")]
+    [InlineData("/api/music/playlists/11111111-1111-1111-1111-111111111111/sync/run")]
     [InlineData("/api/matching/song-grouping/generate")]
     [InlineData("/api/media/providers/anilist/import")]
     [InlineData("/api/media/providers/anilist/initial-sync/apply")]
@@ -54,6 +55,19 @@ public class ApiRateLimitingConfigurationTests
         var context = CreateContext(path);
 
         Assert.Equal(ApiRateLimitBucket.Costly, ApiRateLimitingConfiguration.Classify(context));
+    }
+
+    [Theory]
+    [InlineData("?q=demo&includeDiscovery=True", true)]
+    [InlineData("?q=demo&includeDiscovery=false", false)]
+    [InlineData("?q=demo", false)]
+    public void Classify_SearchAppliesCostlyLimitOnlyToDiscovery(string query, bool costly)
+    {
+        var context = CreateContext("/api/search", "GET");
+        context.Request.QueryString = new QueryString(query);
+
+        Assert.Equal(costly ? ApiRateLimitBucket.Costly : ApiRateLimitBucket.GeneralApi,
+            ApiRateLimitingConfiguration.Classify(context));
     }
 
     [Fact]
@@ -287,7 +301,7 @@ public class ApiRateLimitingConfigurationTests
         {
             EnvironmentName = Environments.Production
         });
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.WebHost.UseTestServer();
         TrustedProxyConfiguration.Configure(builder.Services, builder.Configuration);
         builder.Services.AddRateLimiter(ApiRateLimitingConfiguration.Configure);
 
@@ -310,9 +324,7 @@ public class ApiRateLimitingConfigurationTests
         mapEndpoints(app);
 
         await app.StartAsync();
-        var server = app.Services.GetRequiredService<IServer>();
-        var address = server.Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-        return new TestAppFixture(app, new HttpClient { BaseAddress = new Uri(address) });
+        return new TestAppFixture(app, app.GetTestClient());
     }
 
     private static async Task<HttpResponseMessage> SendAsync(

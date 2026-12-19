@@ -10,12 +10,6 @@ export interface PlatformConnectCallbacks {
     onError?: (error: Error) => void;
 }
 
-export interface PlatformDisconnectCallbacks {
-    onStart?: () => void;
-    onSuccess?: () => void;
-    onError?: (error: Error) => void;
-}
-
 export interface PlatformAccountStatus {
     platformId: PlatformId;
     isConnected: boolean;
@@ -50,16 +44,15 @@ export interface PlatformPlaylist {
     publishedAt?: string;
     externalUrl?: string;
     ownerName?: string;
-    songs: (forceRefresh?: boolean) => Promise<PlatformSong[]>;
+    songs: (forceRefresh?: boolean, signal?: AbortSignal) => Promise<PlatformSong[]>;
 }
 
 export interface PlatformManagement {
     readonly platformId: PlatformId;
-    status: () => Promise<PlatformAccountStatus>;
+    status: (signal?: AbortSignal) => Promise<PlatformAccountStatus>;
     connect: (source: PlatformConnectSource, callbacks?: PlatformConnectCallbacks) => Promise<void>;
-    disconnect: (callbacks?: PlatformDisconnectCallbacks) => Promise<void>;
-    playlists: (includeSongs?: boolean) => Promise<PlatformPlaylist[]>;
-    refreshPlaylists: (includeSongs?: boolean) => Promise<PlatformPlaylist[]>;
-    songs: (playlistId: string, forceRefresh?: boolean) => Promise<PlatformSong[]>;
+    playlists: (signal?: AbortSignal) => Promise<PlatformPlaylist[]>;
+    refreshPlaylists: (signal?: AbortSignal) => Promise<PlatformPlaylist[]>;
+    songs: (playlistId: string, forceRefresh?: boolean, signal?: AbortSignal) => Promise<PlatformSong[]>;
     clearCache: () => void;
 }

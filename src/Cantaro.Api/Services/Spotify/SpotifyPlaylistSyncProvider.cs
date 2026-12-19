@@ -18,6 +18,8 @@ public sealed class SpotifyPlaylistSyncProvider(
     ProviderCatalogAcquisition? publicCatalog = null) : IPlaylistSyncProvider
 {
     private ValidatedAccount? _validatedAccount;
+    private readonly SpotifyPlaylistCatalogRefresh? _catalogRefresh =
+        publicCatalog is null ? null : new(publicCatalog);
 
     public string PlatformId => SpotifyService.ServiceName;
 
@@ -36,29 +38,42 @@ public sealed class SpotifyPlaylistSyncProvider(
         var raw = await apiClient.GetPlaylistSyncReadSnapshotAsync(validated.AccessToken, playlistId, cancellationToken);
         if (!raw.IsComplete)
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
+        account = account with { ExpectedExternalAccountId = validated.ExternalAccountId };
         var readAccount = new PlaylistReadAccount(account, PlatformId, validated.ExternalAccountId, validated.TokenVersion);
-        _ = await RequireAccountAsync(account, cancellationToken);
-        var catalog = new Dictionary<string, ProviderCatalogItem>(StringComparer.Ordinal);
-        if (publicCatalog is not null)
-            foreach (var id in raw.Items.Where(item => item.Track is not null).Select(item => item.Track!.Id).Distinct(StringComparer.Ordinal))
-                if (await publicCatalog.EnsureSpotifyAsync(id, cancellationToken) is { } verified)
-                    catalog.Add(id, verified);
+        var continuations = _catalogRefresh is null ? null
+            : await _catalogRefresh.RefreshAsync(dbContext, readAccount, raw, cancellationToken);
         Func<Task>? validateProvenance = null;
         return await PlaylistReadIngestion.RunAsync(dbContext, readAccount, async readDb =>
         {
-            var trackResolver = new SpotifyTrackResolver(readDb);
+            var identityResolver = new TrackIdentityResolver(readDb);
+            var trackResolver = new SpotifyTrackResolver(readDb, identityResolver);
+            var identityBatch = identityResolver.CreateOwnerBatch(account.UserId);
             var bound = await PlaylistDestinationReadBindings.BindReadAsync(readDb, account, PlatformId, playlistId,
                 raw.Items.Select(item => new PlaylistRemoteTrack(item.Track?.Id ?? $"!unavailable:{item.Position}",
                     null, null, item.Track?.Name ?? "Unavailable Spotify item", item.Position)).ToArray(), cancellationToken);
             validateProvenance = await PlaylistExportAttemptStore.GuardReadAsync(readDb, readAccount, playlistId, bound, cancellationToken);
+            var externalIds = raw.Items.Where(item => item.Track is not null && bound[item.Position].ReadScope is null)
+                .Select(item => item.Track!.Id).Distinct(StringComparer.Ordinal).ToArray();
+            var catalog = publicCatalog is null ? null
+                : await publicCatalog.FindCurrentSpotifyItemsAsync(readDb, externalIds, cancellationToken);
+            var readIds = raw.Items.Where(item => item.Track is not null)
+                .Select(item => item.Track!.Id).Distinct(StringComparer.Ordinal).ToArray();
+            var observations = await readDb.TrackObservations.Where(observation => observation.OwnerUserId == account.UserId
+                && observation.SourceType == PlatformId && readIds.Contains(observation.ExternalId)
+                && (externalIds.Contains(observation.ExternalId) || observation.MatchStatus == TrackMatchingStatuses.NotMusic))
+                .ToDictionaryAsync(observation => observation.ExternalId, StringComparer.Ordinal, cancellationToken);
             var tracks = new List<PlaylistRemoteTrack>(raw.Items.Count);
-            var cache = new Dictionary<string, (Guid TrackId, Guid ObservationId)>(StringComparer.Ordinal);
+            var cache = new Dictionary<string, (Guid? TrackId, Guid ObservationId)>(StringComparer.Ordinal);
             var now = DateTimeOffset.UtcNow;
             foreach (var item in raw.Items)
             {
                 if (bound[item.Position].ReadScope is not null)
                 {
-                    tracks.Add(bound[item.Position]);
+                    var binding = bound[item.Position];
+                    tracks.Add(observations.TryGetValue(binding.ExternalId, out var rejected)
+                        && rejected.MatchStatus == TrackMatchingStatuses.NotMusic
+                        ? new PlaylistRemoteTrack(binding.ExternalId, null, rejected.Id, binding.Title, binding.Position)
+                        : binding);
                     continue;
                 }
                 if (item.Track is not { } snapshot)
@@ -70,46 +85,73 @@ public sealed class SpotifyPlaylistSyncProvider(
 
                 if (!cache.TryGetValue(snapshot.Id, out var ids))
                 {
-                    var observation = readDb.TrackObservations.Local.FirstOrDefault(existing =>
-                        existing.OwnerUserId == account.UserId && existing.SourceType == PlatformId && existing.ExternalId == snapshot.Id)
-                        ?? await readDb.TrackObservations.SingleOrDefaultAsync(existing =>
-                            existing.OwnerUserId == account.UserId && existing.SourceType == PlatformId && existing.ExternalId == snapshot.Id, cancellationToken);
-                    observation ??= new TrackObservation
+                    if (!observations.TryGetValue(snapshot.Id, out var observation))
                     {
-                        Id = Guid.NewGuid(), OwnerUserId = account.UserId, SourceType = PlatformId, ExternalId = snapshot.Id,
-                        Title = snapshot.Name, MatchStatus = TrackMatchingStatuses.Matched,
-                        CreatedAt = now
-                    };
-                    if (readDb.Entry(observation).State == EntityState.Detached)
+                        observation = new TrackObservation
+                        {
+                            Id = Guid.NewGuid(), OwnerUserId = account.UserId, SourceType = PlatformId, ExternalId = snapshot.Id,
+                            Title = snapshot.Name, MatchStatus = TrackMatchingStatuses.Matched,
+                            CreatedAt = now
+                        };
                         readDb.TrackObservations.Add(observation);
-                    var verifiedSnapshot = catalog.TryGetValue(snapshot.Id, out var publicItem)
-                        ? snapshot with { ProviderCatalogItemId = publicItem.Id, ProviderCatalogRevision = publicItem.Revision }
-                        : snapshot with { ProviderCatalogItemId = null, ProviderCatalogRevision = null };
-                    if (publicItem != null)
-                        ObservationInput.SetPublic(observation, await readDb.ProviderCatalogItems.SingleAsync(i => i.Id == publicItem.Id, cancellationToken));
+                    }
+                    var publicItem = catalog?.GetValueOrDefault(snapshot.Id);
+                    var verifiedSnapshot = snapshot with { ProviderCatalogItemId = publicItem?.Id, ProviderCatalogRevision = publicItem?.Revision };
+                    if (publicItem is not null)
+                        ObservationInput.SetPublic(observation, publicItem);
                     else
                         ObservationInput.SetPrivate(observation, snapshot.Name, snapshot.Artist,
                             snapshot.DurationSeconds, snapshot.ImageUrl, new TrackObservationMetadata
                             {
                                 ArtistIdentities = snapshot.ArtistIdentities, Isrc = snapshot.Isrc, Album = snapshot.AlbumName
                             });
-                    var canonical = await trackResolver.ResolveAsync(verifiedSnapshot, now, cancellationToken, account.UserId);
-                    observation.TrackId = canonical.Id;
-                    observation.MatchStatus = TrackMatchingStatuses.Matched;
+                    identityBatch.Refresh(observation);
+                    if (observation.MatchStatus != TrackMatchingStatuses.NotMusic
+                        && !ObservationInput.HasReviewedResult(observation))
+                    {
+                        var (canonical, identity) = await trackResolver.ResolveWithEvidenceAsync(
+                            verifiedSnapshot, now, cancellationToken, account.UserId, identityBatch);
+                        if (identity?.SupportingObservationId != observation.Id)
+                        {
+                            var provenance = identity?.Provenance(identity.Kind == TrackIdentityMatchKind.ExactSource
+                                ? ObservationMatchKind.ExactProvider : ObservationMatchKind.LocalMetadata)
+                                ?? new(ObservationMatchKind.OwnerSource);
+                            ObservationInput.RecordMatch(observation, provenance);
+                            observation.AcceptedCandidateId = null;
+                        }
+                        observation.TrackId = canonical.Id;
+                        observation.MatchStatus = TrackMatchingStatuses.Matched;
+                    }
                     observation.UpdatedAt = now;
-                    ids = (canonical.Id, observation.Id);
+                    identityBatch.Refresh(observation);
+                    ids = (observation.TrackId, observation.Id);
                     cache.Add(snapshot.Id, ids);
                 }
                 tracks.Add(new PlaylistRemoteTrack(snapshot.Id, ids.TrackId, ids.ObservationId,
                     snapshot.Name, item.Position));
             }
-            _ = await RequireAccountAsync(account, cancellationToken);
-            return new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.SnapshotId, raw.IsComplete);
+            return new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.SnapshotId, raw.IsComplete)
+            {
+                SpotifyCatalogContinuationLinks = continuations
+            };
         }, cancellationToken, () => validateProvenance!());
     }
 
-    public async Task<string?> ResolveAsync(
+    public Task<string?> ResolveAsync(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+        => ResolveCoreAsync(account, entry, allowSearch: true, cancellationToken);
+
+    public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry,
+        Func<string, bool> canSelect, CancellationToken cancellationToken)
+        => ResolveCoreAsync(account, entry, allowSearch: true, cancellationToken, canSelect);
+
+    public Task<string?> ResolveConfirmedAsync(
+        PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+        => ResolveCoreAsync(account, entry, allowSearch: false, cancellationToken);
+
+    private async Task<string?> ResolveCoreAsync(
+        PlatformAccountContext account, PlaylistEntry entry, bool allowSearch, CancellationToken cancellationToken,
+        Func<string, bool>? canSelect = null)
     {
         _ = await RequireAccountAsync(account, cancellationToken);
         var searchProvider = searchProviders.OfType<SpotifySearchProvider>().Single();
@@ -120,22 +162,45 @@ public sealed class SpotifyPlaylistSyncProvider(
             account, PlatformId, entry, async (observation, ct) =>
             {
                 _ = await RequireAccountAsync(account, ct);
-                return await searchProvider.SearchAsync(observation, ct);
-            }, cancellationToken);
+                return await searchProvider.SearchForPlaylistAsync(observation, ct);
+            }, cancellationToken, allowSearch, canSelect);
     }
 
-    public async Task RenameAsync(
+    public Task RenameAsync(
         PlatformAccountContext account, string playlistId, string name, CancellationToken cancellationToken)
+        => RenameCoreAsync(account, playlistId, name, null, cancellationToken);
+
+    public Task RenameAsync(
+        PlatformAccountContext account, string playlistId, string name, string expectedName, CancellationToken cancellationToken)
+        => RenameCoreAsync(account, playlistId, name,
+            expectedName ?? throw new ArgumentNullException(nameof(expectedName)), cancellationToken);
+
+    private async Task RenameCoreAsync(
+        PlatformAccountContext account, string playlistId, string name, string? expectedName, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         var validated = await GetValidatedAccountAsync(account, cancellationToken);
-        var playlist = await apiClient.GetPlaylistSyncReadSnapshotAsync(validated.AccessToken, playlistId, cancellationToken);
-        if (string.IsNullOrWhiteSpace(validated.Profile.Id) || playlist.OwnerId != validated.Profile.Id)
+        string? ownerId;
+        bool? isPublic;
+        var complete = true;
+        if (expectedName is null)
+        {
+            var playlist = await apiClient.GetPlaylistSyncReadSnapshotAsync(validated.AccessToken, playlistId, cancellationToken);
+            (ownerId, isPublic, complete) = (playlist.OwnerId, playlist.IsPublic, playlist.IsComplete);
+        }
+        else
+        {
+            var playlist = await apiClient.GetPlaylistWriteMetadataAsync(validated.AccessToken, playlistId, cancellationToken);
+            if (playlist.Name != expectedName)
+                throw PlaylistWritePreflight.RemoteChanged();
+            (ownerId, isPublic) = (playlist.Owner?.Id, playlist.IsPublic);
+        }
+        if (string.IsNullOrWhiteSpace(validated.Profile.Id) || ownerId != validated.Profile.Id)
             throw new PlatformApiException("spotify_playlist_not_owned", "Only the playlist owner can rename it.", 403);
-        if (!playlist.IsComplete)
+        if (!complete)
             throw new PlatformApiException("spotify_playlist_incomplete_response",
                 "Spotify playlist changed while Cantaro refreshed it. Retry the rename.", 409);
-        var requiredScope = playlist.IsPublic == true ? "playlist-modify-public" : "playlist-modify-private";
+        var requiredScope = isPublic == true ? "playlist-modify-public" : "playlist-modify-private";
         if (!(validated.Scopes ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Contains(requiredScope, StringComparer.Ordinal))
             throw new PlatformApiException("spotify_write_scope_required", "Reconnect Spotify with playlist write access.", 409);

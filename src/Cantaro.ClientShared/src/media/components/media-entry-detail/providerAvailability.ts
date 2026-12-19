@@ -1,6 +1,6 @@
 import { mediaApi, type MediaProviderAvailabilityLinkDto, type MediaProviderCharacterCreditDto, type MediaProviderLinkSummaryDto, type MediaProviderStremioTargetDto, type MediaProviderTitleDetailsDto } from '../../services/mediaApi';
 
-export type ProviderAvailabilityStatus = 'loading' | 'loaded' | 'unavailable' | 'error';
+type ProviderAvailabilityStatus = 'loading' | 'loaded' | 'unavailable' | 'error';
 
 export interface ProviderAvailabilityState {
   status: ProviderAvailabilityStatus;
@@ -64,8 +64,58 @@ export function isAvailabilityStale(value: unknown): boolean {
   return metadata.isStale === true || metadata.status === 'stale' || metadata.status === 'cached';
 }
 
-const providerTitleDetailsCache = new Map<string, MediaProviderTitleDetailsDto>();
+const PROVIDER_TITLE_DETAILS_CACHE_MAX_ENTRIES = 100;
+const PROVIDER_TITLE_DETAILS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedProviderTitleDetails {
+  value: MediaProviderTitleDetailsDto;
+  expiresAt: number;
+}
+
+const providerTitleDetailsCache = new Map<string, CachedProviderTitleDetails>();
 const providerTitleDetailsInFlight = new Map<string, Promise<MediaProviderTitleDetailsDto>>();
+
+function readCachedProviderTitleDetails(
+  key: string,
+  now = Date.now(),
+): MediaProviderTitleDetailsDto | undefined {
+  const cached = providerTitleDetailsCache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= now) {
+    providerTitleDetailsCache.delete(key);
+    return undefined;
+  }
+  // Refresh insertion order for LRU eviction.
+  providerTitleDetailsCache.delete(key);
+  providerTitleDetailsCache.set(key, cached);
+  return cached.value;
+}
+
+function writeCachedProviderTitleDetails(
+  key: string,
+  details: MediaProviderTitleDetailsDto,
+): void {
+  providerTitleDetailsCache.delete(key);
+  providerTitleDetailsCache.set(key, {
+    value: details,
+    expiresAt: Date.now() + PROVIDER_TITLE_DETAILS_CACHE_TTL_MS,
+  });
+  while (providerTitleDetailsCache.size > PROVIDER_TITLE_DETAILS_CACHE_MAX_ENTRIES) {
+    const oldestKey = providerTitleDetailsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    providerTitleDetailsCache.delete(oldestKey);
+  }
+}
+
+export function clearProviderTitleDetailsCache(): void {
+  providerTitleDetailsCache.clear();
+  providerTitleDetailsInFlight.clear();
+}
+
+interface ProviderTitleDetailsLoadResult {
+  details: MediaProviderTitleDetailsDto;
+  fromCache: boolean;
+}
 
 /**
  * Coalesce duplicate title-detail calls by provider identity. A forced call is
@@ -73,34 +123,37 @@ const providerTitleDetailsInFlight = new Map<string, Promise<MediaProviderTitleD
  * the cached value when it succeeds; this is what the Refresh links action
  * uses to request a new provider check.
  */
+export function loadProviderTitleDetails(
+  link: Pick<MediaProviderLinkSummaryDto, 'provider' | 'externalId'>,
+  forceRefresh = false,
+): Promise<ProviderTitleDetailsLoadResult> {
+  const key = providerAvailabilityKey(link.provider, link.externalId);
+  if (!forceRefresh) {
+    const cached = readCachedProviderTitleDetails(key);
+    if (cached) return Promise.resolve({ details: cached, fromCache: true });
+    const inFlight = providerTitleDetailsInFlight.get(key);
+    if (inFlight) return inFlight.then((details) => ({ details, fromCache: false }));
+  }
+
+  const request = mediaApi.getTitleDetails(link.provider, link.externalId).then((details) => {
+    // The detail views use the catalog identity and metadata, not per-user library state.
+    const { libraryState: _libraryState, ...catalogDetails } = details;
+    if (providerTitleDetailsInFlight.get(key) === request) {
+      writeCachedProviderTitleDetails(key, catalogDetails);
+    }
+    return catalogDetails;
+  }).finally(() => {
+    if (providerTitleDetailsInFlight.get(key) === request) {
+      providerTitleDetailsInFlight.delete(key);
+    }
+  });
+  providerTitleDetailsInFlight.set(key, request);
+  return request.then((details) => ({ details, fromCache: false }));
+}
+
 export function getProviderTitleDetails(
   link: Pick<MediaProviderLinkSummaryDto, 'provider' | 'externalId'>,
   forceRefresh = false,
 ): Promise<MediaProviderTitleDetailsDto> {
-  const key = providerAvailabilityKey(link.provider, link.externalId);
-  if (!forceRefresh) {
-    const cached = providerTitleDetailsCache.get(key);
-    if (cached) return Promise.resolve(cached);
-    const inFlight = providerTitleDetailsInFlight.get(key);
-    if (inFlight) return inFlight;
-  }
-
-  const request = mediaApi.getTitleDetails(link.provider, link.externalId);
-  if (forceRefresh) {
-    void request.then(
-      (details) => providerTitleDetailsCache.set(key, details),
-      () => undefined,
-    );
-    return request;
-  }
-
-  providerTitleDetailsInFlight.set(key, request);
-  void request.then(
-    (details) => {
-      providerTitleDetailsCache.set(key, details);
-      providerTitleDetailsInFlight.delete(key);
-    },
-    () => providerTitleDetailsInFlight.delete(key),
-  );
-  return request;
+  return loadProviderTitleDetails(link, forceRefresh).then(({ details }) => details);
 }

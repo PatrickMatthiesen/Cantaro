@@ -1,11 +1,10 @@
-using System.Reflection;
 using Cantaro.Api.Data;
 using Cantaro.Api.Migrations;
 using Cantaro.Api.Models;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -99,22 +98,57 @@ public sealed class ArtistDomainModelTests
         await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
     }
 
-    [Fact]
-    public void AddArtistCreditsMigration_ConservativelyRetainsLegacyArtistText()
+    [PostgresFact]
+    public async Task AddArtistCreditsMigration_BackfillsOneCreditPerTrackAndPreservesLegacyMetadata()
     {
-        var migration = new AddArtistCredits();
-        var builder = new MigrationBuilder("Npgsql.EntityFrameworkCore.PostgreSQL");
-        typeof(AddArtistCredits)
-            .GetMethod("Up", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(migration, [builder]);
+        await using var schema = await PostgresTestSchema.CreateAsync(createTables: false);
+        var db = schema.Db;
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(nameof(AddUniqueCanonicalTrackPerPlaylist));
 
-        var operation = Assert.Single(builder.Operations.OfType<SqlOperation>());
-        Assert.Contains("metadata ->> 'Artist'", operation.Sql, StringComparison.Ordinal);
-        Assert.Contains("source_track.\"Id\"", operation.Sql, StringComparison.Ordinal);
-        Assert.Contains("'Primary'", operation.Sql, StringComparison.Ordinal);
-        Assert.Contains("EXCEPTION WHEN others", operation.Sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("PARTITION BY", operation.Sql, StringComparison.OrdinalIgnoreCase);
+        var firstTrack = Guid.NewGuid();
+        var secondTrack = Guid.NewGuid();
+        var invalidTrack = Guid.NewGuid();
+        const string firstMetadata = """{"Artist":" A & B "}""";
+        const string secondMetadata = """{"artist":"A & B"}""";
+        const string invalidMetadata = "malformed JSON";
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "Tracks" ("Id", "CanonicalMetadata")
+            VALUES ({firstTrack}, {firstMetadata}), ({secondTrack}, {secondMetadata}), ({invalidTrack}, {invalidMetadata})
+            """);
+
+        await migrator.MigrateAsync(nameof(AddArtistCredits));
+
+        var credits = await db.Database.SqlQuery<LegacyCredit>($"""
+            SELECT credit."TrackId", credit."ArtistId", credit."Role", credit."Position",
+                   credit."CreditedName", artist."Name" AS "ArtistName"
+            FROM "TrackArtistCredits" credit
+            JOIN "Artists" artist ON artist."Id" = credit."ArtistId"
+            """).ToListAsync();
+        Assert.Equal(2, credits.Count);
+        Assert.Contains(credits, credit => credit.TrackId == firstTrack);
+        Assert.Contains(credits, credit => credit.TrackId == secondTrack);
+        Assert.NotEqual(credits[0].ArtistId, credits[1].ArtistId);
+        Assert.All(credits, credit =>
+        {
+            Assert.Equal("A & B", credit.ArtistName);
+            Assert.Equal("A & B", credit.CreditedName);
+            Assert.Equal("Primary", credit.Role);
+            Assert.Equal(0, credit.Position);
+        });
+
+        var metadata = await db.Database.SqlQuery<LegacyTrack>($"""
+            SELECT "Id", "CanonicalMetadata" FROM "Tracks"
+            """).ToDictionaryAsync(track => track.Id, track => track.CanonicalMetadata);
+        Assert.Equal(firstMetadata, metadata[firstTrack]);
+        Assert.Equal(secondMetadata, metadata[secondTrack]);
+        Assert.Equal(invalidMetadata, metadata[invalidTrack]);
     }
+
+    private sealed record LegacyCredit(Guid TrackId, Guid ArtistId, string Role, int Position,
+        string CreditedName, string ArtistName);
+
+    private sealed record LegacyTrack(Guid Id, string CanonicalMetadata);
 
     private static Track NewTrack()
     {

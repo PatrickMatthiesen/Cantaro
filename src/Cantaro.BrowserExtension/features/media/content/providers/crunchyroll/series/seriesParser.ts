@@ -40,7 +40,7 @@ export interface SeriesExtractionDiagnostics {
   observedEpisodeCount: number;
 }
 
-export interface SeriesExtractionResult {
+interface SeriesExtractionResult {
   observation: SeriesCatalogObservation | null;
   diagnostics: SeriesExtractionDiagnostics;
 }

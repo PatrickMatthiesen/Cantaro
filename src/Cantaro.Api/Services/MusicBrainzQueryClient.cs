@@ -105,6 +105,7 @@ public class MusicBrainzQueryClient : IMusicBrainzQueryClient
             MbidRecording = recording.Id.ToString(),
             Isrc = recording.Isrcs?.FirstOrDefault(),
             DurationSeconds = durationSeconds,
+            FirstReleaseDate = ProviderCatalogFreshness.ParseReleaseDate(recording.FirstReleaseDate?.ToString()),
             SearchScore = searchResult.Score,
             RawMetadata = JsonSerializer.Serialize(new
             {

@@ -1,4 +1,4 @@
-export type ExtensionMessageErrorCode =
+type ExtensionMessageErrorCode =
   | 'unsupported_tab'
   | 'invalid_request'
   | 'not_authenticated'
@@ -9,7 +9,7 @@ export type ExtensionMessageErrorCode =
   | 'not_found'
   | 'unexpected';
 
-export interface ExtensionMessageError {
+interface ExtensionMessageError {
   code: ExtensionMessageErrorCode;
   message: string;
   retryable?: boolean;

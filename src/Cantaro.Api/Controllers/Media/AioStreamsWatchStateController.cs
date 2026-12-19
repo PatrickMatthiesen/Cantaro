@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json.Serialization;
 using Cantaro.Api.Configuration;
@@ -26,6 +27,7 @@ public sealed class AioStreamsWatchStateController(
 {
     private static readonly string[] Types = ["anime", "series", "movie"];
     private const int CatalogPageSize = 100;
+    private const int CatalogBatchSize = 100;
     private const int MaxGeneratedAnimeEpisodes = 2_000;
 
     private static readonly (string Id, string Status, string Name)[] StatusCatalogs =
@@ -91,7 +93,15 @@ public sealed class AioStreamsWatchStateController(
         if (catalog.Id is null) return NotFound();
 
         var skip = ParseSkip(extra);
-        var entries = await QueryCatalogEntries(pairing.UserId, catalog.Status, type)
+        var baseQuery = QueryCatalogEntries(pairing.UserId, catalog.Status, type);
+        baseQuery = type == "anime"
+            ? baseQuery.Where(entry => entry.MediaTitle!.ProviderLinks.Any(link =>
+                link.LastVerifiedAt != null
+                && (link.Provider == "imdb" || link.Provider == "simkl"
+                    || link.Provider == "anilist" || link.Provider == "myanimelist")))
+            : baseQuery.Where(entry => entry.MediaTitle!.ProviderLinks.Any(link =>
+                link.LastVerifiedAt != null && link.Provider == "imdb" && link.ExternalId.StartsWith("tt")));
+        var orderedQuery = baseQuery
             .OrderByDescending(entry => entry.UpdatedAt)
             .ThenBy(entry => entry.Id)
             .Select(entry => new
@@ -106,66 +116,119 @@ public sealed class AioStreamsWatchStateController(
                     .Where(link => link.LastVerifiedAt != null)
                     .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
                     .ToList()
-            })
-            .ToListAsync(cancellationToken);
+            });
 
         var metas = new List<CatalogMeta>();
         var skipped = 0;
+        var dbOffset = 0;
         var animeCache = new Dictionary<AnimeProviderLink, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>();
-        foreach (var entry in entries)
+        var animeEntries = new Dictionary<AnimeEntryRouteKey, BoundAnimeEntry?>();
+        while (metas.Count < CatalogPageSize)
         {
-            if (metas.Count >= CatalogPageSize) break;
-
-            var imdbId = entry.Links.FirstOrDefault(link => link.Provider == "imdb" && IsImdbId(link.ExternalId))?.ExternalId;
-            string? metaId = null;
-            int? kitsuId = null;
+            var batch = await orderedQuery
+                .Skip(dbOffset)
+                .Take(CatalogBatchSize)
+                .ToListAsync(cancellationToken);
+            if (batch.Count == 0) break;
+            dbOffset += batch.Count;
 
             if (type == "anime")
             {
-                var animeLink = SelectAnimeLink(entry.Links);
-
-                if (animeLink is not null)
+                var uncachedLinks = batch
+                    .Select(entry => SelectAnimeLink(entry.Links))
+                    .OfType<AnimeProviderLink>()
+                    .Where(link => !animeCache.ContainsKey(link))
+                    .Distinct()
+                    .ToArray();
+                if (uncachedLinks.Length > 0)
                 {
-                    if (!animeCache.TryGetValue(animeLink, out var identity))
+                    var (lookedUp, _) = await LookupLinkedAnimeBatchAsync(
+                        uncachedLinks, requireDeterminate: false, cancellationToken);
+                    foreach (var (link, identity) in lookedUp)
                     {
-                        (identity, _) = await anime.LookupLinkedAnimeAsync(animeLink.Provider, animeLink.ExternalId, cancellationToken);
-                        animeCache.Add(animeLink, identity);
-                    }
-
-                    if (identity?.Mappings is { KitsuId: > 0 } mappings)
-                    {
-                        var route = new AnimeEntryRoute(mappings, identity.Imdb?.Id ?? mappings.ImdbId);
-                        var bound = await FindAnimeEntryAsync(pairing.UserId, route, cancellationToken);
-                        if (bound?.TitleId != entry.MediaTitleId || identity.Type is "SPECIAL" or "MOVIE") continue;
-                        kitsuId = mappings.KitsuId.Value;
-                        metaId = KitsuParent(kitsuId.Value);
+                        animeCache[link] = identity;
                     }
                 }
 
-                metaId ??= imdbId;
-            }
-            else
-            {
-                metaId = imdbId;
+                var uncachedRoutes = new List<AnimeEntryRoute>();
+                var seenKeys = new HashSet<AnimeEntryRouteKey>();
+                foreach (var entry in batch)
+                {
+                    var animeLink = SelectAnimeLink(entry.Links);
+                    if (animeLink is null || !animeCache.TryGetValue(animeLink, out var identity)
+                        || identity?.Mappings is not { KitsuId: > 0 } mappings
+                        || identity.Type is "SPECIAL" or "MOVIE")
+                    {
+                        continue;
+                    }
+
+                    var route = new AnimeEntryRoute(mappings, identity.Imdb?.Id ?? mappings.ImdbId);
+                    var key = AnimeEntryRouteKey.From(route);
+                    if (!animeEntries.ContainsKey(key) && seenKeys.Add(key))
+                    {
+                        uncachedRoutes.Add(route);
+                    }
+                }
+
+                if (uncachedRoutes.Count > 0)
+                {
+                    var resolvedEntries = await FindAnimeEntriesAsync(pairing.UserId, uncachedRoutes, cancellationToken);
+                    foreach (var (key, bound) in resolvedEntries)
+                    {
+                        animeEntries[key] = bound;
+                    }
+                }
             }
 
-            if (metaId is null) continue;
-            if (skipped < skip)
+            foreach (var entry in batch)
             {
-                skipped++;
-                continue;
+                if (metas.Count >= CatalogPageSize) break;
+
+                var imdbId = entry.Links.FirstOrDefault(link => link.Provider == "imdb" && IsImdbId(link.ExternalId))?.ExternalId;
+                string? metaId = null;
+                int? kitsuId = null;
+
+                if (type == "anime")
+                {
+                    var animeLink = SelectAnimeLink(entry.Links);
+                    if (animeLink is not null && animeCache.TryGetValue(animeLink, out var identity)
+                        && identity?.Mappings is { KitsuId: > 0 } mappings)
+                    {
+                        if (identity.Type is "SPECIAL" or "MOVIE") continue;
+                        var route = new AnimeEntryRoute(mappings, identity.Imdb?.Id ?? mappings.ImdbId);
+                        var bound = animeEntries.GetValueOrDefault(AnimeEntryRouteKey.From(route));
+                        if (bound?.TitleId != entry.MediaTitleId) continue;
+                        kitsuId = mappings.KitsuId.Value;
+                        metaId = KitsuParent(kitsuId.Value);
+                    }
+
+                    metaId ??= imdbId;
+                }
+                else
+                {
+                    metaId = imdbId;
+                }
+
+                if (metaId is null) continue;
+                if (skipped < skip)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var ids = BuildMetaIds(imdbId, kitsuId, entry.Links);
+                metas.Add(new CatalogMeta(
+                    metaId,
+                    type,
+                    entry.CanonicalTitle,
+                    entry.PosterUrl,
+                    entry.BackgroundUrl,
+                    entry.Synopsis,
+                    entry.StartYear?.ToString(CultureInfo.InvariantCulture),
+                    ids.Count > 0 ? ids : null));
             }
 
-            var ids = BuildMetaIds(imdbId, kitsuId, entry.Links);
-            metas.Add(new CatalogMeta(
-                metaId,
-                type,
-                entry.CanonicalTitle,
-                entry.PosterUrl,
-                entry.BackgroundUrl,
-                entry.Synopsis,
-                entry.StartYear?.ToString(CultureInfo.InvariantCulture),
-                ids.Count > 0 ? ids : null));
+            if (batch.Count < CatalogBatchSize) break;
         }
 
         return Ok(new { metas });
@@ -423,21 +486,160 @@ public sealed class AioStreamsWatchStateController(
             .Select(row => row.Route.MetaId!).Distinct().ToArray();
         Dictionary<string, VerifiedImdbEntry> imdbEntries = imdbIds.Length == 0 ? []
             : await QueryVerifiedImdbEntries(userId, imdbIds).ToDictionaryAsync(entry => entry.ImdbId, cancellationToken);
-        // Each identity lookup and entry binding is shared across all its saved episodes.
-        var kitsuIdentities = new Dictionary<int, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>();
-        var linkedIdentities = new Dictionary<AnimeProviderLink, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>();
-        var animeLinks = new Dictionary<Guid, AnimeProviderLink?>();
-        var animeEntries = new Dictionary<AnimeEntryRoute, BoundAnimeEntry?>();
-        var currentRoutes = new HashSet<(Guid EntryId, Guid? EpisodeId, WatchRoute Route)>();
-        var identityUnavailable = false;
+
+        var imdbAnimeTitleIds = rows
+            .Where(row => row.ImdbTvTitleId is null
+                && !(row.Route.Type is "anime" or "series" && TryParseKitsuEpisode(row.Route.VideoId, out _, out _))
+                && MatchesImdbRoute(row.Route)
+                && row.Route.Type != "movie"
+                && imdbEntries.TryGetValue(row.Route.MetaId!, out var linked)
+                && linked.Id == row.MediaLibraryEntryId && linked.TitleId == row.MediaTitleId
+                && linked.Kind == MediaKinds.Anime)
+            .Select(row => row.MediaTitleId)
+            .Distinct()
+            .ToArray();
+        var animeLinks = await FindAnimeLinksAsync(imdbAnimeTitleIds, cancellationToken);
+
+        var libraryEntries = pairing.SyncLibraryWatchState
+            ? await db.MediaLibraryEntries.AsNoTracking()
+                .Where(entry => entry.UserId == userId
+                    && (entry.Status == MediaLibraryStatuses.Current || entry.Status == MediaLibraryStatuses.Completed))
+                .Select(entry => new
+                {
+                    entry.Id,
+                    entry.MediaTitleId,
+                    entry.Status,
+                    entry.ProgressEpisodes,
+                    entry.LastLocalEditAt,
+                    entry.UpdatedAt,
+                    entry.MediaTitle!.MediaKind,
+                    entry.MediaTitle.Format,
+                    entry.MediaTitle.EpisodeCount,
+                    LastKnownAnimeEpisode = entry.MediaTitle.MediaKind == MediaKinds.Anime
+                        && (entry.MediaTitle.EpisodeCount == null || entry.MediaTitle.EpisodeCount <= 0)
+                        ? entry.MediaTitle.Episodes.Max(episode => (int?)episode.EpisodeNumber)
+                        : null,
+                    Links = entry.MediaTitle.ProviderLinks
+                        .Where(link => link.LastVerifiedAt != null)
+                        .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
+                        .ToList()
+                })
+                .ToListAsync(cancellationToken)
+            : [];
+
+        var kitsuIdsToLookup = new HashSet<int>();
         foreach (var row in rows)
         {
-            if (row.ImdbTvTitleId is not null
-                ? row.MediaEpisodeId is { } id && tvRoutes.GetValueOrDefault(id) == row.Route.VideoId
-                : await IsCurrentRouteAsync(row.MediaLibraryEntryId, row.MediaTitleId, row.EpisodeNumber, row.Route))
-                currentRoutes.Add((row.MediaLibraryEntryId, row.MediaEpisodeId, row.Route));
-            // Successful pulls replace imported state. An outage must not publish an incomplete snapshot.
-            if (identityUnavailable) return StatusCode(StatusCodes.Status503ServiceUnavailable);
+            if (row.ImdbTvTitleId is null
+                && row.Route.Type is "anime" or "series"
+                && TryParseKitsuEpisode(row.Route.VideoId, out var kitsuId, out _))
+            {
+                kitsuIdsToLookup.Add(kitsuId);
+            }
+        }
+
+        var linkedAnimeToLookup = new HashSet<AnimeProviderLink>();
+        foreach (var link in animeLinks.Values)
+        {
+            if (link is not null) linkedAnimeToLookup.Add(link);
+        }
+        foreach (var entry in libraryEntries)
+        {
+            if (entry.MediaKind == MediaKinds.Anime && entry.Format != MediaFormats.Movie
+                && entry.Format != MediaFormats.Special
+                && SelectAnimeLink(entry.Links) is { } animeLink)
+            {
+                linkedAnimeToLookup.Add(animeLink);
+            }
+        }
+
+        // Successful pulls replace imported state. An outage must not publish an incomplete snapshot.
+        var (kitsuIdentities, kitsuUnavailable) = await LookupKitsuBatchAsync(
+            kitsuIdsToLookup, requireDeterminate: true, cancellationToken);
+        if (kitsuUnavailable) return StatusCode(StatusCodes.Status503ServiceUnavailable);
+
+        var (linkedIdentities, linkedUnavailable) = await LookupLinkedAnimeBatchAsync(
+            linkedAnimeToLookup, requireDeterminate: true, cancellationToken);
+        if (linkedUnavailable) return StatusCode(StatusCodes.Status503ServiceUnavailable);
+
+        var routesToResolve = new List<AnimeEntryRoute>();
+        var routeKeys = new HashSet<AnimeEntryRouteKey>();
+        var resolvedRowRoutes = new Dictionary<(Guid EntryId, Guid? EpisodeId, WatchRoute Route), AnimeEpisodeRoute>();
+        foreach (var row in rows)
+        {
+            if (row.ImdbTvTitleId is not null) continue;
+            AnimeEpisodeRoute? resolved;
+            if (row.Route.Type is "anime" or "series" && TryParseKitsuEpisode(row.Route.VideoId, out var kitsuId, out var kitsuNumber))
+            {
+                resolved = ResolveKitsuRoute(row.Route, kitsuId, kitsuNumber, kitsuIdentities.GetValueOrDefault(kitsuId));
+            }
+            else if (MatchesImdbRoute(row.Route)
+                && imdbEntries.TryGetValue(row.Route.MetaId!, out var linked)
+                && linked.Id == row.MediaLibraryEntryId && linked.TitleId == row.MediaTitleId
+                && row.Route.Type != "movie"
+                && linked.Kind == MediaKinds.Anime
+                && animeLinks.TryGetValue(row.MediaTitleId, out var link) && link is not null)
+            {
+                resolved = ResolveImdbAnimeRoute(row.Route, row.MediaLibraryEntryId, linkedIdentities.GetValueOrDefault(link));
+            }
+            else
+            {
+                continue;
+            }
+
+            if (resolved is null || resolved.Number != row.EpisodeNumber) continue;
+            resolvedRowRoutes[(row.MediaLibraryEntryId, row.MediaEpisodeId, row.Route)] = resolved;
+            var key = AnimeEntryRouteKey.From(resolved.Entry);
+            if (routeKeys.Add(key))
+            {
+                routesToResolve.Add(resolved.Entry);
+            }
+        }
+
+        foreach (var entry in libraryEntries)
+        {
+            if (entry.MediaKind != MediaKinds.Anime || entry.Format == MediaFormats.Movie || entry.Format == MediaFormats.Special)
+                continue;
+            var animeLink = SelectAnimeLink(entry.Links);
+            if (animeLink is null) continue;
+            var identity = linkedIdentities.GetValueOrDefault(animeLink);
+            if (identity?.Mappings is not { KitsuId: > 0 } mappings || identity.Type is "SPECIAL" or "MOVIE")
+                continue;
+            var route = new AnimeEntryRoute(mappings, identity.Imdb?.Id ?? mappings.ImdbId);
+            if (routeKeys.Add(AnimeEntryRouteKey.From(route)))
+            {
+                routesToResolve.Add(route);
+            }
+        }
+
+        var animeEntries = await FindAnimeEntriesAsync(userId, routesToResolve, cancellationToken);
+        var currentRoutes = new HashSet<(Guid EntryId, Guid? EpisodeId, WatchRoute Route)>();
+        foreach (var row in rows)
+        {
+            var rowKey = (row.MediaLibraryEntryId, row.MediaEpisodeId, row.Route);
+            bool isCurrent;
+            if (row.ImdbTvTitleId is not null)
+            {
+                isCurrent = row.MediaEpisodeId is { } id && tvRoutes.GetValueOrDefault(id) == row.Route.VideoId;
+            }
+            else if (resolvedRowRoutes.TryGetValue(rowKey, out var resolved))
+            {
+                var bound = animeEntries.GetValueOrDefault(AnimeEntryRouteKey.From(resolved.Entry));
+                isCurrent = bound?.Id == row.MediaLibraryEntryId && bound.TitleId == row.MediaTitleId;
+            }
+            else
+            {
+                isCurrent = row.Route.Type == "movie"
+                    && MatchesImdbRoute(row.Route)
+                    && imdbEntries.TryGetValue(row.Route.MetaId!, out var linked)
+                    && linked.Id == row.MediaLibraryEntryId && linked.TitleId == row.MediaTitleId
+                    && linked.IsMovie && row.EpisodeNumber is null;
+            }
+
+            if (isCurrent)
+            {
+                currentRoutes.Add(rowKey);
+            }
         }
 
         var media = rows.ToLookup(row => (row.MediaLibraryEntryId, row.MediaEpisodeId));
@@ -463,34 +665,11 @@ public sealed class AioStreamsWatchStateController(
 
         SortedDictionary<string, WatchCount>? counts = null;
         List<NextUpItem>? nextUp = null;
+        var watchedAnimeRanges = new SortedDictionary<int, int>();
         if (pairing.SyncLibraryWatchState)
         {
             counts = new SortedDictionary<string, WatchCount>(StringComparer.Ordinal);
             nextUp = [];
-            var libraryEntries = await db.MediaLibraryEntries.AsNoTracking()
-                .Where(entry => entry.UserId == userId
-                    && (entry.Status == MediaLibraryStatuses.Current || entry.Status == MediaLibraryStatuses.Completed))
-                .Select(entry => new
-                {
-                    entry.Id,
-                    entry.MediaTitleId,
-                    entry.Status,
-                    entry.ProgressEpisodes,
-                    entry.LastLocalEditAt,
-                    entry.UpdatedAt,
-                    entry.MediaTitle!.MediaKind,
-                    entry.MediaTitle.Format,
-                    entry.MediaTitle.EpisodeCount,
-                    LastKnownAnimeEpisode = entry.MediaTitle.MediaKind == MediaKinds.Anime
-                        && (entry.MediaTitle.EpisodeCount == null || entry.MediaTitle.EpisodeCount <= 0)
-                        ? entry.MediaTitle.Episodes.Max(episode => (int?)episode.EpisodeNumber)
-                        : null,
-                    Links = entry.MediaTitle.ProviderLinks
-                        .Where(link => link.LastVerifiedAt != null)
-                        .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId))
-                        .ToList()
-                })
-                .ToListAsync(cancellationToken);
 
             var syncTvTitleIds = libraryEntries
                 .Where(entry => entry.MediaKind == MediaKinds.Series
@@ -554,22 +733,12 @@ public sealed class AioStreamsWatchStateController(
                     var animeLink = SelectAnimeLink(entry.Links);
                     if (animeLink is null) continue;
 
-                    if (!linkedIdentities.TryGetValue(animeLink, out var identity))
-                    {
-                        (identity, identityUnavailable) = await anime.LookupLinkedAnimeAsync(animeLink.Provider, animeLink.ExternalId,
-                            cancellationToken, requireDeterminate: true);
-                        linkedIdentities.Add(animeLink, identity);
-                    }
-                    if (identityUnavailable) return StatusCode(StatusCodes.Status503ServiceUnavailable);
+                    var identity = linkedIdentities.GetValueOrDefault(animeLink);
                     if (identity?.Mappings is not { KitsuId: > 0 } mappings
                         || identity.Type is "SPECIAL" or "MOVIE") continue;
 
                     var route = new AnimeEntryRoute(mappings, identity.Imdb?.Id ?? mappings.ImdbId);
-                    if (!animeEntries.TryGetValue(route, out var bound))
-                    {
-                        bound = await FindAnimeEntryAsync(userId, route, cancellationToken);
-                        animeEntries.Add(route, bound);
-                    }
+                    var bound = animeEntries.GetValueOrDefault(AnimeEntryRouteKey.From(route));
                     if (bound?.Id != entry.Id) continue;
 
                     var kitsuId = mappings.KitsuId.Value;
@@ -580,8 +749,10 @@ public sealed class AioStreamsWatchStateController(
                     var watchedCount = entry.Status == MediaLibraryStatuses.Completed ? knownEpisodes : Math.Min(progress, knownEpisodes);
                     watchedCount = Math.Min(watchedCount, MaxGeneratedAnimeEpisodes);
 
-                    for (var episodeNumber = 1; episodeNumber <= watchedCount; episodeNumber++)
-                        watchedSet.Add(FormattableString.Invariant($"kitsu:{kitsuId}:{episodeNumber}"));
+                    if (watchedCount > 0)
+                    {
+                        watchedAnimeRanges[kitsuId] = Math.Max(watchedAnimeRanges.GetValueOrDefault(kitsuId), watchedCount);
+                    }
 
                     if (watchedCount > 0 || total > 0)
                         counts[kitsuMeta] = new WatchCount(watchedCount, total);
@@ -605,62 +776,27 @@ public sealed class AioStreamsWatchStateController(
             nextUp = [.. nextUp.OrderByDescending(item => item.At).ThenBy(item => item.VideoId, StringComparer.Ordinal)];
         }
 
-        var watched = watchedSet.Order(StringComparer.Ordinal).ToArray();
-        var versionSeed = BuildWatchStateVersionSeed(watched, counts, nextUp);
+        // Hash library anime as ranges so unchanged polls do not expand every episode ID.
+        watchedSet.RemoveWhere(id => TryParseKitsuEpisode(id, out var kitsuId, out var episode)
+            && episode <= watchedAnimeRanges.GetValueOrDefault(kitsuId)
+            && id == FormattableString.Invariant($"kitsu:{kitsuId}:{episode}"));
+        var versionSeed = BuildWatchStateVersionSeed(watchedSet.Order(StringComparer.Ordinal), counts, nextUp, watchedAnimeRanges);
         var version = AioStreamsWatchState.HashToken(versionSeed);
         if (since == version)
             return Ok(new { version, items });
 
+        foreach (var (kitsuId, lastWatched) in watchedAnimeRanges)
+        {
+            for (var episode = 1; episode <= lastWatched; episode++)
+                watchedSet.Add(FormattableString.Invariant($"kitsu:{kitsuId}:{episode}"));
+        }
+        var watched = watchedSet.Order(StringComparer.Ordinal).ToArray();
         var watchedPayload = new WatchedPayload(
             watched.Where(id => !id.Contains(':')).ToArray(),
             watched.Where(id => id.Contains(':')).ToArray(),
             counts is { Count: > 0 } ? counts : null,
             nextUp is { Count: > 0 } ? nextUp.ToArray() : null);
         return Ok(new { version, items, watched = watchedPayload });
-
-        async Task<bool> IsCurrentRouteAsync(Guid entryId, Guid titleId, int? episodeNumber, WatchRoute route)
-        {
-            AnimeEpisodeRoute? resolved;
-            if (route.Type is "anime" or "series" && TryParseKitsuEpisode(route.VideoId, out var kitsuId, out var kitsuNumber))
-            {
-                if (!kitsuIdentities.TryGetValue(kitsuId, out var identity))
-                {
-                    (identity, identityUnavailable) = await anime.LookupKitsuAsync(kitsuId, cancellationToken, requireDeterminate: true);
-                    kitsuIdentities.Add(kitsuId, identity);
-                }
-                resolved = ResolveKitsuRoute(route, kitsuId, kitsuNumber, identity);
-            }
-            else
-            {
-                if (!MatchesImdbRoute(route) || !imdbEntries.TryGetValue(route.MetaId!, out var linked)
-                    || linked.Id != entryId || linked.TitleId != titleId) return false;
-                if (route.Type == "movie") return linked.IsMovie && episodeNumber is null;
-                if (linked.Kind != MediaKinds.Anime) return false;
-
-                if (!animeLinks.TryGetValue(titleId, out var link))
-                {
-                    link = await FindAnimeLinkAsync(titleId, cancellationToken);
-                    animeLinks.Add(titleId, link);
-                }
-                if (link is null) return false;
-                if (!linkedIdentities.TryGetValue(link, out var identity))
-                {
-                    (identity, identityUnavailable) = await anime.LookupLinkedAnimeAsync(link.Provider, link.ExternalId,
-                        cancellationToken, requireDeterminate: true);
-                    linkedIdentities.Add(link, identity);
-                }
-                resolved = ResolveImdbAnimeRoute(route, entryId, identity);
-            }
-
-            // The receipt join identifies the canonical episode uniquely within its title and episode number.
-            if (resolved is null || resolved.Number != episodeNumber) return false;
-            if (!animeEntries.TryGetValue(resolved.Entry, out var bound))
-            {
-                bound = await FindAnimeEntryAsync(userId, resolved.Entry, cancellationToken);
-                animeEntries.Add(resolved.Entry, bound);
-            }
-            return bound?.Id == entryId && bound.TitleId == titleId;
-        }
     }
 
     private Task<int?> ResolveUserAsync(CancellationToken cancellationToken)
@@ -761,15 +897,18 @@ public sealed class AioStreamsWatchStateController(
     }
 
     private static string BuildWatchStateVersionSeed(
-        string[] watched,
+        IEnumerable<string> watched,
         SortedDictionary<string, WatchCount>? counts,
-        List<NextUpItem>? nextUp)
+        List<NextUpItem>? nextUp,
+        SortedDictionary<int, int> watchedAnimeRanges)
     {
-        if (counts is not { Count: > 0 } && nextUp is not { Count: > 0 })
-            return string.Join('\n', watched);
-
-        var lines = new List<string>(watched.Length + (counts?.Count ?? 0) + (nextUp?.Count ?? 0) + 2);
-        lines.AddRange(watched);
+        var lines = watched.ToList();
+        if (watchedAnimeRanges.Count > 0)
+        {
+            lines.Add("--anime-ranges--");
+            foreach (var (kitsuId, lastWatched) in watchedAnimeRanges)
+                lines.Add(FormattableString.Invariant($"{kitsuId}={lastWatched}"));
+        }
         if (counts is { Count: > 0 })
         {
             lines.Add("--counts--");
@@ -943,9 +1082,123 @@ public sealed class AioStreamsWatchStateController(
 
     private async Task<AnimeProviderLink?> FindAnimeLinkAsync(Guid titleId, CancellationToken cancellationToken)
     {
-        var links = await db.MediaProviderLinks.Where(link => link.MediaTitleId == titleId && link.LastVerifiedAt != null)
+        var links = await db.MediaProviderLinks.AsNoTracking()
+            .Where(link => link.MediaTitleId == titleId && link.LastVerifiedAt != null)
             .Select(link => new AnimeProviderLink(link.Provider, link.ExternalId)).ToListAsync(cancellationToken);
         return SelectAnimeLink(links);
+    }
+
+    private async Task<Dictionary<Guid, AnimeProviderLink?>> FindAnimeLinksAsync(
+        Guid[] titleIds, CancellationToken cancellationToken)
+    {
+        if (titleIds.Length == 0) return [];
+
+        var rows = await db.MediaProviderLinks.AsNoTracking()
+            .Where(link => titleIds.Contains(link.MediaTitleId) && link.LastVerifiedAt != null
+                && (link.Provider == "simkl" || link.Provider == "anilist" || link.Provider == "myanimelist"))
+            .Select(link => new { link.MediaTitleId, link.Provider, link.ExternalId })
+            .ToListAsync(cancellationToken);
+        var byTitle = rows.GroupBy(row => row.MediaTitleId)
+            .ToDictionary(
+                group => group.Key,
+                group => SelectAnimeLink(group.Select(row => new AnimeProviderLink(row.Provider, row.ExternalId))));
+        var result = new Dictionary<Guid, AnimeProviderLink?>(titleIds.Length);
+        foreach (var titleId in titleIds)
+        {
+            result[titleId] = byTitle.GetValueOrDefault(titleId);
+        }
+        return result;
+    }
+
+    private async Task<(Dictionary<int, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?> Results, bool Unavailable)> LookupKitsuBatchAsync(
+        IReadOnlyCollection<int> kitsuIds,
+        bool requireDeterminate,
+        CancellationToken cancellationToken)
+    {
+        if (kitsuIds.Count == 0) return ([], false);
+
+        var results = new ConcurrentDictionary<int, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>();
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var unavailable = 0;
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = AioStreamsAnimeEnricher.MaxConcurrentLookups,
+            CancellationToken = linkedCts.Token
+        };
+
+        try
+        {
+            await Parallel.ForEachAsync(kitsuIds, parallelOptions, async (kitsuId, token) =>
+            {
+                var (identity, isUnavailable) = await anime.LookupKitsuAsync(kitsuId, token, requireDeterminate);
+                if (isUnavailable)
+                {
+                    if (Interlocked.Exchange(ref unavailable, 1) == 0 && requireDeterminate)
+                    {
+                        await linkedCts.CancelAsync();
+                    }
+                    return;
+                }
+
+                results[kitsuId] = identity;
+            });
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref unavailable) == 1)
+        {
+            return ([], true);
+        }
+
+        return Volatile.Read(ref unavailable) == 1
+            ? ([], true)
+            : (new Dictionary<int, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>(results), false);
+    }
+
+    private async Task<(Dictionary<AnimeProviderLink, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?> Results, bool Unavailable)> LookupLinkedAnimeBatchAsync(
+        IReadOnlyCollection<AnimeProviderLink> links,
+        bool requireDeterminate,
+        CancellationToken cancellationToken)
+    {
+        if (links.Count == 0) return ([], false);
+
+        var results = new ConcurrentDictionary<AnimeProviderLink, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>();
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var unavailable = 0;
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = AioStreamsAnimeEnricher.MaxConcurrentLookups,
+            CancellationToken = linkedCts.Token
+        };
+
+        try
+        {
+            await Parallel.ForEachAsync(links, parallelOptions, async (link, token) =>
+            {
+                var (identity, isUnavailable) = await anime.LookupLinkedAnimeAsync(
+                    link.Provider, link.ExternalId, token, requireDeterminate);
+                if (isUnavailable)
+                {
+                    if (Interlocked.Exchange(ref unavailable, 1) == 0 && requireDeterminate)
+                    {
+                        await linkedCts.CancelAsync();
+                    }
+                    if (!requireDeterminate)
+                    {
+                        results[link] = identity;
+                    }
+                    return;
+                }
+
+                results[link] = identity;
+            });
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref unavailable) == 1)
+        {
+            return ([], true);
+        }
+
+        return requireDeterminate && Volatile.Read(ref unavailable) == 1
+            ? ([], true)
+            : (new Dictionary<AnimeProviderLink, AioStreamsAnimeEnricher.AioStreamsAnimeEntry?>(results), Volatile.Read(ref unavailable) == 1);
     }
 
     private static AnimeProviderLink? SelectAnimeLink(IEnumerable<AnimeProviderLink> links) =>
@@ -998,6 +1251,195 @@ public sealed class AioStreamsWatchStateController(
                 && episode.EpisodeNumber == number)
             .Select(episode => episode.Id).SingleAsync(cancellationToken);
         return new BoundEpisode(entry.Id, canonicalId);
+    }
+
+    private async Task<Dictionary<AnimeEntryRouteKey, BoundAnimeEntry?>> FindAnimeEntriesAsync(
+        int userId,
+        IReadOnlyCollection<AnimeEntryRoute> routes,
+        CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<AnimeEntryRouteKey, BoundAnimeEntry?>(routes.Count);
+        if (routes.Count == 0) return result;
+
+        var parsedRoutes = new List<(AnimeEntryRouteKey Key, AnimeEntryRoute Route, string? Simkl, string? AniList, string? Mal)>(routes.Count);
+        var simklIdentities = new List<MediaCatalogIdentity>();
+        var anilistIds = new HashSet<string>(StringComparer.Ordinal);
+        var malIds = new HashSet<string>(StringComparer.Ordinal);
+        var mixedImdbIds = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var route in routes)
+        {
+            var key = AnimeEntryRouteKey.From(route);
+            if (!result.TryAdd(key, null)) continue;
+
+            var (identity, imdb, _, hasMixedImdbParent) = route;
+            var simkl = identity.SimklId is > 0 ? FormattableString.Invariant($"anime:{identity.SimklId.Value}") : null;
+            if (simkl is not null && MediaProviderIdentitySafety.IsSyncHeld("simkl", simkl)) simkl = null;
+            var anilist = identity.AniListId is > 0 ? identity.AniListId.Value.ToString(CultureInfo.InvariantCulture) : null;
+            var mal = identity.MalId is > 0 ? $"anime:{identity.MalId.Value}" : null;
+
+            if (simkl is null && anilist is null && mal is null) continue;
+
+            if (simkl is not null) simklIdentities.Add(new MediaCatalogIdentity("simkl", simkl));
+            if (anilist is not null) anilistIds.Add(anilist);
+            if (mal is not null) malIds.Add(mal);
+            if (hasMixedImdbParent && imdb is not null) mixedImdbIds.Add(imdb);
+            parsedRoutes.Add((key, route, simkl, anilist, mal));
+        }
+
+        if (parsedRoutes.Count == 0) return result;
+
+        var simklAliasesByCanonical = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        if (simklIdentities.Count > 0)
+        {
+            var rawAliases = await MediaProviderIdentitySafety.FindSimklAliasIdsAsync(db, simklIdentities, cancellationToken);
+            foreach (var rawAlias in rawAliases)
+            {
+                if (SimklJson.TryParseId(rawAlias, out var parsed))
+                {
+                    if (!simklAliasesByCanonical.TryGetValue(parsed.ProviderMediaId, out var list))
+                    {
+                        list = [];
+                        simklAliasesByCanonical[parsed.ProviderMediaId] = list;
+                    }
+                    list.Add(rawAlias);
+                }
+            }
+        }
+
+        var allSimklIds = simklIdentities
+            .Select(identity => identity.ProviderMediaId)
+            .Concat(simklAliasesByCanonical.Values.SelectMany(list => list))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        var allAniListIds = anilistIds.ToArray();
+        var allMalIds = malIds.ToArray();
+        var allMixedImdbIds = mixedImdbIds.ToArray();
+
+        var matchedLinks = await db.MediaProviderLinks.AsNoTracking()
+            .Where(link =>
+                (allSimklIds.Length > 0 && link.Provider == "simkl" && allSimklIds.Contains(link.ExternalId))
+                || (allAniListIds.Length > 0 && link.Provider == "anilist" && allAniListIds.Contains(link.ExternalId))
+                || (allMalIds.Length > 0 && link.Provider == "myanimelist" && allMalIds.Contains(link.ExternalId))
+                || (allMixedImdbIds.Length > 0 && link.Provider == "imdb" && link.LastVerifiedAt != null && allMixedImdbIds.Contains(link.ExternalId)))
+            .Select(link => new { link.Provider, link.ExternalId, link.MediaTitleId, Verified = link.LastVerifiedAt != null })
+            .ToListAsync(cancellationToken);
+
+        var linksByProviderExternalId = matchedLinks
+            .GroupBy(link => (link.Provider, link.ExternalId))
+            .ToDictionary(group => group.Key, group => group.ToList());
+
+        var routeCandidates = new List<(AnimeEntryRouteKey Key, AnimeEntryRoute Route, string? Simkl, string? AniList, string? Mal, Guid TitleId)>();
+        var candidateTitleIds = new HashSet<Guid>();
+        foreach (var item in parsedRoutes)
+        {
+            Guid? matchedTitleId = null;
+            var multipleTitles = false;
+            var hasVerified = false;
+
+            void Accumulate(string provider, string externalId)
+            {
+                if (!linksByProviderExternalId.TryGetValue((provider, externalId), out var matches)) return;
+                foreach (var match in matches)
+                {
+                    if (matchedTitleId is null) matchedTitleId = match.MediaTitleId;
+                    else if (matchedTitleId.Value != match.MediaTitleId) multipleTitles = true;
+                    if (match.Verified) hasVerified = true;
+                }
+            }
+
+            if (item.Simkl is not null)
+            {
+                Accumulate("simkl", item.Simkl);
+                if (simklAliasesByCanonical.TryGetValue(item.Simkl, out var aliases))
+                {
+                    foreach (var alias in aliases) Accumulate("simkl", alias);
+                }
+            }
+            if (item.AniList is not null) Accumulate("anilist", item.AniList);
+            if (item.Mal is not null) Accumulate("myanimelist", item.Mal);
+
+            if (matchedTitleId is not { } titleId || multipleTitles || !hasVerified) continue;
+
+            if (item.Route.HasMixedImdbParent && item.Route.Imdb is not null
+                && linksByProviderExternalId.TryGetValue(("imdb", item.Route.Imdb), out var imdbMatches)
+                && imdbMatches.Any(match => match.Verified && match.MediaTitleId != titleId))
+            {
+                continue;
+            }
+
+            routeCandidates.Add((item.Key, item.Route, item.Simkl, item.AniList, item.Mal, titleId));
+            candidateTitleIds.Add(titleId);
+        }
+
+        if (candidateTitleIds.Count == 0) return result;
+
+        var titleIdArray = candidateTitleIds.ToArray();
+        var allTitleLinks = await db.MediaProviderLinks.AsNoTracking()
+            .Where(link => titleIdArray.Contains(link.MediaTitleId)
+                && (link.Provider == "simkl" || link.Provider == "anilist"
+                    || link.Provider == "myanimelist" || link.Provider == "imdb"))
+            .Select(link => new { link.MediaTitleId, link.Provider, link.ExternalId, Verified = link.LastVerifiedAt != null })
+            .ToListAsync(cancellationToken);
+        var linksByTitle = allTitleLinks.ToLookup(link => link.MediaTitleId);
+
+        var nonConflictingRoutes = new List<(AnimeEntryRouteKey Key, AnimeEntryRoute Route, Guid TitleId)>();
+        var finalTitleIds = new HashSet<Guid>();
+        foreach (var candidate in routeCandidates)
+        {
+            var titleLinks = linksByTitle[candidate.TitleId];
+            var hasConflict = false;
+            var hasVerifiedImdb = candidate.Route.ImdbEntryId is null;
+            foreach (var link in titleLinks)
+            {
+                if (!hasVerifiedImdb && link.Provider == "imdb" && link.ExternalId == candidate.Route.Imdb && link.Verified)
+                {
+                    hasVerifiedImdb = true;
+                }
+
+                var potentiallyConflicting =
+                    (candidate.Simkl != null && link.Provider == "simkl")
+                    || (candidate.AniList != null && link.Provider == "anilist" && link.ExternalId != candidate.AniList)
+                    || (candidate.Mal != null && link.Provider == "myanimelist" && link.ExternalId != candidate.Mal)
+                    || (candidate.Route.Imdb != null && link.Provider == "imdb" && link.ExternalId != candidate.Route.Imdb);
+                if (!potentiallyConflicting) continue;
+
+                if (!MediaProviderIdentitySafety.IsSyncHeld(link.Provider, link.ExternalId)
+                    && !(link.Provider == "simkl" && SimklJson.TryParseId(link.ExternalId, out var parsed)
+                        && parsed.ProviderMediaId == candidate.Simkl))
+                {
+                    hasConflict = true;
+                    break;
+                }
+            }
+
+            if (hasConflict || !hasVerifiedImdb) continue;
+
+            nonConflictingRoutes.Add((candidate.Key, candidate.Route, candidate.TitleId));
+            finalTitleIds.Add(candidate.TitleId);
+        }
+
+        if (finalTitleIds.Count == 0) return result;
+
+        var finalTitleIdArray = finalTitleIds.ToArray();
+        var entriesByTitle = await db.MediaLibraryEntries.AsNoTracking()
+            .Where(entry => finalTitleIdArray.Contains(entry.MediaTitleId) && entry.UserId == userId
+                && entry.MediaTitle!.MediaKind == MediaKinds.Anime
+                && entry.MediaTitle.PrimaryProgressDimension == MediaProgressDimensions.Episode
+                && entry.MediaTitle.Format != MediaFormats.Movie && entry.MediaTitle.Format != MediaFormats.Special)
+            .Select(entry => new BoundAnimeEntry(entry.Id, entry.MediaTitleId, null))
+            .ToDictionaryAsync(entry => entry.TitleId, cancellationToken);
+
+        foreach (var (key, route, titleId) in nonConflictingRoutes)
+        {
+            if (entriesByTitle.TryGetValue(titleId, out var entry)
+                && (route.ImdbEntryId is null || entry.Id == route.ImdbEntryId.Value))
+            {
+                result[key] = entry;
+            }
+        }
+
+        return result;
     }
 
     private async Task<BoundAnimeEntry?> FindAnimeEntryAsync(int userId, AnimeEntryRoute route,
@@ -1117,6 +1559,23 @@ public sealed class AioStreamsWatchStateController(
 
     private sealed record AnimeEntryRoute(AioStreamsAnimeEnricher.AioStreamsMappings Identity,
         string? Imdb, Guid? ImdbEntryId = null, bool HasMixedImdbParent = false);
+
+    private readonly record struct AnimeEntryRouteKey(
+        int? SimklId,
+        int? AniListId,
+        int? MalId,
+        string? Imdb,
+        Guid? ImdbEntryId,
+        bool HasMixedImdbParent)
+    {
+        public static AnimeEntryRouteKey From(AnimeEntryRoute route) => new(
+            route.Identity.SimklId,
+            route.Identity.AniListId,
+            route.Identity.MalId,
+            route.Imdb,
+            route.ImdbEntryId,
+            route.HasMixedImdbParent);
+    }
 
     private sealed record AnimeEpisodeRoute(int Number, AnimeEntryRoute Entry);
 

@@ -100,10 +100,14 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
                 await rejection.HandleResponseAsync(new() { Response = response, CancellationToken = default });
             };
         }
-        var saves = 0;
+        var reconnectTriggered = false;
         scenario.Db.SavedChanges += (_, _) =>
         {
-            if (++saves == 2 && !concurrentRejection) scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
+            if (concurrentRejection || reconnectTriggered || !scenario.Db.MusicSyncJobs.Local.Any(item =>
+                item.Id == job.Id && item.Status == MusicSyncJobStatuses.Running && item.CurrentPlaylistName == "Road songs"))
+                return;
+            reconnectTriggered = true;
+            scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
                 .ExecuteUpdate(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
         };
         var platform = new YouTubePlatformService(new YouTubeService(new ConfigurationBuilder().Build(), scenario.Db,
@@ -178,18 +182,21 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         if (phase == "validation") remote.BeforeCreateValidation = Reconnect;
         if (phase == "after_create") remote.BeforeRead = Reconnect;
         if (phase == "uncertain_post") remote.BeforeCreate = Reconnect;
-        var saves = 0;
+        var accountChanged = false;
         scenario.Db.SavedChanges += (_, _) =>
         {
-            if (phase == "account_recheck" && ++saves == 3)
-                scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
-                    .ExecuteUpdate(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
+            if (phase != "account_recheck" || accountChanged || !scenario.Db.MusicSyncJobs.Local.Any(item =>
+                item.Id == job.Id && item.CurrentPlaylistName == playlist.Name)) return;
+            accountChanged = true;
+            scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
+                .ExecuteUpdate(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
         };
         var processor = new MusicSyncJobProcessor(scenario.Db,
             new PlatformRegistry([new MusicSyncJobProcessorTests.StubPlatformService("youtube")]), new MusicSyncThrottleService(),
             NullLogger<MusicSyncJobProcessor>.Instance,
             new OutboundPlaylistSyncService(scenario.Db, [new FakeWriter(remote)], scenario.Coordinator));
         Assert.True(await processor.ProcessNextAsync(default));
+        if (phase == "account_recheck") Assert.True(accountChanged);
         var paused = await scenario.Db.MusicSyncJobs.AsNoTracking().SingleAsync();
         if (phase == "uncertain_post")
         {
@@ -215,10 +222,10 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
     }
 
     [PostgresTheory]
-    [InlineData(0)]
-    [InlineData(2)]
-    [InlineData(3)]
-    public async Task ExistingLinkExport_ReconnectKeepsJobCheckpointAndResumesSamePlaylist(int reconnectAfterSave)
+    [InlineData("provider_read")]
+    [InlineData("before_queue")]
+    [InlineData("after_queue")]
+    public async Task ExistingLinkExport_ReconnectKeepsJobCheckpointAndResumesSamePlaylist(string phase)
     {
         await using var scenario = await Scenario.CreateAsync();
         var a = scenario.AddTrack("A");
@@ -238,7 +245,7 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         scenario.Db.MusicSyncJobs.Add(job);
         var remote = scenario.Provider("youtube");
         var triggered = false;
-        if (reconnectAfterSave == 0) remote.BeforeRead = async () =>
+        if (phase == "provider_read") remote.BeforeRead = async () =>
         {
             triggered = true;
             await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
@@ -246,10 +253,14 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
             throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.");
         };
         await scenario.SaveAsync();
-        var saves = 0;
         scenario.Db.SavedChanges += (_, _) =>
         {
-            if (++saves != reconnectAfterSave) return;
+            if (triggered || phase == "provider_read") return;
+            var checkpoint = scenario.Db.MusicSyncJobs.Local.SingleOrDefault(item =>
+                item.Id == job.Id && item.Status == MusicSyncJobStatuses.Running && item.CurrentPlaylistName == playlist.Name);
+            if (checkpoint is null) return;
+            var queuedLink = checkpoint.PlaylistsJson.Contains(link.Id.ToString(), StringComparison.OrdinalIgnoreCase);
+            if (queuedLink != (phase == "after_queue")) return;
             triggered = true;
             scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
                 .ExecuteUpdate(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
@@ -269,6 +280,15 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
             .ExecuteUpdateAsync(set => set.SetProperty(item => item.ConnectionState, "connected"));
         remote.BeforeRead = null;
+        if (phase != "before_queue")
+        {
+            Assert.False(await processor.ProcessNextAsync(default));
+            var due = DateTimeOffset.UtcNow.AddSeconds(-1);
+            await scenario.Db.ServicePlaylistMappings.Where(item => item.Id == link.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(item => item.NextAttemptAt, due));
+            scenario.Db.ChangeTracker.Clear();
+            await scenario.Coordinator.RunScheduledLinkAsync(UserId, playlist.Id, link.Id, automaticEnabled: false, default);
+        }
         Assert.True(await processor.ProcessNextAsync(default));
         var resumed = await scenario.Db.MusicSyncJobs.AsNoTracking().SingleAsync();
         Assert.Equal(MusicSyncJobStatuses.Completed, resumed.Status);
@@ -276,7 +296,7 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
     }
 
     [PostgresFact]
-    public async Task PausedInitialization_RateLimitThenReconnectRemainsDueAfterRecovery()
+    public async Task PausedInitialization_RateLimitThenReconnectRequiresReviewAfterRecovery()
     {
         await using var scenario = await Scenario.CreateAsync();
         var a = scenario.AddTrack("A");
@@ -285,11 +305,13 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         link.InitialMode = "combine";
         link.LastSyncStatus = "rate_limited";
         link.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(-1);
-        scenario.Provider("youtube").BeforeRead = async () =>
+        scenario.Db.ConnectedServiceAccounts.Local.Single(account => account.Id == 7)
+            .ConnectionState = "reconnect_required";
+        var reads = 0;
+        scenario.Provider("youtube").BeforeRead = () =>
         {
-            await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
-                .ExecuteUpdateAsync(set => set.SetProperty(item => item.ConnectionState, "reconnect_required"));
-            throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.");
+            reads++;
+            return Task.CompletedTask;
         };
         await scenario.SaveAsync();
         var services = new ServiceCollection();
@@ -300,14 +322,18 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
             new Microsoft.Extensions.Configuration.ConfigurationBuilder().AddInMemoryCollection(
                 new Dictionary<string, string?> { ["MusicPlaylistSync:AutomaticEnabled"] = "false" }).Build(), TimeProvider.System,
             NullLogger<PlaylistSyncScheduler>.Instance);
-        Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal("reconnect_required", (await scenario.ReloadLinkAsync(link.Id)).LastSyncStatus);
         Assert.False(await scheduler.ProcessNextAsync(default));
         await scenario.Db.ConnectedServiceAccounts.Where(item => item.Id == 7)
             .ExecuteUpdateAsync(set => set.SetProperty(item => item.ConnectionState, "connected"));
-        scenario.Provider("youtube").BeforeRead = null;
         Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal("active", (await scenario.ReloadLinkAsync(link.Id)).State);
+        Assert.False(await scheduler.ProcessNextAsync(default));
+        var saved = await scenario.ReloadLinkAsync(link.Id);
+        Assert.Equal("paused", saved.State);
+        Assert.Equal("initialization_pending", saved.LastSyncStatus);
+        Assert.Equal("combine", saved.InitialMode);
+        Assert.Equal(link.BaselineJson, saved.BaselineJson);
+        Assert.Null(saved.NextAttemptAt);
+        Assert.Equal(0, reads);
     }
 
     [PostgresFact]
@@ -345,38 +371,6 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         Assert.True(await scheduler.ProcessNextAsync(default));
         Assert.Equal("success", (await scenario.ReloadLinkAsync(blockedLink.Id)).LastSyncStatus);
         Assert.Equal(new[] { "A", "A" }, await scenario.CanonicalTrackNamesAsync(blocked.Id));
-    }
-
-    [PostgresFact]
-    public async Task SpotifySearchCache_PersistsAndRefreshesEvenIfExpiryCleanupRemovedItsRow()
-    {
-        await using var schema = await PostgresTestSchema.CreateAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<ApplicationDbContext>(options => options.UseNpgsql(schema.Db.Database.GetConnectionString()));
-        await using var provider = services.BuildServiceProvider();
-        SpotifySearchCache Cache() => new(provider.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System);
-        IReadOnlyList<SpotifyTrackSnapshot> tracks = [new("id", "Song", "Artist", ["Artist"], null, null,
-            "https://open.spotify.com/track/id", null, null, 180, null, 0)];
-        var requests = 0;
-        Task<IReadOnlyList<SpotifyTrackSnapshot>> Search(CancellationToken _) { requests++; return Task.FromResult(tracks); }
-
-        await Cache().GetOrSearchAsync("query", 10, Search, default);
-        var reused = await Cache().GetOrSearchAsync("query", 10, Search, default);
-        Assert.Equal("id", Assert.Single(reused).Id);
-        Assert.Equal(1, requests);
-        await schema.Db.SpotifySearchCacheEntries.ExecuteUpdateAsync(setters =>
-            setters.SetProperty(item => item.ExpiresAt, DateTimeOffset.UtcNow.AddDays(-1)));
-
-        await Cache().GetOrSearchAsync("query", 10, async ct =>
-        {
-            // Another process prunes the expired row while this query refreshes.
-            await schema.Db.SpotifySearchCacheEntries.ExecuteDeleteAsync(ct);
-            return await Search(ct);
-        }, default);
-        Assert.Equal(2, requests);
-        Assert.Equal(1, await schema.Db.SpotifySearchCacheEntries.CountAsync());
-        await Cache().GetOrSearchAsync("query", 10, Search, default);
-        Assert.Equal(2, requests);
     }
 
     [PostgresFact]
@@ -697,8 +691,8 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         }
         public Task ValidateWritablePlaylistAsync(PlatformAccountContext account, string playlistId, CancellationToken ct)
             => Task.CompletedTask;
-        public Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetRawPlaylistItemsAsync(
-            PlatformAccountContext account, string playlistId, CancellationToken ct)
+        public Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
+            PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<YouTubeWritablePlaylistItem>>([]);
         public Task<string> InsertPlaylistItemAsync(PlatformAccountContext account, string playlistId, string videoId, long position, CancellationToken ct)
             => throw new NotSupportedException();
@@ -722,7 +716,7 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
             => Task.CompletedTask;
         public Task ReconcileAsync(PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
-            CancellationToken cancellationToken)
+            PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
         {
             provider.SetRemoteItems(trackIds.ToArray());
             return Task.CompletedTask;

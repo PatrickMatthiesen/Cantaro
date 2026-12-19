@@ -1,16 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { MusicLibrarySong } from '@cantaro/client-shared/music';
+import type { LyricsResult, MusicLibrarySong } from '@cantaro/client-shared/music';
+import { ApiError } from '../../../platform/api/apiError';
 import { createYouTubeLyricsHandler } from './youtubeLyricsHandler';
 import type { YouTubeLyricsRequest } from './youtubeLyrics';
-import type { LyricsResult } from '@cantaro/client-shared/music';
 
 const request: YouTubeLyricsRequest = { type: 'music.youtube.lyrics', correlationId: 'test', payload: { videoId: 'qmSiJxEOVGs' } };
 const sender = { tab: { id: 1 }, frameId: 0, url: 'https://www.youtube.com/watch?v=qmSiJxEOVGs' } as Browser.runtime.MessageSender;
 const song = { id: 'track:known-track', title: 'Known song', artist: 'Known artist', sourceIdentities: [{ source: 'youtube', externalId: 'qmSiJxEOVGs' }] } as MusicLibrarySong;
+const lookupUrl = '/api/music/library/lookup?source=youtube&externalId=qmSiJxEOVGs';
 
-function setup(songs = [song]) {
+function setup(lookupResult: MusicLibrarySong | Error = song) {
   const lyrics: LyricsResult = { state: 'available', matchStatus: 'fallback', plainLyrics: 'Synthetic words', provider: 'lrclib', attribution: 'LRCLIB' };
-  const api = { request: vi.fn().mockResolvedValue({ songs }) };
+  const api = {
+    request: vi.fn(async () => {
+      if (lookupResult instanceof Error) throw lookupResult;
+      return lookupResult;
+    }),
+  };
   const consent = vi.fn(async () => 'https://cantaro.test');
   const fetchLyrics = vi.fn(async () => lyrics);
   const getTab = vi.fn(async (_id: number): Promise<{ url?: string }> => ({ url: sender.url }));
@@ -18,7 +24,7 @@ function setup(songs = [song]) {
 }
 
 describe('YouTube lyrics background boundary', () => {
-  it('shares one library download across navigations and invalidates it on session or origin changes', async () => {
+  it('shares one lookup across concurrent and repeat requests and invalidates on session or origin changes', async () => {
     const { api, handler, consent } = setup();
     await Promise.all([handler(request, sender), handler(request, sender)]);
     await handler(request, sender);
@@ -33,7 +39,7 @@ describe('YouTube lyrics background boundary', () => {
     expect(api.request).toHaveBeenCalledTimes(3);
   });
 
-  it('reuses the library index during playback and refreshes it after ten minutes', async () => {
+  it('reuses a cached video lookup during playback and refreshes it after ten minutes', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(0);
     try {
       const { api, handler } = setup();
@@ -49,11 +55,33 @@ describe('YouTube lyrics background boundary', () => {
     }
   });
 
-  it('returns only the exact identified song and its lyrics', async () => {
+  it('looks up only the requested video ID via the lightweight lookup endpoint', async () => {
     const { api, handler, fetchLyrics, lyrics } = setup();
     expect(await handler(request, sender)).toEqual({ ok: true, correlationId: 'test', value: { song: { id: song.id, title: song.title, artist: song.artist }, lyrics } });
-    expect(api.request).toHaveBeenCalledWith('/api/music/library', undefined, 'https://cantaro.test');
+    expect(api.request).toHaveBeenCalledWith(lookupUrl, undefined, 'https://cantaro.test');
     expect(fetchLyrics).toHaveBeenCalledWith(song);
+  });
+
+  it('treats a 404 lookup response as unmatched without returning an error', async () => {
+    const { handler, api, fetchLyrics } = setup(new ApiError('Not found', 404, false));
+    expect(await handler(request, sender)).toEqual({ ok: true, correlationId: 'test', value: { song: null, lyrics: null } });
+    expect(api.request).toHaveBeenCalledExactlyOnceWith(lookupUrl, undefined, 'https://cantaro.test');
+    expect(fetchLyrics).not.toHaveBeenCalled();
+
+    // Repeated lookups for an unmatched video within TTL reuse the cached miss.
+    expect(await handler(request, sender)).toEqual({ ok: true, correlationId: 'test', value: { song: null, lyrics: null } });
+    expect(api.request).toHaveBeenCalledOnce();
+  });
+
+  it('does not cache non-404 API failures and retries on the next request', async () => {
+    const { handler, api } = setup();
+    api.request
+      .mockRejectedValueOnce(new ApiError('Server error', 500, true))
+      .mockResolvedValueOnce(song);
+
+    expect(await handler(request, sender)).toMatchObject({ ok: false, error: { code: 'delivery_failed' } });
+    expect(await handler(request, sender)).toMatchObject({ ok: true, value: { song: { id: song.id } } });
+    expect(api.request).toHaveBeenCalledTimes(2);
   });
 
   it('searches LRCLIB from user-entered metadata without requesting the Cantaro library', async () => {
@@ -123,11 +151,31 @@ describe('YouTube lyrics background boundary', () => {
     expect(api.request).not.toHaveBeenCalled();
   });
 
-  it('does not request lyrics after consent is revoked during library loading', async () => {
+  it('does not request lyrics after consent is revoked during library lookup', async () => {
     const { handler, consent, api } = setup();
     consent.mockResolvedValueOnce('https://cantaro.test').mockRejectedValueOnce(new Error('Revoked'));
     expect(await handler(request, sender)).toMatchObject({ ok: false });
     expect(api.request).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards an in-flight lookup when the session cache is cleared on the same server', async () => {
+    const { handler, api, fetchLyrics } = setup();
+    const entered = Promise.withResolvers<void>();
+    const lookup = Promise.withResolvers<MusicLibrarySong>();
+    api.request.mockImplementationOnce(() => {
+      entered.resolve();
+      return lookup.promise;
+    });
+
+    const oldRequest = handler(request, sender);
+    await entered.promise;
+    handler.clearLibraryCache();
+    lookup.resolve(song);
+    expect(await oldRequest).toMatchObject({ ok: false, error: { code: 'delivery_failed' } });
+    expect(fetchLyrics).not.toHaveBeenCalled();
+
+    expect(await handler(request, sender)).toMatchObject({ ok: true });
+    expect(api.request).toHaveBeenCalledTimes(2);
   });
 
   it('discards results after a server change', async () => {
@@ -141,11 +189,5 @@ describe('YouTube lyrics background boundary', () => {
     const { handler, consent } = setup();
     consent.mockResolvedValueOnce('https://cantaro.test').mockResolvedValueOnce('https://cantaro.test').mockRejectedValueOnce(new Error('Revoked'));
     expect(await handler(request, sender)).toMatchObject({ ok: false });
-  });
-
-  it.each([{ songs: [] }, { songs: [song, { ...song, id: 'track:other' }] }])('does not guess between missing or conflicting song identities', async ({ songs }) => {
-    const { handler, api } = setup(songs);
-    expect(await handler(request, sender)).toMatchObject({ ok: true, value: { song: null, lyrics: null } });
-    expect(api.request).toHaveBeenCalledTimes(1);
   });
 });

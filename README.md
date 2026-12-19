@@ -4,7 +4,7 @@ Cantaro is an open-source, self-hostable media and music library that unifies pl
 
 ## Overview
 
-Cantaro acts as the canonical vessel that holds your music graph and pours it into Spotify, YouTube/YouTube Music, and other platforms as synchronized playlists, while keeping your preferences, mappings, and tags under your control.
+Cantaro keeps one canonical playlist with linked Spotify and YouTube Music copies. Changes propagate according to each link's sync direction. See the [music playlist sync architecture](docs/music-playlist-sync-architecture.md).
 
 ## Architecture
 
@@ -133,25 +133,18 @@ global origin when generating OAuth callbacks behind the HTTP reverse proxy.
 For Spotify development, register
 `https://cantaro.dev.localhost:5173/api/platforms/spotify/callback` in the
 Spotify app. Aspire serves the frontend at the matching HTTPS origin using its
-trusted development certificate. The integration uses the secure-backend
-Authorization Code flow and requests only
-`playlist-read-private`, `playlist-read-collaborative`, and
-`user-read-private`; it never requests email access. Configure
-`SpotifyClientId` and `SpotifyClientSecret` as Aspire secrets.
+trusted development certificate. The backend uses the Authorization Code flow
+and requests `playlist-read-private`, `playlist-read-collaborative`,
+`user-read-private`, `playlist-modify-public`, and `playlist-modify-private`.
+Configure `SpotifyClientId` and `SpotifyClientSecret` as Aspire secrets.
 
-The current Spotify integration is deliberately import-only. It refreshes
-provider observations when a playlist is imported again, keeps canonical
-Cantaro tracks separate from temporary Spotify metadata, attributes linked
-Spotify artwork and content in the UI, and deletes the connected user's
-Spotify account, imported playlists, mappings, and orphaned Spotify provider
-data on disconnect. Pushing Spotify-derived content to another provider is
-out of scope until that workflow receives a separate policy review.
+Spotify supports two-way sync for linked playlists when the connected account
+can write to the playlist. Reconnect Spotify if Cantaro asks for write access.
+Disconnecting pauses the links and keeps the Cantaro playlists by default.
 
-Normal CI uses representative HTTP fixtures and does not require Spotify
-credentials. A live smoke test must use a Spotify Development Mode app whose
-owner has Premium and whose test users are allowlisted; current limits vary by
-quota mode, so consult Spotify's current migration and changelog documentation
-instead of assuming Premium is required for every end user.
+CI uses HTTP fixtures and requires no Spotify credentials. For live tests,
+check that the Spotify app allows the test accounts and meets the requirements
+for its quota mode.
 
 Create a GitHub environment named `Production` and add these environment secrets:
 
@@ -190,13 +183,13 @@ Cantaro/
 └── Cantaro.sln                    # Solution file
 ```
 
-## Core Features (Planned)
+## Core features
 
-- 🎵 **Unified Playlist Management**: Create and manage playlists in one place
-- 🔄 **Cross-Platform Sync**: Sync playlists across Spotify, YouTube Music, and more
-- 🎯 **Smart Track Mapping**: Use MusicBrainz IDs, ISRCs, and intelligent matching
-- 🔐 **Privacy-Respecting**: Self-hostable with encrypted OAuth tokens
-- 🌐 **Open Source**: Built on open standards and open data
+- Manage canonical playlists in Cantaro.
+- Sync linked playlists across Spotify and YouTube Music.
+- Match tracks using MusicBrainz IDs, ISRCs, and recording metadata.
+- Self-host Cantaro with encrypted OAuth tokens.
+- Use open standards and open data.
 
 ## Development
 
@@ -257,7 +250,7 @@ metadata addon in the user's Stremio installation.
 
 ### Browser Extension Development
 
-The optional browser extension accelerates playlist sync and observes supported media pages in real time:
+The optional browser extension can edit Cantaro playlists and observe supported media pages in real time.
 
 The extension's data handling is described in the [browser extension privacy policy](./PRIVACY.md).
 

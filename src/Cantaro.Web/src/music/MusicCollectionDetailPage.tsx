@@ -1,10 +1,11 @@
 import { Link } from '@tanstack/react-router';
-import { type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { MusicPlatformIcon, type PlatformId } from '@cantaro/client-shared/music';
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { MusicRelativeTime } from './MusicRelativeTime';
 import { MusicArtwork } from './MusicArtwork';
-import { formatDuration, platformName } from './musicPresentation';
+import { formatTrackDuration, getCollectionDurationLabel, platformName } from './musicPresentation';
+import { sliceTrackPage } from './trackTablePagination';
 
 export interface MusicCollectionTrack {
   id: string;
@@ -36,7 +37,6 @@ export interface MusicCollectionSuggestion {
 }
 
 interface MusicCollectionDetailPageProps {
-  eyebrow?: string;
   title: string;
   description?: string;
   artworkUrl?: string;
@@ -49,8 +49,6 @@ interface MusicCollectionDetailPageProps {
   ownerLabel?: string;
   updatedAt?: string;
   songsLabel: string;
-  durationLabel?: string;
-  chips?: string[];
   tracks: MusicCollectionTrack[];
   isLoadingTracks?: boolean;
   emptyTrackLabel: string;
@@ -356,7 +354,7 @@ function TrackAlbums({ track, albums }: { track: MusicCollectionTrack; albums: s
   ));
 }
 
-function TrackRow({
+const TrackRow = memo(function TrackRow({
   track,
   index,
   showAlbums,
@@ -371,6 +369,7 @@ function TrackRow({
 }) {
   const artist = track.artist ?? 'Unknown artist';
   const albums = track.albums?.join(', ') ?? '';
+  const duration = formatTrackDuration(track.durationSeconds);
   const rowStateClassName = track.isPlaying ? 'bg-info-surface' : 'hover:bg-surface-hover';
 
   return (
@@ -386,9 +385,58 @@ function TrackRow({
         </span>
       ) : null}
       <span className="max-xl:hidden"><TrackPlatforms platformIds={track.platformIds} /></span>
-      <span className="justify-self-start font-mono text-xs text-content-muted sm:justify-self-auto">{formatDuration(track.durationSeconds)}</span>
+      <span className="justify-self-start font-mono text-xs text-content-muted sm:justify-self-auto">
+        {duration ?? <><span aria-hidden>—</span><span className="sr-only">Unknown duration</span></>}
+      </span>
       <MoreTrackActions title={track.title} track={track} onQueueTrack={onQueueTrack} />
     </li>
+  );
+});
+
+function TrackTablePagination({
+  page,
+  totalPages,
+  startIndex,
+  endIndex,
+  totalCount,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+}) {
+  if (totalPages <= 1) return null;
+
+  return (
+    <nav className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle px-3 py-3 sm:px-5" aria-label="Track pages">
+      <p className="text-sm font-medium text-content-muted">
+        {(startIndex + 1).toLocaleString()}–{endIndex.toLocaleString()} of {totalCount.toLocaleString()}
+      </p>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+          className="min-h-10 border border-border-strong bg-surface px-3 text-sm font-semibold text-content transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Previous
+        </button>
+        <span className="min-w-24 text-center text-sm text-content-muted">
+          Page {page} of {totalPages}
+        </span>
+        <button
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+          className="min-h-10 bg-personal-accent px-3 text-sm font-semibold text-personal-accent-content transition-colors hover:bg-personal-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Next
+        </button>
+      </div>
+    </nav>
   );
 }
 
@@ -407,6 +455,10 @@ export function MusicTrackTable({
   onPlayTrack?: (track: MusicCollectionTrack) => void;
   onQueueTrack?: (track: MusicCollectionTrack) => void;
 }) {
+  const [requestedPage, setRequestedPage] = useState(1);
+  const showAlbums = useMemo(() => tracks.some((track) => (track.albums?.length ?? 0) > 0), [tracks]);
+  const slice = useMemo(() => sliceTrackPage(tracks, requestedPage), [requestedPage, tracks]);
+
   if (isLoadingTracks) {
     return (
       <section className="border-y border-border-subtle bg-surface py-6 text-sm font-semibold text-content-muted">
@@ -424,8 +476,6 @@ export function MusicTrackTable({
     );
   }
 
-  const showAlbums = tracks.some((track) => (track.albums?.length ?? 0) > 0);
-
   return (
     <section className="overflow-hidden border-y border-border-subtle bg-surface">
       <div className={`grid grid-cols-[2rem_minmax(0,1fr)_3.25rem_2rem] gap-2 border-b border-border-subtle px-3 py-3 text-[0.68rem] font-bold tracking-[0.12em] text-content-muted uppercase sm:grid-cols-[56px_minmax(0,1fr)_72px_40px] sm:gap-3 sm:px-5 ${trackGridClassName(showAlbums)}`}>
@@ -438,10 +488,25 @@ export function MusicTrackTable({
         <span />
       </div>
       <ol className="divide-y divide-border-subtle">
-        {tracks.map((track, index) => (
-          <TrackRow key={track.entryId ?? track.id} track={track} index={index} showAlbums={showAlbums} onPlayTrack={onPlayTrack} onQueueTrack={onQueueTrack} />
+        {slice.items.map((track, rowIndex) => (
+          <TrackRow
+            key={track.entryId ?? track.id}
+            track={track}
+            index={slice.startIndex + rowIndex}
+            showAlbums={showAlbums}
+            onPlayTrack={onPlayTrack}
+            onQueueTrack={onQueueTrack}
+          />
         ))}
       </ol>
+      <TrackTablePagination
+        page={slice.page}
+        totalPages={slice.totalPages}
+        startIndex={slice.startIndex}
+        endIndex={slice.endIndex}
+        totalCount={tracks.length}
+        onPageChange={setRequestedPage}
+      />
     </section>
   );
 }
@@ -552,17 +617,6 @@ function RightRail({
   );
 }
 
-function getCollectionDurationLabel(tracks: MusicCollectionTrack[], fallback?: string) {
-  if (fallback) return fallback;
-
-  const totalSeconds = tracks.reduce((total, track) => total + (track.durationSeconds ?? 0), 0);
-  if (totalSeconds <= 0) return undefined;
-
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.round((totalSeconds % 3600) / 60);
-  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
-}
-
 type CollectionHeroProps = Omit<MusicCollectionDetailPageProps, 'backTo' | 'backParams' | 'backLabel' | 'emptyTrackLabel' | 'onPlayTrack' | 'onQueueTrack'>;
 
 function CollectionHeroTitle({
@@ -579,15 +633,14 @@ function CollectionHeroTitle({
 
 function CollectionTrackSummary({
   songsLabel,
-  durationLabel,
   tracks,
-}: Pick<CollectionHeroProps, 'songsLabel' | 'durationLabel' | 'tracks'>) {
-  const computedDurationLabel = getCollectionDurationLabel(tracks, durationLabel);
+}: Pick<CollectionHeroProps, 'songsLabel' | 'tracks'>) {
+  const durationLabel = getCollectionDurationLabel(tracks);
 
   return (
     <p className="text-sm font-black text-content sm:text-base">
       {songsLabel}
-      {computedDurationLabel ? <span className="font-semibold text-content-muted"> · {computedDurationLabel}</span> : null}
+      {durationLabel ? <span className="font-semibold text-content-muted"> · {durationLabel}</span> : null}
     </p>
   );
 }
@@ -608,16 +661,15 @@ function CollectionHeroMeta({
   ownerLabel,
   updatedAt,
   songsLabel,
-  durationLabel,
   tracks,
   actionSlot,
   onPlayAll,
   onShuffle,
-}: Pick<CollectionHeroProps, 'ownerLabel' | 'updatedAt' | 'songsLabel' | 'durationLabel' | 'tracks' | 'actionSlot' | 'onPlayAll' | 'onShuffle'>) {
+}: Pick<CollectionHeroProps, 'ownerLabel' | 'updatedAt' | 'songsLabel' | 'tracks' | 'actionSlot' | 'onPlayAll' | 'onShuffle'>) {
   return (
     <div className="flex min-w-0 flex-col justify-between gap-3">
       <div>
-        <CollectionTrackSummary songsLabel={songsLabel} durationLabel={durationLabel} tracks={tracks} />
+        <CollectionTrackSummary songsLabel={songsLabel} tracks={tracks} />
         <CollectionOwnerMeta ownerLabel={ownerLabel} updatedAt={updatedAt} />
       </div>
       {actionSlot || onPlayAll || onShuffle ? (
@@ -687,7 +739,6 @@ export function MusicCollectionDetailPage(props: MusicCollectionDetailPageProps)
       <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_330px]">
         <div className="min-w-0 space-y-5">
           <CollectionHero
-            eyebrow={props.eyebrow}
             title={props.title}
             description={props.description}
             artworkUrl={props.artworkUrl}
@@ -697,8 +748,6 @@ export function MusicCollectionDetailPage(props: MusicCollectionDetailPageProps)
             ownerLabel={props.ownerLabel}
             updatedAt={props.updatedAt}
             songsLabel={props.songsLabel}
-            durationLabel={props.durationLabel}
-            chips={props.chips}
             tracks={props.tracks}
             actionSlot={props.actionSlot}
             onPlayAll={props.onPlayAll}

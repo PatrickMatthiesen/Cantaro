@@ -17,6 +17,7 @@ public sealed class MediaLibraryImportWorker(
     {
         await foreach (var workItem in _importQueue.ReadAllAsync(stoppingToken))
         {
+            var reconnectVersion = _importQueue.GetReconnectVersion(workItem);
             var paused = false;
             try
             {
@@ -29,8 +30,7 @@ public sealed class MediaLibraryImportWorker(
             catch (PlatformReconnectRequiredException)
             {
                 paused = true;
-                _importQueue.Pause(workItem);
-                Publish(workItem, "reconnect_required");
+                _importQueue.Pause(workItem, reconnectVersion);
             }
             catch (Exception ex)
             {

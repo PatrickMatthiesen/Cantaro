@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Check, ChevronRight, RotateCcw } from "lucide-react";
 import { ActionButton } from "../../../ui";
 import { DetailArtwork } from "../../components/media-entry-detail/EntryDisplayPrimitives";
@@ -315,7 +316,7 @@ function LoadedSection({
   onViewAll?: () => void;
   navigation: FranchiseNavigation;
 }) {
-  const presentation = buildFranchisePresentation(graph);
+  const presentation = useMemo(() => buildFranchisePresentation(graph), [graph]);
   const viewAllAction = presentation.relatedTitleCount > 0 ? onViewAll : undefined;
   const providerName = franchiseProviderName(graph.sourceProvider);
 

@@ -16,7 +16,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewTests : PlaylistUnmatchedReviewTestBase
 {
     [Fact]
     public void AcceptedExpandedCatalogCreditsDoNotShowAConflictWarning()
@@ -523,8 +523,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
 
         Assert.Equal("Source credits Exyl, Rythm; this result credits Exyl.", assessment.Reason);
     }
+}
 
-    private static TrackMatchSearchCandidate Candidate(string externalId,
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected static TrackMatchSearchCandidate Candidate(string externalId,
         string title = "Everything Goes On", int duration = 160) => new()
     {
         CandidateSource = "spotify", ExternalId = externalId,
@@ -532,7 +535,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         DurationSeconds = duration
     };
 
-    private sealed class SqliteReviewDbContext(DbContextOptions<ApplicationDbContext> options) : ApplicationDbContext(options)
+    protected sealed class SqliteReviewDbContext(DbContextOptions<ApplicationDbContext> options) : ApplicationDbContext(options)
     {
         protected override void OnModelCreating(ModelBuilder builder)
         {
@@ -545,7 +548,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    private sealed partial class Scope : IAsyncDisposable
+    protected sealed partial class Scope : IAsyncDisposable
     {
         public void VerifyMapping(ProviderCatalogItem mapping, string title = "Everything Goes On", string artist = "Porter Robinson")
         {

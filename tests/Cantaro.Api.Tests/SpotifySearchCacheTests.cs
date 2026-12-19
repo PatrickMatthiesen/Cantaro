@@ -384,31 +384,63 @@ public sealed class SpotifySearchCacheTests
         }
     }
 
-    private sealed class Fixture(string path, ServiceProvider services) : IAsyncDisposable
+    [PostgresFact]
+    public async Task PersistsAndRefreshesOnPostgresEvenIfExpiryCleanupRemovedItsRow()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var services = new ServiceCollection();
+        services.AddDbContext<ApplicationDbContext>(options => options.UseNpgsql(schema.Db.Database.GetConnectionString()));
+        await using var provider = services.BuildServiceProvider();
+        SpotifySearchCache Cache() => new(provider.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System);
+        IReadOnlyList<SpotifyTrackSnapshot> tracks = [new("id", "Song", "Artist", ["Artist"], null, null,
+            "https://open.spotify.com/track/id", null, null, 180, null, 0)];
+        var requests = 0;
+        Task<IReadOnlyList<SpotifyTrackSnapshot>> Search(CancellationToken _) { requests++; return Task.FromResult(tracks); }
+
+        await Cache().GetOrSearchAsync("query", 10, Search, default);
+        var reused = await Cache().GetOrSearchAsync("query", 10, Search, default);
+        Assert.Equal("id", Assert.Single(reused).Id);
+        Assert.Equal(1, requests);
+        await schema.Db.SpotifySearchCacheEntries.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(item => item.ExpiresAt, DateTimeOffset.UtcNow.AddDays(-1)));
+
+        await Cache().GetOrSearchAsync("query", 10, async ct =>
+        {
+            // Another process prunes the expired row while this query refreshes.
+            await schema.Db.SpotifySearchCacheEntries.ExecuteDeleteAsync(ct);
+            return await Search(ct);
+        }, default);
+        Assert.Equal(2, requests);
+        Assert.Equal(1, await schema.Db.SpotifySearchCacheEntries.CountAsync());
+        await Cache().GetOrSearchAsync("query", 10, Search, default);
+        Assert.Equal(2, requests);
+    }
+
+    private sealed class Fixture(string connectionString, SqliteConnection sentinel, ServiceProvider services) : IAsyncDisposable
     {
         public Clock Clock { get; } = new();
         public SpotifySearchCache Cache() => new(services.GetRequiredService<IServiceScopeFactory>(), Clock);
-        public ServiceProvider NewServices() => CreateServices(path);
+        public ServiceProvider NewServices() => CreateServices(connectionString);
 
-        private static ServiceProvider CreateServices(string path)
-            => new ServiceCollection().AddDbContext<ApplicationDbContext>(options => options.UseSqlite($"Data Source={path}"))
+        private static ServiceProvider CreateServices(string connectionString)
+            => new ServiceCollection().AddDbContext<ApplicationDbContext>(options => options.UseSqlite(connectionString))
                 .BuildServiceProvider();
 
         public static async Task<Fixture> CreateAsync()
         {
-            var path = Path.Combine(Path.GetTempPath(), $"cantaro-search-cache-{Guid.NewGuid():N}.db");
-            var services = CreateServices(path);
+            var connectionString = $"Data Source=cantaro-search-cache-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+            var sentinel = new SqliteConnection(connectionString);
+            await sentinel.OpenAsync();
+            var services = CreateServices(connectionString);
             await using var scope = services.CreateAsyncScope();
             await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.EnsureCreatedAsync();
-            return new Fixture(path, services);
+            return new Fixture(connectionString, sentinel, services);
         }
 
         public async ValueTask DisposeAsync()
         {
             await services.DisposeAsync();
-            SqliteConnection.ClearAllPools();
-            foreach (var suffix in new[] { "", "-shm", "-wal" })
-                if (File.Exists(path + suffix)) File.Delete(path + suffix);
+            await sentinel.DisposeAsync();
         }
     }
 }

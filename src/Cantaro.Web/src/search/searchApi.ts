@@ -1,9 +1,8 @@
 import { normalizeSearchQuery, type SearchGroupId } from './searchState';
 
 export type SearchEntityType = 'song' | 'artist' | 'playlist' | 'media';
-export type SearchGroupStatus = 'ok' | 'unavailable' | 'failed';
+type SearchGroupStatus = 'ok' | 'unavailable' | 'failed';
 
-export type { SearchGroupId } from './searchState';
 export type SearchResultGroupId = Exclude<SearchGroupId, 'all'>;
 
 export interface SearchResultItem {

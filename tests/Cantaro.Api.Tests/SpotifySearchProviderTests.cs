@@ -44,6 +44,64 @@ public sealed class SpotifySearchProviderTests
         Assert.Contains("artist%3A%22Zedd%22", handler.Requests[1].PathAndQuery, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData(null, "q=track%3A%22Song%22%20artist%3A%22First%20Artist%22")]
+    [InlineData("us-um7-15-04549", "q=isrc%3AUSUM71504549")]
+    public async Task SearchForPlaylistAsync_ReturnsArtistCreditsWithoutFetchingArtistDetails(
+        string? isrc, string expectedQuery)
+    {
+        const string searchResponse = """
+            {
+                "tracks": { "items": [{
+                    "type": "track", "id": "track-1", "name": "Song", "duration_ms": 180000,
+                    "artists": [
+                        { "id": "first", "name": "First Artist" },
+                        { "id": "second", "name": "Second Artist" }
+                    ],
+                    "external_ids": { "isrc": "USUM71504549" }
+                }] }
+            }
+            """;
+        var handler = new QueueHandler(
+        [
+            Json("""{ "access_token": "app-token", "expires_in": 3600, "token_type": "Bearer" }"""),
+            Json(searchResponse),
+            Json(searchResponse),
+            Json("""{ "id": "first", "images": [{ "url": "https://images/first" }] }"""),
+            Json("""{ "id": "second", "images": [{ "url": "https://images/second" }] }""")
+        ]);
+        var provider = CreateProvider(handler);
+        var observation = new ObservationInput
+        {
+            SourceType = "youtube", ExternalId = "video-1",
+            Title = "Song", Artist = "First Artist, Second Artist", DurationSeconds = 180,
+            Metadata = new TrackObservationMetadata { Isrc = isrc }
+        };
+
+        var candidate = Assert.Single(await provider.SearchForPlaylistAsync(observation, CancellationToken.None));
+
+        Assert.Equal("track-1", candidate.ExternalId);
+        Assert.Equal("USUM71504549", candidate.Isrc);
+        Assert.Equal(["First Artist", "Second Artist"], candidate.ArtistCredits);
+        Assert.Equal(["first", "second"], candidate.ArtistIdentities.Select(credit => credit.ExternalId));
+        Assert.Equal(candidate.ArtistCredits, candidate.ArtistIdentities.Select(credit => credit.Name));
+        Assert.All(candidate.ArtistIdentities, credit =>
+        {
+            Assert.Equal("spotify", credit.Provider);
+            Assert.Null(credit.ArtworkUrl);
+        });
+        Assert.Equal(["/api/token", "/v1/search"], handler.Requests.Select(request => request.AbsolutePath));
+        Assert.Contains(expectedQuery, handler.Requests[1].Query, StringComparison.OrdinalIgnoreCase);
+
+        var enriched = Assert.Single(await provider.SearchAsync(observation, CancellationToken.None));
+
+        Assert.Equal(candidate.ArtistCredits, enriched.ArtistCredits);
+        Assert.Equal(["https://images/first", "https://images/second"],
+            enriched.ArtistIdentities.Select(credit => credit.ArtworkUrl));
+        Assert.Equal(["/v1/search", "/v1/artists/first", "/v1/artists/second"],
+            handler.Requests.Skip(2).Select(request => request.AbsolutePath));
+    }
+
     [Fact]
     public async Task SearchAsync_WhenSpotifyIsUnconfigured_DoesNotCallSpotify()
     {
@@ -110,6 +168,249 @@ public sealed class SpotifySearchProviderTests
         Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("q=isrc%3AUSUM71504549", handler.Requests[1].PathAndQuery, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("artist%3A%22Artist%22", handler.Requests[2].PathAndQuery, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SearchForPlaylistAsync_UnusableExactIsrcHitAllowsTitleAndArtistSearch()
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(("live", "Song (Live)", "Artist", "USUM71504549")),
+            SearchResults(("studio", "Song", "Artist", "USUM71504549"))
+        ]);
+        var observation = SearchObservation("USUM71504549");
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        Assert.Equal(["live", "studio"], candidates.Select(candidate => candidate.ExternalId));
+        Assert.Equal("studio", TrackMatchDecisionEngine.Evaluate(observation, candidates, new())
+            .Decision.AcceptedCandidate?.Candidate.ExternalId);
+        Assert.Equal(["/api/token", "/v1/search", "/v1/search"], handler.Requests.Select(request => request.AbsolutePath));
+        Assert.Contains("q=isrc%3AUSUM71504549", handler.Requests[1].Query);
+        Assert.Contains("q=track%3A%22Song%22%20artist%3A%22Artist%22", handler.Requests[2].Query);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("USUM71504549", false)]
+    public async Task SearchForPlaylistAsync_UnusableTitleAndArtistHitAllowsOneTitleOnlySearch(string? sourceIsrc, bool accept)
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            .. sourceIsrc is null ? [] : new[] { SearchResults() },
+            SearchResults(("cover", "Song", "Different Artist", null)),
+            SearchResults(("studio", "Song", "Artist", "GBAYE0601498"))
+        ]);
+        var observation = SearchObservation(sourceIsrc);
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        Assert.Equal(["cover", "studio"], candidates.Select(candidate => candidate.ExternalId));
+        Assert.Equal(accept ? "studio" : null, TrackMatchDecisionEngine.Evaluate(observation, candidates, new())
+            .Decision.AcceptedCandidate?.Candidate.ExternalId);
+        Assert.Equal(sourceIsrc is null ? 3 : 4, handler.Requests.Count);
+        Assert.All(handler.Requests.Skip(1), request => Assert.Equal("/v1/search", request.AbsolutePath));
+        Assert.Contains("q=track%3A%22Song%22%20artist%3A%22Artist%22", handler.Requests[^2].Query);
+        Assert.EndsWith("q=track%3A%22Song%22", handler.Requests[^1].Query);
+    }
+
+    [Theory]
+    [InlineData("Circles", "Audien feat. Ruby Prophet", "Audien", "Ruby Prophet")]
+    [InlineData("Miss You", "Seven Lions (feat. Lilly Ahlberg)", "Seven Lions", "Lilly Ahlberg")]
+    [InlineData("Song", "Artist ft. Guest", "Artist", "Guest")]
+    [InlineData("Song", "Primary (UK) featuring Guest", "Primary (UK)", "Guest")]
+    public async Task SearchForPlaylistAsync_OmitsFeaturedArtistsFromQueryAndRequiresTheirCredits(
+        string title, string artist, string primaryArtist, string featuredArtist)
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            Json(JsonSerializer.Serialize(new
+            {
+                tracks = new
+                {
+                    items = new[]
+                    {
+                        new
+                        {
+                            type = "track", id = "missing-credit", name = title, duration_ms = 180000,
+                            artists = new[] { new { name = primaryArtist } }
+                        },
+                        new
+                        {
+                            type = "track", id = "all-credits", name = title, duration_ms = 180000,
+                            artists = new[] { new { name = primaryArtist }, new { name = featuredArtist } }
+                        }
+                    }
+                }
+            }))
+        ]);
+        var observation = SearchObservation() with { Title = title, Artist = artist };
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        var query = $"track:\"{title}\" artist:\"{primaryArtist}\"";
+        Assert.Equal(["/api/token", $"/v1/search?type=track&limit=10&q={Uri.EscapeDataString(query)}"],
+            handler.Requests.Select(request => request.PathAndQuery));
+        var missingCredit = Assert.Single(candidates, candidate => candidate.ExternalId == "missing-credit");
+        Assert.False(TrackMatchScorer.Score(observation, missingCredit, new()).IsAutoMatchEligible);
+        Assert.Null(TrackMatchDecisionEngine.Evaluate(observation, [missingCredit], new()).Decision.AcceptedCandidate);
+        var accepted = TrackMatchDecisionEngine.Evaluate(observation, candidates, new()).Decision.AcceptedCandidate;
+        Assert.NotNull(accepted);
+        Assert.Equal("all-credits", accepted.Candidate.ExternalId);
+        Assert.Equal([primaryArtist, featuredArtist], accepted.Candidate.ArtistCredits);
+    }
+
+    [Fact]
+    public async Task SearchForPlaylistAsync_AmbiguousTitleAndArtistHitsDoNotTriggerTitleOnlySearch()
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(("first", "Song", "Artist", "USUM71504549"), ("second", "Song", "Artist", "GBAYE0601498"))
+        ]);
+        var observation = SearchObservation();
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        Assert.Equal(["first", "second"], candidates.Select(candidate => candidate.ExternalId));
+        Assert.Null(TrackMatchDecisionEngine.Evaluate(observation, candidates, new()).Decision.AcceptedCandidate);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData("Simple & Sweet (Live From Cove City)", "Simple & Sweet", "Jon Bellion", "Simple & Sweet - Live at Cove City")]
+    [InlineData("Out of My Mind [Last Heroes Remix]", "Out of My Mind", "Gryffin", "Out of My Mind - Last Heroes Remix")]
+    public async Task SearchForPlaylistAsync_TriesCoreTitleOnceAndPreservesRecordingEvidence(
+        string title, string coreTitle, string artist, string catalogTitle)
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(),
+            SearchResults(("cover", title, "Different Artist", null)),
+            SearchResults(("original", coreTitle, artist, null), ("version", catalogTitle, artist, null))
+        ]);
+        var observation = SearchObservation() with { Title = title, Artist = artist };
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        Assert.Equal(["cover", "original", "version"], candidates.Select(candidate => candidate.ExternalId));
+        Assert.All(candidates.Take(2), candidate =>
+            Assert.False(TrackMatchScorer.Score(observation, candidate, new()).IsAutoMatchEligible));
+        Assert.Equal("version", TrackMatchDecisionEngine.Evaluate(observation, candidates, new())
+            .Decision.AcceptedCandidate?.Candidate.ExternalId);
+        Assert.Equal(["/api/token", "/v1/search", "/v1/search", "/v1/search"],
+            handler.Requests.Select(request => request.AbsolutePath));
+        Assert.Equal([
+            $"track:\"{title}\" artist:\"{artist}\"",
+            $"track:\"{title}\"",
+            $"track:\"{coreTitle}\" artist:\"{artist}\""
+        ], handler.Requests.Skip(1).Select(SearchQuery));
+    }
+
+    [Theory]
+    [InlineData("Refuge (with Norma Jean Martine)", "Refuge", "ILLENIUM", "Norma Jean Martine")]
+    [InlineData("Heaven (w/ KC)", "Heaven", "Rival", "KC")]
+    [InlineData("Change It (with Liel Kolet)", "Change It", "Primary Artist", "Liel Kolet")]
+    [InlineData("Like Flames (\"That Time I Got Reincarnated as a Slime\" Opening Theme Song)", "Like Flames", "MindaRyn", null)]
+    public async Task SearchForPlaylistAsync_SearchesCoreTitleWithoutRepeatingAnyQuery(
+        string title, string coreTitle, string primaryArtist, string? secondaryArtist)
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(),
+            SearchResults(),
+            SearchResults()
+        ]);
+        var observation = SearchObservation() with
+        {
+            Title = title,
+            Artist = secondaryArtist is null ? primaryArtist : $"{primaryArtist}, {secondaryArtist}"
+        };
+
+        Assert.Empty(await CreateProvider(handler).SearchForPlaylistAsync(observation, default));
+
+        var searches = handler.Requests.Skip(1).ToArray();
+        Assert.All(searches, request => Assert.Equal("/v1/search", request.AbsolutePath));
+        var queries = searches.Select(SearchQuery).ToArray();
+        Assert.Single(queries, query => query == $"track:\"{coreTitle}\" artist:\"{primaryArtist}\"");
+        Assert.Equal(queries.Length, queries.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    [Fact]
+    public async Task SearchForPlaylistAsync_CoreTitleSearchKeepsAllRequiredArtistCredits()
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(),
+            SearchResults(),
+            SearchResults(("missing-credit", "Song - Artist Remix", "Artist", null))
+        ]);
+        var observation = SearchObservation() with { Title = "Song (Artist Remix)", Artist = "Artist, Guest" };
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        var candidate = Assert.Single(candidates);
+        Assert.Equal("missing-credit", candidate.ExternalId);
+        Assert.False(TrackMatchScorer.Score(observation, candidate, new()).IsAutoMatchEligible);
+        Assert.Null(TrackMatchDecisionEngine.Evaluate(observation, candidates, new()).Decision.AcceptedCandidate);
+        Assert.Equal("track:\"Song\" artist:\"Artist\"", SearchQuery(handler.Requests[^1]));
+    }
+
+    [Fact]
+    public async Task SearchForPlaylistAsync_EligibleTitleOnlyHitsPreventCoreTitleSearchEvenWhenAmbiguous()
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(),
+            SearchResults(("first", "Song (Live)", "Artist", "USUM71504549"),
+                ("second", "Song (Live)", "Artist", "GBAYE0601498"))
+        ]);
+        var observation = SearchObservation() with { Title = "Song (Live)" };
+
+        var candidates = await CreateProvider(handler).SearchForPlaylistAsync(observation, default);
+
+        Assert.Equal(["first", "second"], candidates.Select(candidate => candidate.ExternalId));
+        Assert.Null(TrackMatchDecisionEngine.Evaluate(observation, candidates, new()).Decision.AcceptedCandidate);
+        Assert.Equal(["track:\"Song (Live)\" artist:\"Artist\"", "track:\"Song (Live)\""],
+            handler.Requests.Skip(1).Select(SearchQuery));
+    }
+
+    [Theory]
+    [InlineData("Song (Unknown tag)")]
+    [InlineData("Song (Mashup) (Live)")]
+    [InlineData("Song (Continuous Mix) (Live)")]
+    [InlineData("Song (Full Set) [Artist Remix]")]
+    public async Task SearchForPlaylistAsync_IneligibleSuffixesKeepTheExistingQueries(string title)
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(),
+            SearchResults()
+        ]);
+        var observation = SearchObservation() with { Title = title };
+
+        Assert.Empty(await CreateProvider(handler).SearchForPlaylistAsync(observation, default));
+
+        Assert.Equal([$"track:\"{title}\" artist:\"Artist\"", $"track:\"{title}\""],
+            handler.Requests.Skip(1).Select(SearchQuery));
+    }
+
+    [Fact]
+    public async Task SearchAsync_EnrichesOnlyTheOriginalResultsWhenNonemptySearchNeedsFallback()
+    {
+        var handler = new QueueHandler([
+            Json("""{"access_token":"app-token","expires_in":3600,"token_type":"Bearer"}"""),
+            SearchResults(("cover", "Song", "Different Artist", null)),
+            SearchResults(("studio", "Song", "Artist", null)),
+            Json("""{"id":"artist-cover","images":[{"url":"https://images.example/cover"}]}""")
+        ]);
+
+        var candidates = await CreateProvider(handler).SearchAsync(SearchObservation(), default);
+
+        Assert.Equal(["cover", "studio"], candidates.Select(candidate => candidate.ExternalId));
+        Assert.Equal("https://images.example/cover", Assert.Single(candidates[0].ArtistIdentities).ArtworkUrl);
+        Assert.Null(Assert.Single(candidates[1].ArtistIdentities).ArtworkUrl);
+        Assert.Equal(["/api/token", "/v1/search", "/v1/search", "/v1/artists/artist-cover"],
+            handler.Requests.Select(request => request.AbsolutePath));
     }
 
     [Fact]
@@ -270,6 +571,29 @@ public sealed class SpotifySearchProviderTests
         Assert.Equal(1m, accepted.Score);
         Assert.Equal(2, handler.Requests.Count);
     }
+
+    private static ObservationInput SearchObservation(string? isrc = null) => new()
+    {
+        SourceType = "youtube", ExternalId = "video-1", Title = "Song", Artist = "Artist", DurationSeconds = 180,
+        Metadata = new TrackObservationMetadata { Isrc = isrc }
+    };
+
+    private static string SearchQuery(Uri request) =>
+        Uri.UnescapeDataString(request.Query.Split("&q=", 2, StringSplitOptions.None)[1]);
+
+    private static HttpResponseMessage SearchResults(params (string Id, string Title, string Artist, string? Isrc)[] tracks)
+        => Json(JsonSerializer.Serialize(new
+        {
+            tracks = new
+            {
+                items = tracks.Select(track => new
+                {
+                    type = "track", id = track.Id, name = track.Title, duration_ms = 180000,
+                    artists = new[] { new { id = $"artist-{track.Id}", name = track.Artist } },
+                    external_ids = new { isrc = track.Isrc }
+                })
+            }
+        }));
 
     private static SpotifySearchProvider CreateProvider(QueueHandler handler)
     {

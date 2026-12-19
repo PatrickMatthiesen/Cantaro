@@ -323,3 +323,105 @@ describe('Crunchyroll watch controller consent gate', () => {
     controller.dispose();
   });
 });
+
+describe('Crunchyroll watch controller observer gating', () => {
+  it('attaches its MutationObserver only on watch routes and disconnects on navigation away', async () => {
+    const page = parseHTML('<html><head><title>Episode 5 - My Show - Crunchyroll</title></head><body><video></video></body></html>');
+    const navigation = new EventTarget();
+    vi.stubGlobal('navigation', navigation);
+    vi.stubGlobal('window', page.window);
+    vi.stubGlobal('document', page.document);
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/series/GEXAMPLE/my-show'));
+    vi.stubGlobal('Element', page.window.Element);
+
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    class SpyMutationObserver {
+      observe = observe;
+      disconnect = disconnect;
+    }
+    vi.stubGlobal('MutationObserver', SpyMutationObserver);
+
+    const controller = createCrunchyrollWatchController(createContext(), {
+      isTrackingPaused: async () => false,
+      watchTrackingPause: () => () => undefined,
+      readVerboseLogging: async () => false,
+      watchVerboseLogging: () => () => undefined,
+      readCollectionConsent: async () => true,
+      watchCollectionConsent: () => () => undefined,
+      readCatalogCollectionConsent: async () => false,
+      watchCatalogCollectionConsent: () => () => undefined,
+      submitWatch: async () => ({ ok: true, correlationId: '', value: { status: 'accepted' } }),
+      resolveWatch: async () => ({ ok: true, correlationId: '', value: { resolved: true } }),
+      showResolution: () => ({ close: () => undefined }),
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(observe).not.toHaveBeenCalled();
+
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/watch/EPISODE5/episode-5'));
+    navigation.dispatchEvent(new Event('currententrychange'));
+    expect(observe).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/series/GEXAMPLE/my-show'));
+    navigation.dispatchEvent(new Event('currententrychange'));
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    controller.dispose();
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/watch/EPISODE5/episode-5'));
+    navigation.dispatchEvent(new Event('currententrychange'));
+    expect(observe).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips player menu queries for unrelated DOM mutations and observes track changes when a menu mutates', async () => {
+    vi.useFakeTimers();
+    const page = parseHTML('<html><head><title>Episode 5 - My Show - Crunchyroll</title></head><body><video></video></body></html>');
+    vi.stubGlobal('window', page.window);
+    vi.stubGlobal('document', page.document);
+    vi.stubGlobal('location', new URL('https://www.crunchyroll.com/watch/EPISODE5/episode-5'));
+    vi.stubGlobal('MutationObserver', page.window.MutationObserver);
+    vi.stubGlobal('Element', page.window.Element);
+    const video = page.document.querySelector('video')!;
+    setVideoProgress(video, 40);
+    const submitWatch = vi.fn<Parameters<typeof createCrunchyrollWatchController>[1]['submitWatch']>()
+      .mockResolvedValue({ ok: true, correlationId: '', value: { status: 'accepted' } });
+    const controller = createCrunchyrollWatchController(createContext(), {
+      isTrackingPaused: async () => false,
+      watchTrackingPause: () => () => undefined,
+      readVerboseLogging: async () => false,
+      watchVerboseLogging: () => () => undefined,
+      readCollectionConsent: async () => true,
+      watchCollectionConsent: () => () => undefined,
+      readCatalogCollectionConsent: async () => false,
+      watchCatalogCollectionConsent: () => () => undefined,
+      submitWatch,
+      resolveWatch: async () => ({ ok: true, correlationId: '', value: { resolved: true } }),
+      showResolution: () => ({ close: () => undefined }),
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(controller.getSnapshot().status).toBe('ready');
+
+    const querySelector = vi.spyOn(page.document, 'querySelector');
+    const cue = page.document.createElement('div');
+    cue.textContent = 'Subtitle line';
+    page.document.body.append(cue);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(querySelector).not.toHaveBeenCalledWith(expect.stringContaining('[role="menu"]'));
+
+    const menu = page.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'Audio Track Selection');
+    menu.innerHTML = '<button role="menuitemradio" aria-checked="true">German</button>';
+    page.document.body.append(menu);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(querySelector).toHaveBeenCalledWith(expect.stringContaining('[role="menu"]'));
+
+    video.currentTime = 85;
+    video.dispatchEvent(new page.window.Event('timeupdate'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(submitWatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      releaseTrack: 'dub:de',
+    }), expect.any(String));
+    controller.dispose();
+  });
+});

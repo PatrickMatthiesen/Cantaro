@@ -12,9 +12,12 @@ describe('runtimeConsentClient', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('uses redacted runtime messages for reads, writes and revocation', async () => {
-    const listener = vi.fn();
+    const subscriber = vi.fn();
+    let registeredOnMessage: ((message: unknown) => void) | undefined;
     const removeListener = vi.fn();
-    const addListener = vi.fn((next: (message: unknown) => void) => { listener.mockImplementation(next); });
+    const addListener = vi.fn((next: (message: unknown) => void) => {
+      registeredOnMessage = next;
+    });
     const sendMessage = vi.fn(async (message: { correlationId: string }) => ({
       ok: true,
       correlationId: message.correlationId,
@@ -31,23 +34,85 @@ describe('runtimeConsentClient', () => {
     await revokeRuntimeConsent('https://api.example.test');
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'consent.revoke' }));
 
-    const stop = subscribeRuntimeConsent(listener);
-    listener({ type: 'consent.changed', payload: { authenticated: false, watchTrackingAllowed: false, catalogCollectionAllowed: false, musicLyricsAllowed: false, consentVersion: 1, needsReview: true } });
-    expect(listener).toHaveBeenCalled();
+    const stop = subscribeRuntimeConsent(subscriber);
+    expect(addListener).toHaveBeenCalledOnce();
+    expect(registeredOnMessage).toBeTypeOf('function');
+
+    const revokedStatus = {
+      authenticated: false,
+      watchTrackingAllowed: false,
+      catalogCollectionAllowed: false,
+      musicLyricsAllowed: false,
+      consentVersion: 1,
+      needsReview: true,
+    };
+    registeredOnMessage?.({ type: 'unrelated.message', payload: {} });
+    expect(subscriber).not.toHaveBeenCalled();
+
+    registeredOnMessage?.({ type: 'consent.changed', payload: revokedStatus });
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(revokedStatus);
+
     stop();
-    expect(removeListener).toHaveBeenCalled();
+    expect(removeListener).toHaveBeenCalledExactlyOnceWith(registeredOnMessage);
+    registeredOnMessage?.({ type: 'consent.changed', payload: revokedStatus });
+    expect(subscriber).toHaveBeenCalledOnce();
   });
 
   it('maps the runtime state to the purpose-specific content contract', async () => {
-    const sendMessage = vi.fn(async () => ({ ok: true, correlationId: 'id', value: {
-      consentVersion: 1, needsReview: false, authenticated: true,
-      watchTrackingAllowed: true, catalogCollectionAllowed: false, musicLyricsAllowed: false,
-    } }));
-    vi.stubGlobal('browser', { runtime: { sendMessage, onMessage: { addListener: vi.fn(), removeListener: vi.fn() } } });
+    let registeredOnMessage: ((message: unknown) => void) | undefined;
+    const addListener = vi.fn((next: (message: unknown) => void) => {
+      registeredOnMessage = next;
+    });
+    const removeListener = vi.fn();
+    const confirmedStatus = {
+      consentVersion: 2, needsReview: false, authenticated: true,
+      watchTrackingAllowed: true, catalogCollectionAllowed: false, musicLyricsAllowed: true,
+    };
+    const sendMessage = vi.fn(async () => ({ ok: true, correlationId: 'id', value: confirmedStatus }));
+    vi.stubGlobal('browser', { runtime: { sendMessage, onMessage: { addListener, removeListener } } });
+
     await expect(readContentConsentStatus('https://api.example.test'))
-      .resolves.toEqual({ authenticated: true, watch: true, catalog: false, musicLyrics: false });
-    const stop = watchContentConsentStatus(vi.fn());
+      .resolves.toEqual({ authenticated: true, watch: true, catalog: false, musicLyrics: true });
+
+    const subscriber = vi.fn();
+    const stop = watchContentConsentStatus(subscriber);
+    expect(registeredOnMessage).toBeTypeOf('function');
+
+    registeredOnMessage?.({
+      type: 'consent.changed',
+      payload: {
+        consentVersion: 2,
+        needsReview: true,
+        authenticated: false,
+        watchTrackingAllowed: false,
+        catalogCollectionAllowed: false,
+        musicLyricsAllowed: false,
+      },
+    });
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith({
+      authenticated: false,
+      watch: false,
+      catalog: false,
+      musicLyrics: false,
+    });
+
+    registeredOnMessage?.({ type: 'consent.changed', payload: confirmedStatus });
+    await vi.waitFor(() => expect(subscriber).toHaveBeenCalledTimes(3));
+    expect(subscriber).toHaveBeenNthCalledWith(2, {
+      authenticated: false,
+      watch: false,
+      catalog: false,
+      musicLyrics: false,
+    });
+    expect(subscriber).toHaveBeenNthCalledWith(3, {
+      authenticated: true,
+      watch: true,
+      catalog: false,
+      musicLyrics: true,
+    });
+
     stop();
+    expect(removeListener).toHaveBeenCalledExactlyOnceWith(registeredOnMessage);
   });
 
   it('rechecks before re-enabling collection after an allow notification', async () => {

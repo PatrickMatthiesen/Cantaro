@@ -1,4 +1,5 @@
 using Cantaro.Api.Data;
+using Microsoft.EntityFrameworkCore;
 
 namespace Cantaro.Api.Services;
 
@@ -22,5 +23,17 @@ internal static class CanonicalTrackAccess
             .Where(relation => owned.Contains(relation.ToTrackId))
             .Select(relation => relation.FromTrackId);
         return owned.Union(sameComposition).Union(relationTargets).Union(relationSources);
+    }
+
+    public static async Task<bool> CanAddAsync(ApplicationDbContext dbContext, Guid trackId, int userId,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        if (await GetAccessibleTrackIds(dbContext, userId).ContainsAsync(trackId, cancellationToken))
+            return true;
+
+        var sources = await ProviderCatalogPolicy.CurrentSources(dbContext.ProviderCatalogItems.AsNoTracking(), now)
+            .Where(item => item.TrackId == trackId)
+            .ToListAsync(cancellationToken);
+        return sources.Any(item => ProviderCatalogPolicy.ReadFacts(item, now) is not null);
     }
 }

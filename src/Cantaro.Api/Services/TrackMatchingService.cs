@@ -62,6 +62,14 @@ public class TrackMatchingService
             .FirstOrDefaultAsync(o => o.Id == observationId, cancellationToken)
             ?? throw new InvalidOperationException($"Track observation {observationId} was not found.");
 
+        if (observation.MatchStatus == TrackMatchingStatuses.NotMusic) return observation;
+        if (observation.TrackId is not null)
+        {
+            var associations = new ProviderRecordingAssociations(_dbContext, _options);
+            if (await associations.CanReuseObservationResultAsync(observation, observation.OwnerUserId, cancellationToken))
+                return observation;
+            ProviderRecordingAssociations.InvalidateResult(observation);
+        }
         EnsureProcessable(observation);
 
         return await ProcessObservationAsync(observation, cancellationToken);
@@ -79,7 +87,8 @@ public class TrackMatchingService
         {
             return null;
         }
-        if (!IsProcessable(observation)) return null;
+        if (!IsProcessable(observation)
+            || ObservationInput.ReadMatchProvenance(observation)?.Kind == ObservationMatchKind.Invalidated) return null;
 
         return await TryResolveFromStoredCandidatesAsync(
             observation,
@@ -95,6 +104,7 @@ public class TrackMatchingService
             .FirstOrDefaultAsync(o => o.Id == observationId, cancellationToken)
             ?? throw new InvalidOperationException($"Track observation {observationId} was not found.");
         EnsureProcessable(observation);
+        EnsureCurrentCandidates(observation);
 
         var candidate = observation.Candidates.FirstOrDefault(c => c.Id == candidateId)
             ?? throw new InvalidOperationException($"Candidate {candidateId} does not belong to observation {observationId}.");
@@ -167,6 +177,7 @@ public class TrackMatchingService
         }
 
         EnsureProcessable(observation);
+        EnsureCurrentCandidates(observation);
         var originalUpdatedAt = observation.UpdatedAt;
         var claimedAt = DateTimeOffset.UtcNow;
         var claimed = await _dbContext.TrackObservations
@@ -238,6 +249,7 @@ public class TrackMatchingService
         observation.AcceptedCandidateId = candidate.Id;
         observation.ResolutionNotes =
             $"Created a {DescribeVersion(versionFlags)} version Track under the selected candidate's Song.";
+        ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
         observation.UpdatedAt = DateTimeOffset.UtcNow;
 
         await _playlistReconciler.ReconcileObservationAsync(
@@ -311,6 +323,7 @@ public class TrackMatchingService
         observation.LastMatchError = null;
         observation.ResolutionNotes = "Marked as not music during review.";
         observation.AcceptedCandidateId = null;
+        observation.MatchProvenanceJson = null;
         observation.UpdatedAt = DateTimeOffset.UtcNow;
 
         await _dbContext.TrackMatchQueueItems
@@ -360,6 +373,16 @@ public class TrackMatchingService
         bool manualReview = false)
     {
         EnsureProcessable(observation);
+        if (matchedCandidate is not null && !manualReview && observation.TrackId is null)
+        {
+            var candidate = CreateCandidateRow(observation.Id, matchedCandidate, DateTimeOffset.UtcNow);
+            await ResolveObservationToTrackAsync(observation, candidate,
+                "Automatically created canonical track from matched catalog result.", cancellationToken,
+                freshCandidate: matchedCandidate, inferVersion: true);
+            _dbContext.TrackResolutionCandidates.Add(candidate);
+            await _dbContext.SaveChangesAsync(cancellationToken);
+            return observation;
+        }
         var candidateIdentity = matchedCandidate == null ? null : await _identityResolver.ResolveExistingAsync(
             new TrackIdentityQuery(
                 matchedCandidate.CandidateSource,
@@ -378,8 +401,12 @@ public class TrackMatchingService
             if (matchedCandidate != null)
             {
                 var trackId = observation.TrackId.Value;
-                var observedPublicMapping = await new ProviderRecordingAssociations(_dbContext, _options)
-                    .FindUsableAsync(observation.SourceType, observation.ExternalId, cancellationToken);
+                var associations = new ProviderRecordingAssociations(_dbContext, _options);
+                if (!manualReview && !await associations.CanReuseObservationResultAsync(
+                        observation, observation.OwnerUserId, cancellationToken))
+                    throw new InvalidOperationException("The existing observation match needs revalidation.");
+                var observedPublicMapping = await associations.FindUsableAsync(
+                    observation.SourceType, observation.ExternalId, cancellationToken);
                 if (observedPublicMapping is not null && observedPublicMapping.TrackId != trackId)
                     throw new InvalidOperationException("The verified provider recording belongs to a different Track.");
                 if (candidateIdentity is not null && candidateIdentity.Track.Id != trackId)
@@ -388,7 +415,6 @@ public class TrackMatchingService
                         "The accepted catalog recording belongs to a different Track.");
                 }
 
-                var existing = await _dbContext.Tracks.SingleAsync(t => t.Id == trackId, cancellationToken);
                 observation.MatchStatus = TrackMatchingStatuses.Matched;
                 observation.UpdatedAt = DateTimeOffset.UtcNow;
                 await _playlistReconciler.ReconcileObservationAsync(observation.Id, trackId, cancellationToken);
@@ -419,14 +445,8 @@ public class TrackMatchingService
                 null,
                 inferredFlags,
                 matchedCandidate == null ? "manual-observation-track"
-                    : manualReview ? "playlist-manual-review" : "automatic-catalog-match"),
+                    : "playlist-manual-review"),
             cancellationToken, artistIdentities: null);
-
-        if (existingTrack is null && matchedCandidate is not null && !manualReview
-            && matchedCandidate.ProviderCatalogItemId is not null)
-            await new ProviderRecordingAssociations(_dbContext, _options)
-                .TryAssociateCandidateAsync(track, matchedCandidate, independentFacts: null,
-                    providerOrigin: true, cancellationToken);
 
         if (existingTrack != null && matchedCandidate != null)
         {
@@ -438,9 +458,9 @@ public class TrackMatchingService
         observation.MatchStatus = TrackMatchingStatuses.Matched;
         observation.ResolutionNotes = matchedCandidate == null
             ? "Created canonical track from observation during manual review."
-            : manualReview ? "Confirmed recording during playlist review."
-                : "Automatically created canonical track from matched catalog result.";
+            : "Confirmed recording during playlist review.";
         observation.AcceptedCandidateId = null;
+        ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
         observation.UpdatedAt = DateTimeOffset.UtcNow;
 
         await _playlistReconciler.ReconcileObservationAsync(observation.Id, track.Id, cancellationToken);
@@ -466,9 +486,12 @@ public class TrackMatchingService
                 Input(observation).Title,
                 Input(observation).Artist,
                 Input(observation).DurationSeconds,
+                Isrc: Input(observation).Metadata.Isrc,
+                MusicBrainzRecordingId: Input(observation).Metadata.MbidRecording,
                 ArtistCredits: parsedObservation.ArtistCredits,
                 RawMetadata: JsonSerializer.Serialize(Input(observation).Metadata),
-                OwnerUserId: observation.OwnerUserId),
+                OwnerUserId: observation.OwnerUserId,
+                ExcludedObservationId: observation.Id),
             cancellationToken);
 
         if (localIdentityMatch != null)
@@ -487,6 +510,9 @@ public class TrackMatchingService
             observation.MatchStatus = TrackMatchingStatuses.Matched;
             observation.ResolutionNotes = localIdentityMatch.Reason;
             observation.AcceptedCandidateId = null;
+            var matchKind = localIdentityMatch.Kind == TrackIdentityMatchKind.ExactSource
+                ? ObservationMatchKind.ExactProvider : ObservationMatchKind.LocalMetadata;
+            ObservationInput.RecordMatch(observation, localIdentityMatch.Provenance(matchKind));
             PersistObservationDiagnostics(
                 observation,
                 CreateObservationDiagnostics(
@@ -557,24 +583,10 @@ public class TrackMatchingService
                 var cluster = clusters.FirstOrDefault(existingCluster => existingCluster.Members.Any(member =>
                     member.Candidate.ExternalId == result.Candidate.ExternalId
                     && member.Candidate.CandidateSource == result.Candidate.CandidateSource));
-                var persistedCandidate = new TrackResolutionCandidate
-                {
-                    Id = Guid.NewGuid(),
-                    TrackObservationId = observation.Id,
-                    CandidateSource = result.Candidate.CandidateSource,
-                    ExternalId = result.Candidate.ExternalId,
-                    ProviderCatalogItemId = result.Candidate.ProviderCatalogItemId,
-                    ProviderCatalogRevision = result.Candidate.ProviderCatalogRevision,
-                    Title = result.Candidate.ProviderCatalogItemId == null ? result.Candidate.Title : null,
-                    Artist = result.Candidate.ProviderCatalogItemId == null ? result.Candidate.Artist : null,
-                    MbidRecording = result.Candidate.ProviderCatalogItemId == null ? result.Candidate.MbidRecording : null,
-                    Isrc = result.Candidate.ProviderCatalogItemId == null ? result.Candidate.Isrc : null,
-                    DurationSeconds = result.Candidate.ProviderCatalogItemId == null ? result.Candidate.DurationSeconds : null,
-                    Score = result.Score,
-                    Explanation = BuildCandidateExplanation(result),
-                    EvaluationJson = SerializeCandidateMetadata(result, cluster),
-                    CreatedAt = now
-                };
+                var persistedCandidate = CreateCandidateRow(observation.Id, result.Candidate, now);
+                persistedCandidate.Score = result.Score;
+                persistedCandidate.Explanation = BuildCandidateExplanation(result);
+                persistedCandidate.EvaluationJson = SerializeCandidateMetadata(result, cluster);
 
                 _dbContext.TrackResolutionCandidates.Add(persistedCandidate);
                 persistedCandidates.Add(persistedCandidate);
@@ -586,6 +598,7 @@ public class TrackMatchingService
                 observation.MatchStatus = decision.MatchStatus;
                 observation.ResolutionNotes = decision.ResolutionNotes;
                 observation.AcceptedCandidateId = null;
+                observation.MatchProvenanceJson = null;
                 PersistObservationDiagnostics(observation, CreateObservationDiagnostics(
                     rankedCandidates.FirstOrDefault()?.ObservationMetadata ?? TrackObservationParser.Parse(Input(observation)),
                     decision.DecisionReason,
@@ -615,7 +628,8 @@ public class TrackMatchingService
                         decision.SecondDistinctScore,
                         clusters.Count));
 
-                await ResolveObservationToTrackAsync(observation, persistedCandidate, decision.ResolutionNotes, cancellationToken);
+                await ResolveObservationToTrackAsync(observation, persistedCandidate, decision.ResolutionNotes, cancellationToken,
+                    freshCandidate: decision.AcceptedCandidate.Candidate);
                 await _dbContext.SaveChangesAsync(cancellationToken);
                 return observation;
             }
@@ -623,6 +637,7 @@ public class TrackMatchingService
             observation.TrackId = null;
             observation.AcceptedCandidateId = null;
             observation.MatchStatus = decision.MatchStatus;
+            observation.MatchProvenanceJson = null;
             observation.ResolutionNotes = decision.ResolutionNotes;
             PersistObservationDiagnostics(
                 observation,
@@ -737,9 +752,16 @@ public class TrackMatchingService
         TrackResolutionCandidate candidate,
         string resolutionNotes,
         CancellationToken cancellationToken,
-        bool manualReview = false)
+        bool manualReview = false,
+        TrackMatchSearchCandidate? freshCandidate = null,
+        bool inferVersion = false)
     {
-        var input = await TrackMatchCandidateInput.ReloadAsync(_dbContext, candidate, cancellationToken);
+        var input = candidate.ProviderCatalogItemId is null && freshCandidate is not null
+            ? freshCandidate : await TrackMatchCandidateInput.ReloadAsync(_dbContext, candidate, cancellationToken);
+        var associations = new ProviderRecordingAssociations(_dbContext, _options);
+        if (!manualReview && (!associations.Matches(Input(observation), input)
+            || await associations.IsRejectedByOwnerAsync(observation.OwnerUserId, input.CandidateSource, input.ExternalId, cancellationToken)))
+            throw new InvalidOperationException("The selected recording no longer matches the observation.");
         var identityMatch = await _identityResolver.ResolveExistingAsync(
             new TrackIdentityQuery(
                 input.CandidateSource,
@@ -750,9 +772,20 @@ public class TrackMatchingService
                 input.Isrc,
                 input.MbidRecording,
                 TrackMetadataParser.Parse(input.Title, input.Artist).ArtistCredits,
-                OwnerUserId: observation.OwnerUserId),
+                RawMetadata: input.RawMetadata,
+                OwnerUserId: observation.OwnerUserId,
+                ExcludedObservationId: observation.Id),
             cancellationToken);
         var existingTrack = identityMatch?.Track;
+        if (!manualReview && candidate.ProviderCatalogItem is { } catalog
+            && (catalog.AssociationState == RecordingAssociationState.Conflicted
+                || (catalog.TrackId is not null && (!ProviderCatalogPolicy.IsVerified(catalog, DateTimeOffset.UtcNow)
+                    || catalog.TrackId != existingTrack?.Id))))
+            throw new InvalidOperationException("The candidate provider recording could not be verified.");
+
+        var inferredFlags = inferVersion
+            ? TrackVersionClassifier.Infer(TrackMetadataParser.Parse(input.Title, input.Artist))
+            : TrackVersionFlags.None;
         var track = existingTrack ?? await CreateTrackAsync(
             mbidRecording: null,
             isrc: null,
@@ -763,36 +796,45 @@ public class TrackMatchingService
             thumbnailUrl: null,
             artistMusicBrainzId: null,
             artistSortName: null,
+            targetSongId: null,
+            inferredFlags,
+            inferVersion ? CreateVersionEvidence(observation, candidate, inferredFlags, "automatic-catalog-match") : null,
             cancellationToken, artistIdentities: null);
 
-        var catalogReference = candidate.ProviderCatalogItemId;
-        var searchCandidate = new TrackMatchSearchCandidate
+        if (!manualReview && existingTrack is null && candidate.ProviderCatalogItemId is not null)
         {
-            CandidateSource = candidate.CandidateSource,
-            ExternalId = candidate.ExternalId,
-            Title = input.Title,
-            Artist = input.Artist,
-            DurationSeconds = input.DurationSeconds,
-            Isrc = input.Isrc,
-            MbidRecording = input.MbidRecording,
-            ProviderCatalogItemId = candidate.ProviderCatalogItemId,
-            ProviderCatalogRevision = candidate.ProviderCatalogRevision
-        };
-        if (!manualReview && existingTrack is null && catalogReference is not null)
-        {
-            await new ProviderRecordingAssociations(_dbContext, _options).TryAssociateCandidateAsync(
-                track, searchCandidate, independentFacts: null, providerOrigin: true, cancellationToken);
+            if (!await associations.TryAssociateCandidateAsync(track, input, independentFacts: null, providerOrigin: true, cancellationToken))
+                throw new InvalidOperationException("The candidate provider recording could not be verified.");
         }
 
+        foreach (var other in observation.Candidates.Where(other => other.IsAccepted && other.Id != candidate.Id))
+            other.IsAccepted = false;
         candidate.IsAccepted = true;
         observation.TrackId = track.Id;
         observation.MatchStatus = TrackMatchingStatuses.Matched;
         observation.AcceptedCandidateId = candidate.Id;
         observation.ResolutionNotes = resolutionNotes;
+        ObservationInput.RecordMatch(observation, manualReview
+            ? new(ObservationMatchKind.Manual)
+            : identityMatch?.Provenance(ObservationMatchKind.Candidate) ?? new(ObservationMatchKind.Candidate));
         observation.UpdatedAt = DateTimeOffset.UtcNow;
 
         await _playlistReconciler.ReconcileObservationAsync(observation.Id, track.Id, cancellationToken);
     }
+
+    private static TrackResolutionCandidate CreateCandidateRow(Guid observationId, TrackMatchSearchCandidate candidate,
+        DateTimeOffset now) => new()
+    {
+        Id = Guid.NewGuid(), TrackObservationId = observationId, CandidateSource = candidate.CandidateSource,
+        ExternalId = candidate.ExternalId, ProviderCatalogItemId = candidate.ProviderCatalogItemId,
+        ProviderCatalogRevision = candidate.ProviderCatalogRevision,
+        Title = candidate.ProviderCatalogItemId is null ? candidate.Title : null,
+        Artist = candidate.ProviderCatalogItemId is null ? candidate.Artist : null,
+        MbidRecording = candidate.ProviderCatalogItemId is null ? candidate.MbidRecording : null,
+        Isrc = candidate.ProviderCatalogItemId is null ? candidate.Isrc : null,
+        DurationSeconds = candidate.ProviderCatalogItemId is null ? candidate.DurationSeconds : null,
+        CreatedAt = now
+    };
 
     private async Task<Track> ResolveCandidateAnchorTrackAsync(
         TrackResolutionCandidate candidate,
@@ -997,12 +1039,21 @@ public class TrackMatchingService
             .ToLowerInvariant();
 
     private static bool IsProcessable(TrackObservation observation) =>
-        ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow) != null;
+        observation.MatchStatus != TrackMatchingStatuses.NotMusic
+        && ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow) != null;
 
     private static void EnsureProcessable(TrackObservation observation)
     {
+        if (observation.MatchStatus == TrackMatchingStatuses.NotMusic)
+            throw new InvalidOperationException("Retry matching before changing a Not music decision.");
         if (!IsProcessable(observation))
             throw new InvalidOperationException("This observation needs current public facts or usable owner-private input before matching.");
+    }
+
+    private static void EnsureCurrentCandidates(TrackObservation observation)
+    {
+        if (ObservationInput.ReadMatchProvenance(observation)?.Kind == ObservationMatchKind.Invalidated)
+            throw new InvalidOperationException("Matching must gather new evidence before accepting a candidate.");
     }
 
     private static string BuildCandidateExplanation(TrackMatchScoredCandidate result)

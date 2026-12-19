@@ -29,11 +29,7 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
         CancellationToken cancellationToken)
     {
         var query = _dbContext.MediaLibraryEntries
-            .Include(entry => entry.MediaTitle)
-            .Include(entry => entry.ProviderBindings)
-                .ThenInclude(binding => binding.MediaProviderLink)
-            .Include(entry => entry.ProviderBindings)
-                .ThenInclude(binding => binding.ProviderListMemberships)
+            .AsNoTracking()
             .Where(entry => entry.UserId == userId);
 
         if (!string.IsNullOrWhiteSpace(options.Query))
@@ -114,53 +110,42 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
         var totalCount = await query.CountAsync(cancellationToken);
         var page = Math.Max(1, options.Page);
         var pageSize = Math.Clamp(options.PageSize, 1, 100);
-        var skip = (page - 1) * pageSize;
+        var skip = (int)Math.Min((long)(page - 1) * pageSize, int.MaxValue);
 
         List<MediaLibraryEntry> entries;
-        if (string.Equals(_dbContext.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal))
+        if (totalCount == 0 || skip >= totalCount)
         {
-            var allFiltered = await query.ToListAsync(cancellationToken);
-            entries = ApplyEnumerableSort(allFiltered, options.SortBy, options.SortDir)
-                .Skip(skip)
-                .Take(pageSize)
-                .ToList();
+            entries = [];
         }
         else
         {
-            entries = await ApplyQueryableSort(query, options.SortBy, options.SortDir)
-                .Skip(skip)
-                .Take(pageSize)
-                .ToListAsync(cancellationToken);
-        }
+            var pageQuery = query
+                .AsSplitQuery()
+                .Include(entry => entry.MediaTitle)
+                .Include(entry => entry.ProviderBindings)
+                    .ThenInclude(binding => binding.MediaProviderLink)
+                .Include(entry => entry.ProviderBindings)
+                    .ThenInclude(binding => binding.ProviderListMemberships);
 
-        var preferredTrack = await _dbContext.UserSettings
-            .AsNoTracking()
-            .Where(settings => settings.UserId == userId)
-            .Select(settings => settings.PreferredMediaReleaseTrack)
-            .SingleOrDefaultAsync(cancellationToken) ?? MediaReleaseTrackPreferences.Default;
-        if (!MediaReleaseTrackPreferences.TryNormalize(preferredTrack, out preferredTrack))
-        {
-            preferredTrack = MediaReleaseTrackPreferences.Default;
+            if (string.Equals(_dbContext.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal))
+            {
+                var allFiltered = await pageQuery.ToListAsync(cancellationToken);
+                entries = ApplyEnumerableSort(allFiltered, options.SortBy, options.SortDir)
+                    .Skip(skip)
+                    .Take(pageSize)
+                    .ToList();
+            }
+            else
+            {
+                entries = await ApplyQueryableSort(pageQuery, options.SortBy, options.SortDir)
+                    .Skip(skip)
+                    .Take(pageSize)
+                    .ToListAsync(cancellationToken);
+            }
         }
 
         var titleIds = entries.Select(entry => entry.MediaTitleId).Distinct().ToArray();
-        var episodeAvailability = await _dbContext.MediaEpisodes
-            .AsNoTracking()
-            .Where(episode => titleIds.Contains(episode.MediaTitleId))
-            .Select(episode => new EpisodeAvailabilityProjection(
-                episode.MediaTitleId,
-                episode.EpisodeNumber,
-                episode.AvailableSubtitleLanguageCodes,
-                episode.AvailableAudioLanguageCodes))
-            .ToListAsync(cancellationToken);
-        if (titleIds.Length > 0)
-        {
-            var mapped = await MediaProviderSeasonMappingService.GetMappedEpisodesAsync(_dbContext, titleIds, cancellationToken);
-            episodeAvailability.AddRange(mapped.Select(item =>
-                new EpisodeAvailabilityProjection(item.MediaTitleId, item.EpisodeNumber ?? 1,
-                    item.Episode.AvailableSubtitleLanguageCodes, item.Episode.AvailableAudioLanguageCodes)));
-        }
-        var availableCounts = ResolveAvailableReleasedCounts(episodeAvailability, preferredTrack);
+        var availableCounts = await GetAvailableReleasedCountsAsync(userId, titleIds, cancellationToken);
 
         return new MediaLibraryPageDto
         {
@@ -193,6 +178,7 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
     {
         var entry = await _dbContext.MediaLibraryEntries
             .AsNoTracking()
+            .AsSplitQuery()
             .Include(item => item.ProviderBindings)
                 .ThenInclude(binding => binding.MediaProviderLink)
             .Include(item => item.ProviderBindings)
@@ -215,7 +201,7 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
                 ? entries.OrderByDescending(entry => entry.MediaTitle?.CanonicalTitle ?? string.Empty)
                 : entries.OrderBy(entry => entry.MediaTitle?.CanonicalTitle ?? string.Empty),
             "status" => descending
-                ? entries.OrderByDescending(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt)
+                ? entries.OrderByDescending(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
                 : entries.OrderBy(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt),
             "progress" => descending
                 ? entries.OrderByDescending(entry => entry.ProgressEpisodes ?? entry.ProgressChapters ?? entry.ProgressVolumes)
@@ -238,13 +224,13 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
                 ? entries.OrderByDescending(entry => entry.MediaTitle!.CanonicalTitle).ThenByDescending(entry => entry.Id)
                 : entries.OrderBy(entry => entry.MediaTitle!.CanonicalTitle).ThenBy(entry => entry.Id),
             "status" => descending
-                ? entries.OrderByDescending(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt)
-                : entries.OrderBy(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt),
+                ? entries.OrderByDescending(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
+                : entries.OrderBy(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt).ThenBy(entry => entry.Id),
             "progress" => descending
                 ? entries.OrderByDescending(entry => entry.ProgressEpisodes ?? entry.ProgressChapters ?? entry.ProgressVolumes ?? -1)
-                    .ThenByDescending(entry => entry.UpdatedAt)
+                    .ThenByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
                 : entries.OrderBy(entry => entry.ProgressEpisodes ?? entry.ProgressChapters ?? entry.ProgressVolumes ?? -1)
-                    .ThenByDescending(entry => entry.UpdatedAt),
+                    .ThenByDescending(entry => entry.UpdatedAt).ThenBy(entry => entry.Id),
             _ => descending
                 ? entries.OrderByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
                 : entries.OrderBy(entry => entry.UpdatedAt).ThenBy(entry => entry.Id)
@@ -389,39 +375,60 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
         };
     }
 
-    private static Dictionary<Guid, int?> ResolveAvailableReleasedCounts(
-        IEnumerable<EpisodeAvailabilityProjection> episodes,
-        string preferredTrack)
+    private async Task<Dictionary<Guid, int?>> GetAvailableReleasedCountsAsync(
+        int userId, Guid[] titleIds, CancellationToken cancellationToken)
     {
-        var presentationSeparator = preferredTrack.IndexOf(':');
-        var presentation = preferredTrack[..presentationSeparator];
-        var languageCode = preferredTrack[(presentationSeparator + 1)..];
-        return episodes
-            .GroupBy(episode => episode.MediaTitleId)
-            .ToDictionary(
-                group => group.Key,
-                group =>
-                {
-                    var preferred = group
-                        .Where(episode => (presentation == "dub" ? episode.AudioLanguageCodes : episode.SubtitleLanguageCodes)
-                            .Contains(languageCode, StringComparer.OrdinalIgnoreCase))
-                        .Select(episode => (int?)episode.EpisodeNumber)
-                        .Max();
-                    if (preferred is not null || presentation != "dub")
-                    {
-                        return preferred;
-                    }
+        if (titleIds.Length == 0)
+        {
+            return [];
+        }
 
-                    return group
-                        .Where(episode => episode.SubtitleLanguageCodes.Contains(languageCode, StringComparer.OrdinalIgnoreCase))
-                        .Select(episode => (int?)episode.EpisodeNumber)
-                        .Max();
-                });
+        var preferredTrack = await _dbContext.UserSettings
+            .AsNoTracking()
+            .Where(settings => settings.UserId == userId)
+            .Select(settings => settings.PreferredMediaReleaseTrack)
+            .SingleOrDefaultAsync(cancellationToken);
+        if (!MediaReleaseTrackPreferences.TryNormalize(preferredTrack, out var track))
+        {
+            track = MediaReleaseTrackPreferences.Default;
+        }
+
+        var prefersDub = track.StartsWith("dub:", StringComparison.Ordinal);
+        var languageCode = track[4..].ToLowerInvariant();
+        var releases = await _dbContext.MediaEpisodes
+            .AsNoTracking()
+            .Where(episode => titleIds.Contains(episode.MediaTitleId))
+            .GroupBy(episode => episode.MediaTitleId)
+            .Select(group => new
+            {
+                MediaTitleId = group.Key,
+                Subtitle = group.Max(episode => episode.AvailableSubtitleLanguageCodes.Any(code => code.ToLower() == languageCode)
+                    ? (int?)episode.EpisodeNumber : null),
+                Audio = group.Max(episode => prefersDub && episode.AvailableAudioLanguageCodes.Any(code => code.ToLower() == languageCode)
+                    ? (int?)episode.EpisodeNumber : null)
+            })
+            .ToDictionaryAsync(row => row.MediaTitleId, row => new ReleasedEpisodeCounts(row.Subtitle, row.Audio), cancellationToken);
+
+        var mappedEpisodes = await MediaProviderSeasonMappingService.GetMappedEpisodesAsync(_dbContext, titleIds, cancellationToken);
+        foreach (var item in mappedEpisodes)
+        {
+            var counts = releases.GetValueOrDefault(item.MediaTitleId);
+            var number = item.EpisodeNumber ?? 1;
+            if ((counts.Subtitle is null || number > counts.Subtitle)
+                && item.Episode.AvailableSubtitleLanguageCodes.Contains(languageCode, StringComparer.OrdinalIgnoreCase))
+            {
+                counts = counts with { Subtitle = number };
+            }
+            if (prefersDub && (counts.Audio is null || number > counts.Audio)
+                && item.Episode.AvailableAudioLanguageCodes.Contains(languageCode, StringComparer.OrdinalIgnoreCase))
+            {
+                counts = counts with { Audio = number };
+            }
+            releases[item.MediaTitleId] = counts;
+        }
+
+        return releases.ToDictionary(row => row.Key, row => row.Value.Audio ?? row.Value.Subtitle);
     }
 
-    private sealed record EpisodeAvailabilityProjection(
-        Guid MediaTitleId,
-        int EpisodeNumber,
-        string[] SubtitleLanguageCodes,
-        string[] AudioLanguageCodes);
+    private readonly record struct ReleasedEpisodeCounts(int? Subtitle, int? Audio);
 }

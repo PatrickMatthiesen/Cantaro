@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Cantaro.Api.Data;
 using Cantaro.Api.Configuration;
 using Microsoft.Extensions.Options;
@@ -27,7 +26,6 @@ public sealed class MusicRecognitionController(
     IOptions<TrackMatchingOptions>? matchingOptions = null) : ControllerBase
 {
     private static readonly Regex YouTubeVideoIdPattern = new("^[A-Za-z0-9_-]{11}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly TimeSpan MatchRetryDelay = TimeSpan.FromMinutes(15);
 
     [HttpPost("youtube")]
     public async Task<ActionResult<RecognizeYouTubeResponse>> Recognize(
@@ -40,24 +38,31 @@ public sealed class MusicRecognitionController(
         if (!string.Equals(request.Site, "youtube", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(request.Site, "youtube_music", StringComparison.OrdinalIgnoreCase))
             return BadRequest(new { error = "Unsupported YouTube site." });
-        var user = await userManager.GetUserAsync(User);
-        if (user is null) return Unauthorized();
+        if (!int.TryParse(userManager.GetUserId(User), out var userId)) return Unauthorized();
 
         var existing = await dbContext.TrackObservations.Include(o => o.ProviderCatalogItem)
-            .FirstOrDefaultAsync(x => x.OwnerUserId == user.Id && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
-        if (existing is { TrackId: { } existingTrackId } && await CanReuseResultAsync(existing, user.Id, cancellationToken))
-            return Ok(await BuildMatchedResponse(existingTrackId, user.Id, cancellationToken));
+            .FirstOrDefaultAsync(x => x.OwnerUserId == userId && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
+        var associations = new ProviderRecordingAssociations(dbContext, matchingOptions?.Value);
+        var reconciler = new PlaylistCanonicalReconciliationService(dbContext);
+        if (existing?.MatchStatus == TrackMatchingStatuses.NotMusic)
+            return Ok(NotMusicResponse());
+        if (existing is { TrackId: { } existingTrackId }
+            && await associations.CanReuseObservationResultAsync(existing, userId, cancellationToken))
+            return Ok(await BuildMatchedResponse(existingTrackId, userId, cancellationToken));
 
-        var source = await new ProviderRecordingAssociations(dbContext).FindUsableAsync("youtube", videoId, cancellationToken);
-        if (source is not null) return Ok(await BuildMatchedResponse(source.TrackId!.Value, user.Id, cancellationToken));
-
-
-        if (existing is not null && existing.TrackId == null && ProviderCatalogPolicy.HasOwnedInput(existing, user.Id)
-            && ShouldBackOff(existing, includeFreshPending: false))
-            return Ok(new RecognizeYouTubeResponse("music", existing.MatchStatus, null, ObservationInput.Read(existing, user.Id, DateTimeOffset.UtcNow)?.Title, ObservationInput.Read(existing, user.Id, DateTimeOffset.UtcNow)?.Artist, false, null));
+        if (existing is null || existing.TrackId is null)
+        {
+            var source = await associations.FindUsableAsync("youtube", videoId, cancellationToken);
+            if (source is not null) return Ok(await BuildMatchedResponse(source.TrackId!.Value, userId, cancellationToken));
+        }
+        if (ObservationInput.Read(existing, userId, DateTimeOffset.UtcNow) is not null)
+        {
+            await RefreshAndQueueAsync(existing!, associations, reconciler, cancellationToken);
+            return Ok(await CurrentResponseAsync(existing!, userId, cancellationToken));
+        }
 
         YouTubeVideoMetadataDto? metadata = null;
-        try { metadata = await youtubeService.GetVideoMetadataAsync(user.Id, videoId, cancellationToken); }
+        try { metadata = await youtubeService.GetVideoMetadataAsync(userId, videoId, cancellationToken); }
         catch (Google.GoogleApiException) { }
         if (metadata is null)
         {
@@ -75,7 +80,7 @@ public sealed class MusicRecognitionController(
             metadata.ChannelTitle);
         var observation = existing ?? new TrackObservation
         {
-            Id = Guid.NewGuid(), OwnerUserId = user.Id, SourceType = "youtube", ExternalId = videoId,
+            Id = Guid.NewGuid(), OwnerUserId = userId, SourceType = "youtube", ExternalId = videoId,
             Title = parsedMetadata.DisplayTitle,
             Artist = parsedMetadata.DisplayArtist,
             ThumbnailUrl = metadata.ThumbnailUrl,
@@ -91,12 +96,6 @@ public sealed class MusicRecognitionController(
                     OriginalTitle = metadata.Title, OriginalArtist = metadata.ChannelTitle,
                     ChannelTitle = metadata.ChannelTitle, Description = metadata.Description
                 });
-        if (!await CanReuseResultAsync(observation, user.Id, cancellationToken))
-        {
-            observation.TrackId = null;
-            observation.MatchStatus = TrackMatchingStatuses.Pending;
-            observation.AcceptedCandidateId = null;
-        }
         observation.UpdatedAt = now;
         if (existing is null)
         {
@@ -106,24 +105,47 @@ public sealed class MusicRecognitionController(
             {
                 dbContext.Entry(observation).State = EntityState.Detached;
                 observation = await dbContext.TrackObservations.Include(o => o.ProviderCatalogItem)
-                    .SingleAsync(x => x.OwnerUserId == user.Id && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
-                if (await CanReuseResultAsync(observation, user.Id, cancellationToken) && observation.TrackId is Guid concurrentTrackId)
-                    return Ok(await BuildMatchedResponse(concurrentTrackId, user.Id, cancellationToken));
-                if (ShouldBackOff(observation, includeFreshPending: true))
-                    return Ok(new RecognizeYouTubeResponse("music", observation.MatchStatus, null, ObservationInput.Read(observation, user.Id, DateTimeOffset.UtcNow)?.Title, ObservationInput.Read(observation, user.Id, DateTimeOffset.UtcNow)?.Artist, false, null));
+                    .SingleAsync(x => x.OwnerUserId == userId && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
             }
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
-        await trackMatchQueue.EnqueueAsync(observation.Id, cancellationToken);
-        await dbContext.SaveChangesAsync(cancellationToken);
-        if (observation.TrackId is { } refreshedTrackId)
-            return Ok(await BuildMatchedResponse(refreshedTrackId, user.Id, cancellationToken));
-        return Ok(new RecognizeYouTubeResponse("music", TrackMatchingStatuses.Pending, null, ObservationInput.Read(observation, user.Id, DateTimeOffset.UtcNow)?.Title, ObservationInput.Read(observation, user.Id, DateTimeOffset.UtcNow)?.Artist, false, null));
+        await RefreshAndQueueAsync(observation, associations, reconciler, cancellationToken);
+        return Ok(await CurrentResponseAsync(observation, userId, cancellationToken));
     }
 
-    private Task<bool> CanReuseResultAsync(TrackObservation observation, int userId, CancellationToken ct) =>
-        new ProviderRecordingAssociations(dbContext, matchingOptions?.Value).CanReuseObservationResultAsync(observation, userId, ct);
+    private async Task RefreshAndQueueAsync(TrackObservation observation, ProviderRecordingAssociations associations,
+        PlaylistCanonicalReconciliationService reconciler, CancellationToken ct)
+    {
+        var enqueue = await associations.RefreshObservationResultAsync(observation, reconciler, ct);
+        if (!dbContext.ChangeTracker.HasChanges() && !enqueue) return;
+        try { await dbContext.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException)
+        {
+            dbContext.ChangeTracker.Clear();
+            await dbContext.Entry(observation).ReloadAsync(ct);
+            await dbContext.Entry(observation).Reference(item => item.ProviderCatalogItem).LoadAsync(ct);
+            return;
+        }
+        if (enqueue)
+        {
+            await trackMatchQueue.EnqueueAsync(observation.Id, ct);
+            await dbContext.SaveChangesAsync(ct);
+        }
+    }
+
+    private async Task<RecognizeYouTubeResponse> CurrentResponseAsync(TrackObservation observation, int userId, CancellationToken ct)
+    {
+        if (observation.MatchStatus == TrackMatchingStatuses.NotMusic) return NotMusicResponse();
+        var input = ObservationInput.Read(observation, userId, DateTimeOffset.UtcNow);
+        if (observation.TrackId is { } trackId && input is not null
+            && await new ProviderRecordingAssociations(dbContext, matchingOptions?.Value).CanReuseObservationResultAsync(observation, userId, ct))
+            return await BuildMatchedResponse(trackId, userId, ct);
+        return new RecognizeYouTubeResponse("music", observation.TrackId is null
+            ? observation.MatchStatus : TrackMatchingStatuses.Pending, null, input?.Title, input?.Artist, false, null);
+    }
+
+    private static RecognizeYouTubeResponse NotMusicResponse() =>
+        new("not_music", TrackMatchingStatuses.NotMusic, null, null, null, false, null);
 
     public static string Classify(string site, YouTubeVideoMetadataDto? metadata)
     {
@@ -132,13 +154,6 @@ public sealed class MusicRecognitionController(
         if (metadata.CategoryId == "10") return "music";
         if (metadata.TopicCategories.Any(x => x.Contains("Music", StringComparison.OrdinalIgnoreCase))) return "music";
         return "not_music";
-    }
-
-    private static bool ShouldBackOff(TrackObservation observation, bool includeFreshPending)
-    {
-        var cutoff = DateTimeOffset.UtcNow - MatchRetryDelay;
-        if (observation.LastMatchAttemptedAt is DateTimeOffset attemptedAt) return attemptedAt > cutoff;
-        return includeFreshPending && observation.MatchStatus == TrackMatchingStatuses.Pending && observation.CreatedAt > cutoff;
     }
 
     private async Task<RecognizeYouTubeResponse> BuildMatchedResponse(Guid trackId, int userId, CancellationToken cancellationToken)

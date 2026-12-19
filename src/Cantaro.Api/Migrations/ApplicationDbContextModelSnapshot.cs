@@ -594,6 +594,8 @@ namespace Cantaro.Api.Migrations
 
                     b.HasIndex("UserId", "Status");
 
+                    b.HasIndex("UserId", "UpdatedAt", "Id");
+
                     b.ToTable("MediaLibraryEntries", t =>
                         {
                             t.HasCheckConstraint("CK_MediaLibraryEntries_Score", "\"Score\" IS NULL OR (CAST(\"Score\" AS NUMERIC) >= 1 AND CAST(\"Score\" AS NUMERIC) <= 100)");
@@ -2253,7 +2255,11 @@ namespace Cantaro.Api.Migrations
                     b.Property<int>("MatchAttemptCount")
                         .HasColumnType("integer");
 
+                    b.Property<string>("MatchProvenanceJson")
+                        .HasColumnType("text");
+
                     b.Property<string>("MatchStatus")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasColumnType("text");
 

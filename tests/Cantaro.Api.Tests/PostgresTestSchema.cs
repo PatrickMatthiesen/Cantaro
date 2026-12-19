@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -15,25 +16,29 @@ namespace Cantaro.Api.Tests;
 // Each test owns a private schema in an explicitly configured local test database.
 internal sealed class PostgresTestSchema : IAsyncDisposable
 {
-    private static readonly ConcurrentDictionary<string, ConcurrentStack<Schema>> IdleSchemas = new();
+    private static readonly ConcurrentDictionary<string, Pool> Pools = new();
 
     private readonly string _adminConnectionString;
     private readonly Schema _schema;
+    private readonly Pool? _pool;
     private int _disposed;
 
-    private PostgresTestSchema(string adminConnectionString, Schema schema, ApplicationDbContext db)
+    private PostgresTestSchema(
+        string adminConnectionString, Schema schema, Pool? pool, DbContextOptions<ApplicationDbContext> options,
+        ApplicationDbContext db)
     {
         _adminConnectionString = adminConnectionString;
         _schema = schema;
+        _pool = pool;
+        Options = options;
         Db = db;
     }
 
     public ApplicationDbContext Db { get; }
+    public DbContextOptions<ApplicationDbContext> Options { get; }
 
-    // Use a dedicated schema for tests that change database definitions.
-    public static async Task<PostgresTestSchema> CreateAsync(bool createTables = true, bool reusable = true)
+    internal static string ValidateConnectionString(string? raw)
     {
-        var raw = Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES");
         if (string.IsNullOrWhiteSpace(raw)) throw new InvalidOperationException("CANTARO_TEST_POSTGRES is required.");
         var admin = new NpgsqlConnectionStringBuilder(raw);
         if (admin.Host is not ("localhost" or "127.0.0.1" or "::1"))
@@ -42,12 +47,64 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
             || !admin.Database.Contains("test", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("CANTARO_TEST_POSTGRES must use a database whose name contains 'test'.");
 
-        var adminConnectionString = admin.ConnectionString;
-        var idleSchemas = createTables && reusable
-            ? IdleSchemas.GetOrAdd(adminConnectionString, static _ => new ConcurrentStack<Schema>())
-            : null;
+        return admin.ConnectionString;
+    }
+
+    private static string GetAdminConnectionString()
+        => ValidateConnectionString(Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES"));
+
+    // Use reusable: false for tests that change database definitions.
+    public static Task<PostgresTestSchema> CreateAsync(
+        bool createTables = true, bool reusable = true, IInterceptor? interceptor = null)
+    {
+        var connectionString = GetAdminConnectionString();
+        return createTables && reusable
+            ? Pools.GetOrAdd(connectionString, static key => new Pool(key)).CreateAsync(interceptor)
+            : CreateAsync(connectionString, pool: null, createTables, interceptor);
+    }
+
+    internal sealed class Pool : IAsyncDisposable
+    {
+        private readonly string _connectionString;
+        private readonly ConcurrentStack<Schema> _idle = new();
+
+        public Pool() : this(GetAdminConnectionString()) { }
+
+        internal Pool(string connectionString) => _connectionString = connectionString;
+
+        public Task<PostgresTestSchema> CreateAsync(IInterceptor? interceptor = null) =>
+            PostgresTestSchema.CreateAsync(_connectionString, this, createTables: true, interceptor);
+
+        internal bool TryRent(out Schema? schema) => _idle.TryPop(out schema);
+
+        internal void Return(Schema schema) => _idle.Push(schema);
+
+        public async ValueTask DisposeAsync()
+        {
+            // Drop migrated schemas one at a time to limit PostgreSQL's concurrent DDL locks.
+            var failures = new List<Exception>();
+            while (_idle.TryPop(out var schema))
+            {
+                try
+                {
+                    await DropAsync(_connectionString, schema);
+                }
+                catch (Exception exception)
+                {
+                    failures.Add(exception);
+                }
+            }
+
+            if (failures.Count > 0)
+                throw new AggregateException("PostgreSQL test schema cleanup failed.", failures);
+        }
+    }
+
+    private static async Task<PostgresTestSchema> CreateAsync(
+        string adminConnectionString, Pool? pool, bool createTables, IInterceptor? interceptor)
+    {
         Schema? schema = null;
-        idleSchemas?.TryPop(out schema);
+        pool?.TryRent(out schema);
 
         var isNew = schema is null;
         if (schema is null)
@@ -63,19 +120,25 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
             if (isNew)
                 await ExecuteAdminCommandAsync(adminConnectionString, $"CREATE SCHEMA \"{schema.Name}\"");
 
-            db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseNpgsql(schema.ConnectionString, options => options.EnableRetryOnFailure(maxRetryCount: 1))
-                .Options);
+            var builder = new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseNpgsql(schema.ConnectionString, npgsql => npgsql.EnableRetryOnFailure(maxRetryCount: 1));
+            db = new ApplicationDbContext(builder.Options);
 
             if (isNew && createTables)
             {
-                // CreateTables works even when other test schemas already exist.
-                await db.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
-                if (idleSchemas is not null)
-                    schema = schema with { ResetSql = CreateResetSql(db, schema.Name) };
+                await db.Database.MigrateAsync();
+                if (pool is not null)
+                    schema = schema with { ResetSql = await CreateResetSqlAsync(db, schema.Name) };
             }
 
-            return new PostgresTestSchema(adminConnectionString, schema, db);
+            if (interceptor is not null)
+            {
+                await db.DisposeAsync();
+                builder.AddInterceptors(interceptor);
+                db = new ApplicationDbContext(builder.Options);
+            }
+
+            return new PostgresTestSchema(adminConnectionString, schema, pool, builder.Options, db);
         }
         catch
         {
@@ -92,14 +155,18 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         }
     }
 
-    private static string CreateResetSql(ApplicationDbContext db, string schema)
+    private static async Task<string> CreateResetSqlAsync(ApplicationDbContext db, string schema)
     {
         var model = db.GetService<IDesignTimeModel>().Model;
         var relationalModel = model.GetRelationalModel();
         var sql = db.GetService<ISqlGenerationHelper>();
-        var tables = relationalModel.Tables.Select(table => sql.DelimitIdentifier(table.Name, schema));
+        var tables = await db.Database.SqlQuery<string>($"""
+            SELECT tablename AS "Value" FROM pg_tables
+            WHERE schemaname = {schema} AND tablename <> '__EFMigrationsHistory'
+            ORDER BY tablename
+            """).ToListAsync();
 
-        // Restore the same model seed data and identity values that CreateTables installs.
+        // Keep migration history and restore model seed data after truncating the migrated tables.
         var seeds = db.GetService<IMigrationsModelDiffer>().GetDifferences(null, relationalModel)
             .OfType<InsertDataOperation>()
             .ToArray();
@@ -107,7 +174,7 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
 
         return $"""
             SET LOCAL search_path TO {sql.DelimitIdentifier(schema)};
-            TRUNCATE TABLE {string.Join(", ", tables)} RESTART IDENTITY;
+            TRUNCATE TABLE {string.Join(", ", tables.Select(table => sql.DelimitIdentifier(table, schema)))} RESTART IDENTITY;
             {string.Join(Environment.NewLine, seedCommands.Select(command => command.CommandText))}
             """;
     }
@@ -139,11 +206,11 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         try
         {
             await Db.DisposeAsync();
-            if (_schema.ResetSql is { } resetSql)
+            if (_pool is not null && _schema.ResetSql is { } resetSql)
             {
                 ClearPool(_schema);
                 await ResetAsync(_adminConnectionString, resetSql);
-                IdleSchemas[_adminConnectionString].Push(_schema);
+                _pool.Return(_schema);
                 returned = true;
             }
         }
@@ -154,17 +221,8 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         }
     }
 
-    internal static Task DropIdleSchemasAsync()
-    {
-        var drops = new List<Task>();
-        foreach (var (adminConnectionString, schemas) in IdleSchemas)
-        {
-            while (schemas.TryPop(out var schema))
-                drops.Add(DropAsync(adminConnectionString, schema));
-        }
-
-        return Task.WhenAll(drops);
-    }
+    internal static Task DropIdleSchemasAsync() =>
+        Task.WhenAll(Pools.Values.Select(pool => pool.DisposeAsync().AsTask()));
 
     private static async Task ResetAsync(string adminConnectionString, string resetSql)
     {
@@ -197,7 +255,7 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
         await command.ExecuteNonQueryAsync();
     }
 
-    private sealed record Schema(string Name, string ConnectionString, string? ResetSql = null);
+    internal sealed record Schema(string Name, string ConnectionString, string? ResetSql = null);
 }
 
 internal sealed class PostgresFactAttribute : FactAttribute

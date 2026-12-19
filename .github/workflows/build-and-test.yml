@@ -42,6 +42,7 @@ jobs:
               - 'src/**/*.csproj'
               - 'tests/**/*.cs'
               - 'tests/**/*.csproj'
+              - 'tests/Cantaro.Api.Tests/Fixtures/**'
             apphost:
               - 'src/Cantaro.AppHost/**'
               - 'Cantaro.slnx'
@@ -53,12 +54,13 @@ jobs:
               - '.github/workflows/**'
               - 'package.json'
               - 'bun.lock'
+              - 'scripts/**'
               - 'src/Cantaro.ClientShared/**'
               - 'src/Cantaro.Web/**'
             extension:
               - '.github/workflows/**'
               - '.github/workflows/publish-extension.yml'
-              - 'scripts/extension-release.test.ts'
+              - 'scripts/**'
               - 'package.json'
               - 'bun.lock'
               - 'src/Cantaro.ClientShared/**'
@@ -165,11 +167,17 @@ jobs:
       - name: Check shared package
         run: bun run check:shared
 
-      - name: Test music playback
-        run: cd src/Cantaro.Web && bun run test:playback
+      - name: Typecheck frontend tests
+        run: cd src/Cantaro.Web && bun run typecheck:tests
+
+      - name: Test frontend
+        run: bun run test:web
 
       - name: Lint frontend
         run: cd src/Cantaro.Web && bun run lint
+
+      - name: Check source file sizes
+        run: bun run check:source-size
 
       - name: Audit authored CSS
         run: bun run check:css
@@ -204,6 +212,9 @@ jobs:
 
       - name: Check shared package
         run: bun run check:shared
+
+      - name: Check source file sizes
+        run: bun run check:source-size
 
       - name: Audit authored CSS
         run: bun run check:css

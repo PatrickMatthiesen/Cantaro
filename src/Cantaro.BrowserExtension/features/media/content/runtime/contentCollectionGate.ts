@@ -3,7 +3,7 @@ export interface ContentCollectionConsentDependencies {
   watchCollectionConsent(listener: (allowed: boolean) => void): () => void;
 }
 
-export interface ContentCollectionGateState {
+interface ContentCollectionGateState {
   allowed: boolean;
   ready: boolean;
   generation: number;

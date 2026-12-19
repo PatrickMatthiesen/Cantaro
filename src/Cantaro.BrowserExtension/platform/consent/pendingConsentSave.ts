@@ -3,7 +3,7 @@ import type { ConsentChoices } from './consentRepository';
 const PENDING_CONSENT_STORAGE_KEY = 'cantaro.pendingConsentSave.v1';
 const PENDING_CONSENT_TTL_MS = 60_000;
 
-export interface PendingConsentSave extends ConsentChoices {
+interface PendingConsentSave extends ConsentChoices {
   baseUrl: string;
   expiresAt: number;
 }

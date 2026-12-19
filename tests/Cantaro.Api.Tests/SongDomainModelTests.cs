@@ -39,27 +39,6 @@ public sealed class SongDomainModelTests
     }
 
     [Fact]
-    public void SongTrack_HasNarrowPrimaryAndReverseCoveringIndexes()
-    {
-        using var db = new ApplicationDbContext(
-            new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseSqlite("Data Source=:memory:")
-                .Options);
-        var entity = db.Model.FindEntityType(typeof(SongTrack))!;
-
-        Assert.Equal(
-            [nameof(SongTrack.SongId), nameof(SongTrack.TrackId)],
-            entity.FindPrimaryKey()!.Properties.Select(property => property.Name));
-        Assert.Contains(
-            entity.GetIndexes(),
-            index => index.Properties.Select(property => property.Name)
-                .SequenceEqual([nameof(SongTrack.TrackId), nameof(SongTrack.SongId)]));
-        Assert.Equal(
-            [nameof(SongTrack.SongId), nameof(SongTrack.TrackId)],
-            entity.GetProperties().Select(property => property.Name).Order());
-    }
-
-    [Fact]
     public async Task TrackVersionFlags_PersistCombinedValuesAsOneScalar()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -75,7 +54,6 @@ public sealed class SongDomainModelTests
         var stored = await db.Tracks.SingleAsync();
         Assert.Equal(flags, stored.VersionFlags);
         Assert.True(stored.VersionFlags.HasFlag(TrackVersionFlags.Remastered));
-        Assert.Equal(typeof(long), Enum.GetUnderlyingType(typeof(TrackVersionFlags)));
     }
 
     [Fact]

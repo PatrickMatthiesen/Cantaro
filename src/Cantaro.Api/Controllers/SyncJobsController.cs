@@ -65,7 +65,8 @@ public sealed class SyncJobsController(
     IPlatformRegistry platformRegistry,
     MusicSyncThrottleService throttleService,
     IServiceScopeFactory serviceScopeFactory,
-    OutboundPlaylistSyncService outboundSync) : ControllerBase
+    OutboundPlaylistSyncService outboundSync,
+    MusicSyncJobEvents events) : ControllerBase
 {
     private sealed record JobCursor(DateTimeOffset CreatedAt, Guid Id);
 
@@ -390,36 +391,62 @@ public sealed class SyncJobsController(
             : TypedResults.NotFound();
     }
 
-    private async IAsyncEnumerable<SseItem<MusicSyncJobResponse>> StreamEvents(
+    internal async IAsyncEnumerable<SseItem<MusicSyncJobResponse>> StreamEvents(
         Guid id,
         int userId,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        DateTimeOffset? lastUpdate = null;
-        while (!cancellationToken.IsCancellationRequested)
+        var updates = events.Subscribe(id);
+        try
         {
-            using var scope = _serviceScopeFactory.CreateScope();
-            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            var job = await dbContext.MusicSyncJobs
-                .AsNoTracking()
-                .SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, cancellationToken);
-            if (job is null) yield break;
-
-            if (lastUpdate != job.UpdatedAt)
+            DateTimeOffset? lastUpdate = null;
+            while (!cancellationToken.IsCancellationRequested)
             {
-                lastUpdate = job.UpdatedAt;
-                yield return new SseItem<MusicSyncJobResponse>(ToResponse(job));
-            }
+                var (exists, job) = await LoadChangedJobAsync(id, userId, lastUpdate, cancellationToken);
+                if (!exists) yield break;
+                if (job is not null)
+                {
+                    lastUpdate = job.UpdatedAt;
+                    yield return new SseItem<MusicSyncJobResponse>(ToResponse(job));
+                    if (MusicSyncJobStatuses.IsTerminal(job.Status)) yield break;
+                }
 
-            if (MusicSyncJobStatuses.IsTerminal(job.Status)) yield break;
-            await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
+                // Another server may own the job. Check its timestamp even without a local update.
+                using var fallback = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                fallback.CancelAfter(TimeSpan.FromSeconds(10));
+                try { await updates.Reader.ReadAsync(fallback.Token); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+            }
+        }
+        finally
+        {
+            events.Unsubscribe(id, updates);
         }
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
+    private async Task<(bool Exists, MusicSyncJob? Job)> LoadChangedJobAsync(
+        Guid id, int userId, DateTimeOffset? lastUpdate, CancellationToken ct)
     {
-        var user = await _userManager.GetUserAsync(User);
-        return user?.Id ?? throw new UnauthorizedAccessException("User not authenticated");
+        await using var scope = _serviceScopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var query = db.MusicSyncJobs.AsNoTracking().Where(item => item.Id == id && item.UserId == userId);
+        if (lastUpdate is not null)
+        {
+            var updatedAt = await query.Select(item => (DateTimeOffset?)item.UpdatedAt).SingleOrDefaultAsync(ct);
+            if (updatedAt is null) return (false, null);
+            if (updatedAt == lastUpdate) return (true, null);
+        }
+
+        var job = await query.SingleOrDefaultAsync(ct);
+        return (job is not null, job);
+    }
+
+    private Task<int> GetCurrentUserIdAsync()
+    {
+        var rawUserId = _userManager.GetUserId(User);
+        if (int.TryParse(rawUserId, out var userId))
+            return Task.FromResult(userId);
+        throw new UnauthorizedAccessException("User not authenticated");
     }
 
     internal static MusicSyncJobResponse ToResponse(MusicSyncJob job)

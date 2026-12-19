@@ -1,10 +1,29 @@
-import type { MusicSyncJobResponse, PlatformId } from '@cantaro/client-shared/music';
+import type { MusicSyncJobResponse, PlatformId, PlaylistSyncDetails, PlaylistSyncLink } from '@cantaro/client-shared/music';
 
 const playlistSyncFocusKey = 'cantaro.playlistSyncFocusJob.v1';
 
 export const playlistSyncDataRefreshEventName = 'cantaro-playlist-sync-data-refresh';
+export const musicPlatformConnectionChangeEventName = 'cantaro-music-platform-connection-change';
 
-export type PlaylistSyncProgressPhase = 'syncing' | 'completed' | 'failed';
+const pendingSyncStatuses = new Set(['creating', 'initializing', 'pending', 'running', 'rate_limited', 'quota_limited']);
+
+export function isPlaylistLinkSyncPending(link: PlaylistSyncLink): boolean {
+  return link.state === 'creating' || pendingSyncStatuses.has(link.lastSyncStatus ?? '');
+}
+
+export function hasCompletedPlaylistLinkSync(previous: PlaylistSyncDetails | null, current: PlaylistSyncDetails): boolean {
+  if (previous?.playlistId !== current.playlistId) return false;
+  const previousLinks = new Map(previous.links.map((link) => [link.mappingId, link]));
+
+  return current.links.some((link) => {
+    const previousLink = previousLinks.get(link.mappingId);
+    if (!previousLink) return false;
+    const syncedSinceLastLoad = link.lastSyncedAt !== null && link.lastSyncedAt !== previousLink.lastSyncedAt;
+    return syncedSinceLastLoad || (isPlaylistLinkSyncPending(previousLink) && !isPlaylistLinkSyncPending(link));
+  });
+}
+
+type PlaylistSyncProgressPhase = 'syncing' | 'completed' | 'failed';
 
 export interface PlaylistSyncProgress {
   jobId: string;

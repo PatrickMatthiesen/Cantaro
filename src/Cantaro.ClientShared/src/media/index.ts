@@ -1,12 +1,11 @@
 export { MediaEntryDetailPage } from './pages/MediaEntryDetailPage';
 export { DETAIL_TABS, type DetailTabId } from './pages/media-entry-detail/mediaEntryDetailTypes';
-export { FranchiseExplorer } from './pages/FranchiseExplorer';
-export { MediaCatalogDetailPage } from './pages/MediaCatalogDetailPage';
+export { DetailErrorState, DetailLoadingState } from './pages/media-entry-detail/MediaEntryDetailStates';
 export { MediaLibraryPage, type MediaPageHeading } from './pages/MediaLibraryPage';
-export { MediaObservationReviewPage } from './pages/MediaObservationReviewPage';
 export { ProviderPanel } from './components/ProviderPanel';
 export { MediaProviderIcon } from './components/MediaProviderIcon';
 export { mediaLibraryStatusLabel } from './components/media-library/mediaLibraryStatus';
+export { clearProviderTitleDetailsCache, getProviderTitleDetails } from './components/media-entry-detail/providerAvailability';
 export * from './services/mediaApi';
 export * from './services/mediaFormatting';
 export * from './services/mediaProviders';

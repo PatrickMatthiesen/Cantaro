@@ -6,6 +6,7 @@ using Cantaro.Api.Services;
 using Cantaro.Api.Services.Spotify;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -259,7 +260,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public async Task GetProfileAsync_RateLimitIsSharedAndBlocksReadsAndWritesUntilExpiry()
     {
-        var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
         var cooldown = new SpotifyCooldown(time);
         var firstHandler = new StubHandler(
         [
@@ -326,7 +327,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public async Task GetProfileAsync_HonorsHttpDateRetryAfter()
     {
-        var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
         var handler = new StubHandler(
         [
             Json(HttpStatusCode.TooManyRequests, """{ "error": { "status": 429 } }""",
@@ -344,7 +345,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public async Task GetProfileAsync_PreservesThreeHourQuotaWaitAndLogsEvidenceWithoutCredentials()
     {
-        var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
         var cooldown = new SpotifyCooldown(time);
         var handler = new StubHandler(
         [Json(HttpStatusCode.TooManyRequests,
@@ -374,7 +375,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public async Task GetProfileAsync_MalformedRateLimitBodyStillBlocksLaterRequests()
     {
-        var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
         var handler = new StubHandler([Json(HttpStatusCode.TooManyRequests, "not json", retryAfterSeconds: 7200)]);
         using var client = CreateClient(handler, cooldown: new SpotifyCooldown(time));
 
@@ -411,7 +412,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public async Task RenamePlaylistAsync_RateLimitBlocksFollowingRead()
     {
-        var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
         var cooldown = new SpotifyCooldown(time);
         var handler = new StubHandler(
         [
@@ -433,7 +434,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public void SpotifyCooldown_KeepsTheLatestRetryTime()
     {
-        var time = new MutableTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 10, 0, 0, TimeSpan.Zero));
         var cooldown = new SpotifyCooldown(time);
 
         Assert.Equal(TimeSpan.FromMinutes(10), cooldown.Record(new RetryConditionHeaderValue(TimeSpan.FromMinutes(10))));
@@ -692,14 +693,6 @@ public sealed class SpotifyApiClientTests
         }
     }
 
-    private sealed class MutableTimeProvider(DateTimeOffset now) : TimeProvider
-    {
-        private DateTimeOffset _now = now;
-
-        public override DateTimeOffset GetUtcNow() => _now;
-
-        public void Advance(TimeSpan duration) => _now += duration;
-    }
 
     private sealed class ClientScope(SpotifyApiClient api, HttpClient httpClient) : IDisposable
     {

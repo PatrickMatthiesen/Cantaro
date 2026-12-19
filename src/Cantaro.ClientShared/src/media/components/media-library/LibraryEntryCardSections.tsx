@@ -25,14 +25,14 @@ const DETAILS_CLASS_NAMES: Record<MediaLibraryDensity, {
     },
 };
 
-export interface LibraryEntryCardBadgesProps {
+interface LibraryEntryCardBadgesProps {
     topLeftBadge: TopLeftBadge | null;
     progress: string;
     isConnected: boolean;
     density: MediaLibraryDensity;
 }
 
-export interface LibraryEntryCardDetailsProps {
+interface LibraryEntryCardDetailsProps {
     collection?: string;
     entry: MediaLibraryListItemDto;
     progress: LibraryEntryProgressSegments | null;

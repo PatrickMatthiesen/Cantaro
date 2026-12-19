@@ -10,7 +10,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewRejectedReadsTests : PlaylistUnmatchedReviewTestBase
 {
     [Theory]
     [InlineData(false)]
@@ -353,8 +353,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.Equal("youtube", observation.SourceType);
         Assert.NotNull(TrackObservationParser.ReadMetadata(ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow)!));
     }
+}
 
-    private sealed class ReadTestPlatform(ApplicationDbContext db, string service) : IPlatformService
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected sealed class ReadTestPlatform(ApplicationDbContext db, string service) : IPlatformService
     {
         public string PlatformId => service;
         public Task<ConnectedServiceAccount?> GetConnectedAccountAsync(int userId)

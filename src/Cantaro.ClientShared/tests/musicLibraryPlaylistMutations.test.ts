@@ -4,14 +4,26 @@ import { musicLibraryApi } from '../src/music/services/musicLibraryApi';
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 
-test('removes only the selected duplicate playlist occurrence', async () => {
-  let requestedUrl = '';
-  globalThis.fetch = (async (input) => {
-    requestedUrl = String(input);
+test('removes a playlist occurrence without requiring a canonical track ID', async () => {
+  const requests: { url: string; method?: string }[] = [];
+  globalThis.fetch = (async (input, init) => {
+    requests.push({ url: String(input), method: init?.method });
     return new Response(null, { status: 204 });
   }) as typeof fetch;
 
-  await musicLibraryApi.removeSongFromPlaylist('track:canonical', 'playlist', 'video', 'entry-two');
+  await musicLibraryApi.removePlaylistEntry('playlist', 'entry-two');
 
-  expect(requestedUrl).toBe('/api/music/library/playlists/playlist/songs/canonical?youtubeVideoId=video&entryId=entry-two');
+  expect(requests).toEqual([{ url: '/api/music/library/playlists/playlist/entries/entry-two', method: 'DELETE' }]);
+});
+
+test('adds a canonical song without a YouTube version query parameter', async () => {
+  let request: { url: string; method?: string } | undefined;
+  globalThis.fetch = (async (input, init) => {
+    request = { url: String(input), method: init?.method };
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  await musicLibraryApi.addSongToPlaylist('track:canonical', 'playlist');
+
+  expect(request).toEqual({ url: '/api/music/library/playlists/playlist/songs/canonical', method: 'POST' });
 });

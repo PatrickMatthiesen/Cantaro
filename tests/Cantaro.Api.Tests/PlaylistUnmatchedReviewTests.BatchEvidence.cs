@@ -9,11 +9,11 @@ using Xunit.Abstractions;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewBatchEvidenceTests : PlaylistUnmatchedReviewTestBase
 {
     private readonly ITestOutputHelper _output;
 
-    public PlaylistUnmatchedReviewTests(ITestOutputHelper output) => _output = output;
+    public PlaylistUnmatchedReviewBatchEvidenceTests(ITestOutputHelper output) => _output = output;
 
     [Fact]
     public async Task ListAsync_BoundsRelationalCommandsForDistinctTracksAndDuplicateEntryProofs()

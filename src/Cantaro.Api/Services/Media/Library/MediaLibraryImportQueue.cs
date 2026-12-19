@@ -1,6 +1,6 @@
-using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Cantaro.Api.Models;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Cantaro.Api.Services;
 
@@ -10,130 +10,183 @@ public sealed record MediaLibraryImportWorkItem(Guid ImportId, int UserId, strin
     internal string? ExternalAccountId { get; set; }
 }
 
-public sealed class MediaLibraryImportQueue
+public sealed class MediaLibraryImportQueue : IDisposable
 {
-    private readonly ConcurrentDictionary<Guid, MediaLibraryImportWorkItem> _paused = new();
+    private readonly object _sync = new();
     private readonly Channel<MediaLibraryImportWorkItem> _queue = Channel.CreateUnbounded<MediaLibraryImportWorkItem>();
-    private readonly ConcurrentDictionary<string, Guid> _activeImports = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Guid, MediaLibraryImportEventDto> _latestEvents = new();
-    private readonly ConcurrentDictionary<int, ConcurrentDictionary<Guid, Channel<MediaLibraryImportEventDto>>> _subscribers = new();
+    private readonly Dictionary<(int UserId, string ProviderId), ActiveImport> _activeImports = [];
+    private readonly MemoryCache _latestEvents = new(new MemoryCacheOptions { SizeLimit = 1024 });
+    private readonly Dictionary<int, Dictionary<Guid, Channel<MediaLibraryImportEventDto>>> _subscribers = [];
 
     public ValueTask<MediaLibraryImportWorkItem> EnqueueAsync(int userId, string providerId, CancellationToken cancellationToken)
     {
-        var key = GetImportKey(userId, providerId);
-        var importId = Guid.NewGuid();
-        while (!_activeImports.TryAdd(key, importId))
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_sync)
         {
-            if (!_activeImports.TryGetValue(key, out var activeId))
+            var key = GetImportKey(userId, providerId);
+            if (!_activeImports.TryGetValue(key, out var active))
             {
-                continue;
+                active = new ActiveImport(new MediaLibraryImportWorkItem(Guid.NewGuid(), userId, providerId));
+                _activeImports.Add(key, active);
+                Queue(active.Item);
             }
-
-            if (_paused.TryRemove(activeId, out var paused))
+            else if (active.Paused)
             {
-                Queue(paused);
-                return ValueTask.FromResult(paused);
+                active.Paused = false;
+                Queue(active.Item);
             }
-
-            return ValueTask.FromResult(new MediaLibraryImportWorkItem(activeId, userId, providerId));
-        }
-
-        var workItem = new MediaLibraryImportWorkItem(importId, userId, providerId);
-        Queue(workItem);
-        return ValueTask.FromResult(workItem);
-    }
-
-    private void Queue(MediaLibraryImportWorkItem workItem)
-    {
-        Publish(workItem.UserId, new MediaLibraryImportEventDto
-        {
-            ProviderId = workItem.ProviderId,
-            ImportId = workItem.ImportId,
-            Status = "queued",
-            OccurredAt = DateTimeOffset.UtcNow
-        });
-
-        _queue.Writer.TryWrite(workItem);
-    }
-
-    public async IAsyncEnumerable<MediaLibraryImportWorkItem> ReadAllAsync(
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        var nextPausedReview = DateTimeOffset.UtcNow.AddSeconds(30);
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            if (DateTimeOffset.UtcNow >= nextPausedReview)
-            {
-                nextPausedReview = DateTimeOffset.UtcNow.AddSeconds(30);
-                foreach (var entry in _paused.ToArray())
-                    if (_paused.TryRemove(entry.Key, out var paused)) yield return paused;
-            }
-            if (_queue.Reader.TryRead(out var item))
-            {
-                yield return item;
-                continue;
-            }
-            using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var delay = nextPausedReview - DateTimeOffset.UtcNow;
-            idle.CancelAfter(delay > TimeSpan.Zero ? delay : TimeSpan.Zero);
-            try { await _queue.Reader.WaitToReadAsync(idle.Token); }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+            return ValueTask.FromResult(active.Item);
         }
     }
 
-    public void Pause(MediaLibraryImportWorkItem item) => _paused[item.ImportId] = item;
+    private void Queue(MediaLibraryImportWorkItem item)
+    {
+        PublishCore(item.UserId, CreateEvent(item, "queued"));
+        _queue.Writer.TryWrite(item);
+    }
 
-    public ChannelReader<MediaLibraryImportEventDto> Subscribe(int userId, out Guid subscriptionId)
+    public IAsyncEnumerable<MediaLibraryImportWorkItem> ReadAllAsync(CancellationToken cancellationToken) =>
+        _queue.Reader.ReadAllAsync(cancellationToken);
+
+    internal int GetReconnectVersion(MediaLibraryImportWorkItem item)
+    {
+        lock (_sync)
+        {
+            return _activeImports[GetImportKey(item.UserId, item.ProviderId)].ReconnectVersion;
+        }
+    }
+
+    internal void Pause(MediaLibraryImportWorkItem item, int reconnectVersion)
+    {
+        lock (_sync)
+        {
+            var active = _activeImports[GetImportKey(item.UserId, item.ProviderId)];
+            if (active.ReconnectVersion != reconnectVersion)
+            {
+                Queue(item);
+                return;
+            }
+            active.Paused = true;
+            PublishCore(item.UserId, CreateEvent(item, "reconnect_required"));
+        }
+    }
+
+    internal void ResumeAfterReconnect(int userId, string providerId)
+    {
+        lock (_sync)
+        {
+            if (!_activeImports.TryGetValue(GetImportKey(userId, providerId), out var active)) return;
+            active.ReconnectVersion++;
+            if (!active.Paused) return;
+            active.Paused = false;
+            Queue(active.Item);
+        }
+    }
+
+    internal bool CancelPaused(int userId, string providerId)
+    {
+        lock (_sync)
+        {
+            var key = GetImportKey(userId, providerId);
+            if (!_activeImports.TryGetValue(key, out var active) || !active.Paused) return false;
+            _activeImports.Remove(key);
+            PublishCore(userId, new MediaLibraryImportEventDto
+            {
+                ProviderId = active.Item.ProviderId,
+                ImportId = active.Item.ImportId,
+                Status = "failed",
+                ErrorMessage = $"{active.Item.ProviderId} disconnected.",
+                OccurredAt = DateTimeOffset.UtcNow
+            });
+            return true;
+        }
+    }
+
+    public ChannelReader<MediaLibraryImportEventDto> Subscribe(int userId, out Guid subscriptionId, Guid? importId = null)
     {
         subscriptionId = Guid.NewGuid();
         var channel = Channel.CreateUnbounded<MediaLibraryImportEventDto>();
-        var userSubscribers = _subscribers.GetOrAdd(userId, _ => new ConcurrentDictionary<Guid, Channel<MediaLibraryImportEventDto>>());
-        userSubscribers[subscriptionId] = channel;
+        lock (_sync)
+        {
+            if (!_subscribers.TryGetValue(userId, out var subscribers))
+            {
+                subscribers = [];
+                _subscribers.Add(userId, subscribers);
+            }
+            subscribers.Add(subscriptionId, channel);
+            if (importId is { } id && TryGetLatestEvent(userId, id, out var latest) && latest is not null)
+            {
+                channel.Writer.TryWrite(latest);
+            }
+        }
         return channel.Reader;
     }
 
     public void Unsubscribe(int userId, Guid subscriptionId)
     {
-        if (!_subscribers.TryGetValue(userId, out var userSubscribers)
-            || !userSubscribers.TryRemove(subscriptionId, out var channel))
+        lock (_sync)
         {
-            return;
-        }
+            if (!_subscribers.TryGetValue(userId, out var subscribers)
+                || !subscribers.Remove(subscriptionId, out var channel)) return;
 
-        channel.Writer.TryComplete();
-        if (userSubscribers.IsEmpty)
-        {
-            _subscribers.TryRemove(userId, out _);
+            channel.Writer.TryComplete();
+            if (subscribers.Count == 0) _subscribers.Remove(userId);
         }
     }
 
     public void Publish(int userId, MediaLibraryImportEventDto importEvent)
     {
-        _latestEvents[importEvent.ImportId] = importEvent;
-
-        if (!_subscribers.TryGetValue(userId, out var userSubscribers))
+        lock (_sync)
         {
-            return;
+            PublishCore(userId, importEvent);
         }
+    }
 
-        foreach (var subscriber in userSubscribers.Values)
+    private void PublishCore(int userId, MediaLibraryImportEventDto importEvent)
+    {
+        _latestEvents.Set((userId, importEvent.ImportId), importEvent, new MemoryCacheEntryOptions
+        {
+            Size = 1,
+            AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(30)
+        });
+        if (!_subscribers.TryGetValue(userId, out var subscribers)) return;
+        foreach (var subscriber in subscribers.Values)
         {
             subscriber.Writer.TryWrite(importEvent);
         }
     }
 
-    public bool TryGetLatestEvent(Guid importId, out MediaLibraryImportEventDto? importEvent)
+    public bool TryGetLatestEvent(int userId, Guid importId, out MediaLibraryImportEventDto? importEvent) =>
+        _latestEvents.TryGetValue((userId, importId), out importEvent);
+
+    public void Complete(MediaLibraryImportWorkItem item)
     {
-        return _latestEvents.TryGetValue(importId, out importEvent);
+        lock (_sync)
+        {
+            var key = GetImportKey(item.UserId, item.ProviderId);
+            if (_activeImports.TryGetValue(key, out var active) && active.Item.ImportId == item.ImportId)
+            {
+                _activeImports.Remove(key);
+            }
+        }
     }
 
-    public void Complete(MediaLibraryImportWorkItem workItem)
-    {
-        _activeImports.TryRemove(GetImportKey(workItem.UserId, workItem.ProviderId), out _);
-    }
+    public void Dispose() => _latestEvents.Dispose();
 
-    private static string GetImportKey(int userId, string providerId)
+    private static MediaLibraryImportEventDto CreateEvent(MediaLibraryImportWorkItem item, string status) => new()
     {
-        return $"{userId}:{providerId.ToLowerInvariant()}";
+        ProviderId = item.ProviderId,
+        ImportId = item.ImportId,
+        Status = status,
+        OccurredAt = DateTimeOffset.UtcNow
+    };
+
+    private static (int, string) GetImportKey(int userId, string providerId) => (userId, providerId.ToLowerInvariant());
+
+    private sealed class ActiveImport(MediaLibraryImportWorkItem item)
+    {
+        public MediaLibraryImportWorkItem Item { get; } = item;
+        public bool Paused { get; set; }
+        public int ReconnectVersion { get; set; }
     }
 }

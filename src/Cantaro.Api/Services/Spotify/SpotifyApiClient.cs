@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -25,6 +26,9 @@ public sealed class SpotifyApiClient
     private const int PageSize = 50;
     private const int MaxRateLimitRetries = 3;
     private const int MaxArtistMetadataRequests = 50;
+    private const int MaxSyncArtistMetadataRequests = 10;
+    private const int MaxCachedSyncArtists = 250;
+    private static readonly TimeSpan SyncArtistCacheLifetime = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly HttpClient _httpClient;
@@ -32,6 +36,8 @@ public sealed class SpotifyApiClient
     private readonly ISpotifyRetryDelay _retryDelay;
     private readonly SpotifyCooldown _cooldown;
     private readonly ILogger<SpotifyApiClient> _logger;
+    private readonly TimeProvider _timeProvider;
+    private SyncArtistCache? _syncArtists;
 
     internal SpotifyApiClient(
         HttpClient httpClient,
@@ -46,13 +52,15 @@ public sealed class SpotifyApiClient
         IOptions<SpotifyOptions> options,
         ISpotifyRetryDelay retryDelay,
         SpotifyCooldown cooldown,
-        ILogger<SpotifyApiClient>? logger = null)
+        ILogger<SpotifyApiClient>? logger = null,
+        TimeProvider? timeProvider = null)
     {
         _httpClient = httpClient;
         _options = options.Value;
         _retryDelay = retryDelay;
         _cooldown = cooldown;
         _logger = logger ?? NullLogger<SpotifyApiClient>.Instance;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public Task<SpotifyTokenResponse> ExchangeCodeAsync(
@@ -82,10 +90,14 @@ public sealed class SpotifyApiClient
     }
 
     public Task<SpotifyTokenResponse> GetClientCredentialsTokenAsync(CancellationToken cancellationToken)
+        => GetClientCredentialsTokenAsync(cancellationToken, retryRateLimit: true);
+
+    internal Task<SpotifyTokenResponse> GetClientCredentialsTokenAsync(CancellationToken cancellationToken,
+        bool retryRateLimit)
     {
         return SendTokenRequestAsync(
             new Dictionary<string, string> { ["grant_type"] = "client_credentials" },
-            cancellationToken);
+            cancellationToken, retryRateLimit);
     }
 
     public Task<SpotifyProfileResponse> GetProfileAsync(string accessToken, CancellationToken cancellationToken)
@@ -112,12 +124,12 @@ public sealed class SpotifyApiClient
 
         // The server may create the playlist before a response is lost. Do not retry
         // this POST; the caller reports an unknown outcome instead.
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
             throw await CreateApiExceptionAsync(response, cancellationToken);
 
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
         var created = await DeserializeAsync<SpotifyPlaylistResponse>(response, cancellationToken);
         return created is null
             ? throw new PlatformApiException("spotify_playlist_creation_unknown",
@@ -225,20 +237,19 @@ public sealed class SpotifyApiClient
 
             if (string.IsNullOrWhiteSpace(page.Next))
             {
-                return await EnrichArtistMetadataAsync(accessToken, tracks, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return tracks;
             }
 
             offset += PageSize;
         }
     }
 
-    internal async Task<SpotifyPlaylistWriteSnapshot> GetPlaylistWriteSnapshotAsync(
-        string accessToken,
-        string playlistId,
-        CancellationToken cancellationToken)
+    internal async Task<SpotifyPlaylistResponse> GetPlaylistWriteMetadataAsync(
+        string accessToken, string playlistId, CancellationToken cancellationToken)
     {
         var playlist = await GetAsync<SpotifyPlaylistResponse>(
-            $"/v1/playlists/{Uri.EscapeDataString(playlistId)}",
+            $"/v1/playlists/{Uri.EscapeDataString(playlistId)}?fields=id,name,snapshot_id,owner(id),public,collaborative",
             accessToken,
             cancellationToken);
         if (!string.Equals(playlist.Id, playlistId, StringComparison.Ordinal))
@@ -249,51 +260,7 @@ public sealed class SpotifyApiClient
                 StatusCodes.Status502BadGateway);
         }
 
-        var trackIds = new List<string>();
-        var offset = 0;
-        while (true)
-        {
-            var page = await GetAsync<SpotifyPlaylistWritePage>(
-                $"/v1/playlists/{Uri.EscapeDataString(playlistId)}/items?limit={PageSize}&offset={offset}&additional_types=episode",
-                accessToken,
-                cancellationToken);
-            if (page.Items is null || page.Total is null || page.Total < 0
-                || (page.Items.Count == 0 && !string.IsNullOrWhiteSpace(page.Next)))
-            {
-                throw new PlatformApiException(
-                    "spotify_playlist_invalid_response",
-                    "Spotify returned an invalid playlist page. Try syncing again.",
-                    StatusCodes.Status502BadGateway);
-            }
-            foreach (var envelope in page.Items)
-            {
-                // Keep every provider position. Items Cantaro cannot represent must
-                // still cause a mismatch so the replacement removes them.
-                trackIds.Add(envelope is { IsLocal: false, Item: { Type: "track", Id: { Length: > 0 } id } }
-                    ? id
-                    : $"!unsupported:{trackIds.Count}");
-            }
-
-            if (string.IsNullOrWhiteSpace(page.Next))
-            {
-                if (trackIds.Count != page.Total)
-                {
-                    throw new PlatformApiException(
-                        "spotify_playlist_incomplete_response",
-                        "Spotify returned an incomplete playlist. Try syncing again.",
-                        StatusCodes.Status502BadGateway);
-                }
-
-                return new SpotifyPlaylistWriteSnapshot(
-                    playlistId,
-                    playlist.Owner?.Id,
-                    playlist.IsPublic,
-                    playlist.IsCollaborative,
-                    trackIds);
-            }
-
-            offset += PageSize;
-        }
+        return playlist;
     }
 
     internal async Task<SpotifySyncReadSnapshot> GetPlaylistSyncReadSnapshotAsync(
@@ -342,26 +309,32 @@ public sealed class SpotifyApiClient
                 var stable = after.Id == playlist.Id && after.Name == playlist.Name
                     && !string.IsNullOrWhiteSpace(playlist.SnapshotId)
                     && after.SnapshotId == playlist.SnapshotId;
-                var enriched = await EnrichArtistMetadataAsync(accessToken,
-                    items.Where(item => item.Track is not null).Select(item => item.Track!).ToArray(), cancellationToken);
-                var trackIndex = 0;
-                var enrichedItems = items.Select(item => item.Track is null ? item
-                    : item with { Track = enriched[trackIndex++] }).ToArray();
+                if (!incomplete && stable && items.Count is > 0 and <= PageSize)
+                {
+                    var now = _timeProvider.GetUtcNow();
+                    var cache = _syncArtists;
+                    if (cache is null || cache.AccessToken != accessToken || cache.ExpiresAt <= now)
+                        _syncArtists = cache = new SyncArtistCache(accessToken, now + SyncArtistCacheLifetime);
+                    var enriched = await EnrichArtistMetadataAsync(accessToken,
+                        items.Select(item => item.Track!).ToArray(), cancellationToken, cache);
+                    for (var index = 0; index < items.Count; index++)
+                        items[index] = items[index] with { Track = enriched[index] };
+                }
                 return new SpotifySyncReadSnapshot(playlistId, playlist.Name, playlist.SnapshotId,
-                    playlist.Owner?.Id, playlist.IsPublic, playlist.IsCollaborative, enrichedItems, !incomplete && stable);
+                    playlist.Owner?.Id, playlist.IsPublic, playlist.IsCollaborative, items, !incomplete && stable);
             }
             offset += PageSize;
         }
     }
 
-    internal Task ReplacePlaylistItemsAsync(
+    internal Task<string> ReplacePlaylistItemsAsync(
         string accessToken,
         string playlistId,
         IReadOnlyList<string> trackIds,
         CancellationToken cancellationToken)
         => SendPlaylistMutationAsync(HttpMethod.Put, accessToken, playlistId, trackIds, cancellationToken);
 
-    internal Task AddPlaylistItemsAsync(
+    internal Task<string> AddPlaylistItemsAsync(
         string accessToken,
         string playlistId,
         IReadOnlyList<string> trackIds,
@@ -375,14 +348,14 @@ public sealed class SpotifyApiClient
             $"/v1/playlists/{Uri.EscapeDataString(playlistId)}");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Content = new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json");
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
             throw await CreateApiExceptionAsync(response, cancellationToken);
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
     }
 
-    private async Task SendPlaylistMutationAsync(
+    private async Task<string> SendPlaylistMutationAsync(
         HttpMethod method,
         string accessToken,
         string playlistId,
@@ -403,13 +376,18 @@ public sealed class SpotifyApiClient
             Encoding.UTF8,
             "application/json");
         // Mutations are not retried here. A job retry starts with a fresh playlist read.
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, cancellationToken);
         }
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
+        var mutation = await DeserializeAsync<SpotifyPlaylistResponse>(response, cancellationToken);
+        if (string.IsNullOrWhiteSpace(mutation?.SnapshotId))
+            throw new PlatformApiException("spotify_playlist_write_unknown",
+                "Spotify returned no snapshot for the playlist write. Cantaro could not verify the outcome.", 409);
+        return mutation.SnapshotId;
     }
 
     private static SpotifyTrackSnapshot? ToTrackSnapshot(SpotifyItemResponse? item, DateTimeOffset? addedAt, int position)
@@ -434,6 +412,8 @@ public sealed class SpotifyApiClient
             item.Album?.ExternalUrls?.Spotify, item.ExternalIds?.Isrc,
             Math.Max(0, item.DurationMs / 1000), addedAt, position)
         {
+            AlbumReleaseDate = item.Album is { ReleaseDatePrecision: "day" or null } album
+                ? ProviderCatalogFreshness.ParseReleaseDate(album.ReleaseDate) : null,
             ArtistIdentities = item.Artists.Where(a => !string.IsNullOrWhiteSpace(a.Name))
                 .Select(a => new ArtistCreditMetadata
                 {
@@ -444,12 +424,17 @@ public sealed class SpotifyApiClient
         };
     }
 
-    internal async Task<IReadOnlyList<SpotifyTrackSnapshot>> EnrichArtistMetadataAsync(
+    internal Task<IReadOnlyList<SpotifyTrackSnapshot>> EnrichArtistMetadataAsync(
         string accessToken, IReadOnlyList<SpotifyTrackSnapshot> tracks, CancellationToken cancellationToken)
+        => EnrichArtistMetadataAsync(accessToken, tracks, cancellationToken, null);
+
+    private async Task<IReadOnlyList<SpotifyTrackSnapshot>> EnrichArtistMetadataAsync(
+        string accessToken, IReadOnlyList<SpotifyTrackSnapshot> tracks, CancellationToken cancellationToken, SyncArtistCache? cache)
     {
         // Operation-local successes and misses must not carry an account's
         // authorization failures into another user's import.
         var artists = new Dictionary<string, SpotifyArtistResponse?>(StringComparer.Ordinal);
+        var maxRequests = cache is null ? MaxArtistMetadataRequests : MaxSyncArtistMetadataRequests;
         var stopLookups = false;
         var enriched = new List<SpotifyTrackSnapshot>(tracks.Count);
         foreach (var track in tracks)
@@ -462,8 +447,9 @@ public sealed class SpotifyApiClient
                 SpotifyArtistResponse? artist = null;
                 if (!string.IsNullOrWhiteSpace(id) && credit.Provider == SpotifyService.ServiceName)
                 {
-                    if (!artists.TryGetValue(id, out artist) && !stopLookups
-                        && artists.Count < MaxArtistMetadataRequests)
+                    if (cache?.Artists.TryGetValue(id, out artist) != true
+                        && !artists.TryGetValue(id, out artist) && !stopLookups
+                        && artists.Count < maxRequests)
                     {
                         artists[id] = null;
                         try
@@ -472,7 +458,12 @@ public sealed class SpotifyApiClient
                             timeout.CancelAfter(TimeSpan.FromSeconds(5));
                             var response = await GetAsync<SpotifyArtistResponse>(
                                 $"/v1/artists/{Uri.EscapeDataString(id)}", accessToken, timeout.Token);
-                            if (response.Id == id) artists[id] = artist = response;
+                            if (response.Id == id)
+                            {
+                                artists[id] = artist = response;
+                                if (cache is not null && cache.Artists.Count < MaxCachedSyncArtists)
+                                    cache.Artists.TryAdd(id, response);
+                            }
                         }
                         catch (Exception ex) when (IsOptionalArtistFailure(ex, cancellationToken))
                         {
@@ -502,6 +493,11 @@ public sealed class SpotifyApiClient
         return enriched;
     }
 
+    private sealed record SyncArtistCache(string AccessToken, DateTimeOffset ExpiresAt)
+    {
+        public ConcurrentDictionary<string, SpotifyArtistResponse> Artists { get; } = new(StringComparer.Ordinal);
+    }
+
     internal async Task<bool> IsCoolingDownAsync(CancellationToken cancellationToken)
         => await _cooldown.GetNotBeforeAsync(cancellationToken) is not null;
 
@@ -511,7 +507,7 @@ public sealed class SpotifyApiClient
 
     private async Task<T> GetAsync<T>(string requestUri, string accessToken, CancellationToken cancellationToken)
     {
-        await _cooldown.AcquireAsync(cancellationToken);
+        var recordSuccess = await _cooldown.AcquireAsync(cancellationToken);
         using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
@@ -521,7 +517,7 @@ public sealed class SpotifyApiClient
             throw await CreateApiExceptionAsync(response, cancellationToken);
         }
 
-        await _cooldown.RecordSuccessAsync(cancellationToken);
+        if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken)
             ?? throw new PlatformApiException(
@@ -532,7 +528,7 @@ public sealed class SpotifyApiClient
 
     private async Task<SpotifyTokenResponse> SendTokenRequestAsync(
         IReadOnlyDictionary<string, string> values,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool retryRateLimit = true)
     {
         if (string.IsNullOrWhiteSpace(_options.ClientId) || string.IsNullOrWhiteSpace(_options.ClientSecret))
         {
@@ -550,7 +546,7 @@ public sealed class SpotifyApiClient
             request.Content = new FormUrlEncodedContent(values);
 
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < MaxRateLimitRetries)
+            if (response.StatusCode == HttpStatusCode.TooManyRequests && retryRateLimit && attempt < MaxRateLimitRetries)
             {
                 await _retryDelay.DelayAsync(GetRetryAfter(response, attempt), cancellationToken);
                 continue;

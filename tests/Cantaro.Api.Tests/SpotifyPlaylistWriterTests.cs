@@ -18,6 +18,84 @@ public sealed class SpotifyPlaylistWriterTests
 {
     private static readonly DateTimeOffset Now = new(2026, 9, 24, 12, 0, 0, TimeSpan.Zero);
 
+    [Theory]
+    [InlineData("revision2", "Songs")]
+    [InlineData("revision1", "New title")]
+    public async Task GuardedReconcile_RejectsAnEditedPlaylistBeforeMutation(string revision, string name)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.Revision = revision;
+        scope.Handler.PlaylistName = name;
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["new"], Expected("old"), default));
+
+        Assert.Equal("remote_changed", failure.Code);
+        Assert.All(scope.Handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+        Assert.DoesNotContain(scope.Handler.Requests, request => request.Path.EndsWith("/items"));
+    }
+
+    [Fact]
+    public async Task GuardedReconcile_SkipsItemReadsWhenTheExpectedRevisionMatches()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.Add("old");
+
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["new"], Expected("old"), default);
+
+        Assert.Equal(["new"], scope.Handler.TrackIds);
+        Assert.Equal(HttpMethod.Put, Assert.Single(scope.Handler.Requests, request => request.Path.EndsWith("/items")).Method);
+    }
+
+    [Fact]
+    public async Task GuardedReconcile_RechecksRevisionAfterRefreshingUnauthorizedPreflight()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.RejectFirstMetadata = true;
+        scope.Handler.OnRefresh = () => scope.Handler.Revision = "edited-while-refreshing";
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["new"], Expected("old"), default));
+
+        Assert.Equal("remote_changed", failure.Code);
+        Assert.Single(scope.Handler.Requests, request => request.Path == "/api/token");
+        Assert.Equal(2, scope.Handler.Requests.Count(request => request.Path == "/v1/playlists/playlist1"));
+        Assert.DoesNotContain(scope.Handler.Requests, request => request.Path.EndsWith("/items"));
+    }
+
+    [Fact]
+    public async Task GuardedReconcile_DoesNotReplayAnUnauthorizedAppendAndRejectsItsOldSnapshotOnRetry()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.RejectFirstAppendAfterApplying = true;
+        scope.Handler.TrackIds.Add("old");
+        var desired = Enumerable.Range(0, 250).Select(index => $"track{index}").ToArray();
+
+        var firstFailure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, Expected("old"), default));
+        var retryFailure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, Expected("old"), default));
+
+        Assert.Equal(401, firstFailure.StatusCode);
+        Assert.Equal("remote_changed", retryFailure.Code);
+        Assert.Equal(desired.Take(200), scope.Handler.TrackIds);
+        Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Put);
+        Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Post && request.Path.EndsWith("/items"));
+    }
+
+    private static PlaylistRemoteSnapshot Expected(string id) =>
+        new("playlist1", "Songs", [new PlaylistRemoteTrack(id, null, null, id, 0)], "revision1");
+
+    private static PlaylistRemoteSnapshot CurrentSnapshot(PlaylistHandler handler)
+    {
+        var tracks = handler.TrackIds
+            .Select((id, index) => new PlaylistRemoteTrack(id, null, null, id, index))
+            .ToList();
+        if (handler.IncludeLocalItem)
+            tracks.Add(new PlaylistRemoteTrack($"!unsupported:{tracks.Count}", null, null, "local", tracks.Count, IsAvailable: false));
+        return new PlaylistRemoteSnapshot("playlist1", handler.PlaylistName, tracks, handler.Revision);
+    }
+
     [Fact]
     public async Task ReconcileAsync_ReplacesOrderAndBatchesThenSkipsMatchingPlaylist()
     {
@@ -25,8 +103,8 @@ public sealed class SpotifyPlaylistWriterTests
         var desired = Enumerable.Range(0, 205).Select(index => $"track{index % 199}").ToArray();
         scope.Handler.TrackIds.AddRange(["old", "old"]);
 
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None);
 
         Assert.Equal(desired, scope.Handler.TrackIds);
         Assert.Equal(1, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Put));
@@ -44,6 +122,55 @@ public sealed class SpotifyPlaylistWriterTests
     }
 
     [Fact]
+    public async Task ReconcileBatchesAsync_CheckpointsResponseSnapshotsAndAppendsOnlyTheSuffix()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        var writer = (ISpotifyPlaylistBatchWriter)scope.Writer;
+        var desired = Enumerable.Range(0, 250).Select(index => $"track{index % 97}").ToArray();
+        var checkpoints = new List<(int Offset, string Revision)>();
+        scope.Handler.FailNextAppendBeforeApplying = true;
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => ReconcileAsync(null));
+        Assert.Equal([(100, "replace")], checkpoints);
+        Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
+        await ReconcileAsync(checkpoints[0].Offset);
+
+        Assert.Equal([(100, "replace"), (200, "append200"), (250, "append250")], checkpoints);
+        Assert.Equal(desired, scope.Handler.TrackIds);
+        Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Put);
+        Assert.Equal(3, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+        Assert.Equal(["/v1/me", "/v1/playlists/playlist1", "/v1/me", "/v1/playlists/playlist1"],
+            scope.Handler.Requests.Where(request => request.Method == HttpMethod.Get).Select(request => request.Path));
+
+        Task ReconcileAsync(int? offset) => writer.ReconcileBatchesAsync(scope.Account, "playlist1",
+            desired, CurrentSnapshot(scope.Handler), offset, (count, revision) =>
+            {
+                checkpoints.Add((count, revision));
+                return Task.CompletedTask;
+            }, default);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"snapshot_id\":\" \"}")]
+    [InlineData("invalid JSON")]
+    public async Task ReconcileBatchesAsync_StopsBeforeNextBatchWhenSnapshotResponseIsUnusable(string response)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.ReplaceResponse = response;
+        var writer = (ISpotifyPlaylistBatchWriter)scope.Writer;
+        var desired = Enumerable.Range(0, 250).Select(index => $"track{index}").ToArray();
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => writer.ReconcileBatchesAsync(
+            scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), null,
+            (_, _) => throw new InvalidOperationException("An unusable snapshot cannot advance the checkpoint."), default));
+
+        Assert.Equal("spotify_playlist_write_unknown", failure.Code);
+        Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
+        Assert.DoesNotContain(scope.Handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Fact]
     public async Task ReconcileAsync_RereadsAfterAppliedAppendHasAmbiguousFailure()
     {
         await using var scope = await TestScope.CreateAsync();
@@ -51,7 +178,7 @@ public sealed class SpotifyPlaylistWriterTests
         scope.Handler.FailFirstAppendAfterApplying = true;
 
         var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None));
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None));
         Assert.Equal(429, failure.StatusCode);
         Assert.Equal("spotify_rate_limited", failure.Code);
         Assert.Equal(TimeSpan.FromSeconds(30), failure.RetryAfter);
@@ -59,13 +186,13 @@ public sealed class SpotifyPlaylistWriterTests
 
         var requestCount = scope.Handler.Requests.Count;
         var blockedRetry = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None));
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None));
         Assert.Equal("spotify_rate_limited", blockedRetry.Code);
         Assert.Equal(TimeSpan.FromSeconds(30), blockedRetry.RetryAfter);
         Assert.Equal(requestCount, scope.Handler.Requests.Count);
 
         scope.Time.Advance(TimeSpan.FromSeconds(30));
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), CancellationToken.None);
 
         Assert.Equal(desired, scope.Handler.TrackIds);
         Assert.Equal(2, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Put));
@@ -73,18 +200,16 @@ public sealed class SpotifyPlaylistWriterTests
     }
 
     [Fact]
-    public async Task ReconcileAsync_VerifiesProviderOrderAfterWriteAndRetriesFromFreshState()
+    public async Task ReconcileAsync_RepairsAnAcknowledgedAppendMissingFromTheNextSnapshot()
     {
         await using var scope = await TestScope.CreateAsync();
         var desired = Enumerable.Range(0, 150).Select(index => $"track{index}").ToArray();
         scope.Handler.IgnoreFirstAppend = true;
 
-        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None));
-        Assert.Equal("spotify_playlist_verification_failed", failure.Code);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), default);
         Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
 
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), default);
 
         Assert.Equal(desired, scope.Handler.TrackIds);
         Assert.Equal(2, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Put));
@@ -97,7 +222,7 @@ public sealed class SpotifyPlaylistWriterTests
         await using var scope = await TestScope.CreateAsync(scopes: "playlist-read-private user-read-private");
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], CancellationToken.None));
+            scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], Expected("old"), CancellationToken.None));
 
         Assert.Equal("spotify_write_scope_required", error.Code);
         Assert.Contains("Reconnect Spotify", error.Message);
@@ -160,7 +285,7 @@ public sealed class SpotifyPlaylistWriterTests
         await using var scope = await TestScope.CreateAsync();
         scope.Handler.IncludeLocalItem = true;
 
-        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], CancellationToken.None);
+        await scope.Writer.ReconcileAsync(scope.Account, "playlist1", ["track1"], CurrentSnapshot(scope.Handler), CancellationToken.None);
 
         Assert.Equal(["track1"], scope.Handler.TrackIds);
         Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Put);
@@ -179,6 +304,8 @@ public sealed class SpotifyPlaylistWriterTests
         Assert.Equal(1, scope.Handler.CreateCount);
         Assert.Equal("Road songs", scope.Handler.CreatedName);
         Assert.False(scope.Handler.CreatedPublic);
+        Assert.Single(scope.Handler.Requests, request =>
+            request.Method == HttpMethod.Get && request.Path == "/v1/me");
         Assert.Single(scope.Handler.Requests, request =>
             request.Method == HttpMethod.Post && request.Path == "/v1/me/playlists");
     }
@@ -431,6 +558,13 @@ public sealed class SpotifyPlaylistWriterTests
         public bool IsPublic { get; set; }
         public bool IncludeLocalItem { get; set; }
         public bool FailFirstAppendAfterApplying { get; set; }
+        public bool FailNextAppendBeforeApplying { get; set; }
+        public string? ReplaceResponse { get; set; }
+        public bool RejectFirstAppendAfterApplying { get; set; }
+        public bool RejectFirstMetadata { get; set; }
+        public Action? OnRefresh { get; set; }
+        public string PlaylistName { get; set; } = "Songs";
+        public string Revision { get; set; } = "revision1";
         public bool IgnoreFirstAppend { get; set; }
         public bool FailCreationAfterApplying { get; set; }
         public HttpStatusCode? CreationResponseStatus { get; set; }
@@ -472,6 +606,12 @@ public sealed class SpotifyPlaylistWriterTests
                 return Json(HttpStatusCode.OK, new { id = ProfileId, account_id = ProfileAccountId });
             }
 
+            if (request.Method == HttpMethod.Post && path == "/api/token")
+            {
+                OnRefresh?.Invoke();
+                return Json(HttpStatusCode.OK, new { access_token = "new-token", expires_in = 3600 });
+            }
+
             if (request.Method == HttpMethod.Post && path == "/v1/me/playlists")
             {
                 using var parsed = JsonDocument.Parse(body!);
@@ -498,9 +638,16 @@ public sealed class SpotifyPlaylistWriterTests
 
             if (request.Method == HttpMethod.Get && path == "/v1/playlists/playlist1")
             {
+                if (RejectFirstMetadata)
+                {
+                    RejectFirstMetadata = false;
+                    return Json(HttpStatusCode.Unauthorized, new { error = new { status = 401, message = "Access token expired" } });
+                }
                 return Json(HttpStatusCode.OK, new
                 {
                     id = "playlist1",
+                    name = PlaylistName,
+                    snapshot_id = Revision,
                     owner = new { id = OwnerId },
                     @public = IsPublic,
                     collaborative = false
@@ -534,11 +681,19 @@ public sealed class SpotifyPlaylistWriterTests
                 TrackIds.Clear();
                 TrackIds.AddRange(writeIds);
                 IncludeLocalItem = false;
-                return Json(HttpStatusCode.OK, new { snapshot_id = "new" });
+                Revision = "replace";
+                return ReplaceResponse is { } response
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response) }
+                    : Json(HttpStatusCode.OK, new { snapshot_id = Revision });
             }
 
             if (request.Method == HttpMethod.Post && path == "/v1/playlists/playlist1/items")
             {
+                if (FailNextAppendBeforeApplying)
+                {
+                    FailNextAppendBeforeApplying = false;
+                    throw new HttpRequestException("Append did not reach Spotify.");
+                }
                 if (IgnoreFirstAppend && !_ignoredAppend)
                 {
                     _ignoredAppend = true;
@@ -546,13 +701,19 @@ public sealed class SpotifyPlaylistWriterTests
                 }
 
                 TrackIds.AddRange(writeIds);
+                Revision = $"append{TrackIds.Count}";
+                if (RejectFirstAppendAfterApplying && !_failedAppend)
+                {
+                    _failedAppend = true;
+                    return Json(HttpStatusCode.Unauthorized, new { error = new { status = 401, message = "Access token expired" } });
+                }
                 if (FailFirstAppendAfterApplying && !_failedAppend)
                 {
                     _failedAppend = true;
                     return Json(HttpStatusCode.TooManyRequests, new { error = new { status = 429, message = "Slow down" } });
                 }
 
-                return Json(HttpStatusCode.Created, new { snapshot_id = "new" });
+                return Json(HttpStatusCode.Created, new { snapshot_id = Revision });
             }
 
             throw new InvalidOperationException($"Unexpected Spotify request: {request.Method} {request.RequestUri}");

@@ -51,7 +51,7 @@ export interface AccessTokenProvider {
   getAccessToken(baseUrl: string, forceRefresh?: boolean): Promise<string | null>;
 }
 
-export type ApiRequestGuard = (path: string, baseUrl: string, init: RequestInit) => Promise<RequestInit | void>;
+type ApiRequestGuard = (path: string, baseUrl: string, init: RequestInit) => Promise<RequestInit | void>;
 
 async function responsePayload(response: Response): Promise<unknown> {
   if (response.status === 204) return null;

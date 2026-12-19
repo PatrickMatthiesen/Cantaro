@@ -14,7 +14,10 @@ public sealed class SpotifyCatalogTokenProvider(
     public bool IsConfigured => !string.IsNullOrWhiteSpace(options.Value.ClientId)
         && !string.IsNullOrWhiteSpace(options.Value.ClientSecret);
 
-    public async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken)
+    public Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken)
+        => GetAccessTokenAsync(cancellationToken, retryRateLimit: true);
+
+    internal async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken, bool retryRateLimit)
     {
         if (!IsConfigured)
         {
@@ -34,7 +37,7 @@ public sealed class SpotifyCatalogTokenProvider(
                 return cache.AccessToken;
             }
 
-            var token = await apiClient.GetClientCredentialsTokenAsync(cancellationToken);
+            var token = await apiClient.GetClientCredentialsTokenAsync(cancellationToken, retryRateLimit);
             cache.AccessToken = token.AccessToken;
             cache.ExpiresAt = timeProvider.GetUtcNow().AddSeconds(Math.Max(0, token.ExpiresIn));
             return cache.AccessToken;

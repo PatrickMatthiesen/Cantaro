@@ -174,7 +174,7 @@ export function getPrimaryProgressSummary(
     "Watched",
     "Episode",
     progressEpisodes,
-    title.episodeCount,
+    title.episodeCount ?? undefined,
   );
 }
 

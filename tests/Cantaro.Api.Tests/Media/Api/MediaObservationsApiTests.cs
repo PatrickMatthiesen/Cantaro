@@ -21,22 +21,6 @@ namespace Cantaro.Api.Tests;
 
 public partial class MediaObservationsApiTests
 {
-    [Theory]
-    [InlineData("retained")]
-    [InlineData("after-insert")]
-    [InlineData("before-update")]
-    [InlineData("before-child-insert")]
-    public async Task Submit_RecoversFromDuplicateWatchRaceOnSqlite(string interleaving)
-    {
-        var connectionString = $"Data Source={Guid.NewGuid():N};Mode=Memory;Cache=Shared";
-        await using var keeper = new SqliteConnection(connectionString);
-        await keeper.OpenAsync();
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connectionString).Options;
-        await using var db = new ApplicationDbContext(options);
-        await db.Database.EnsureCreatedAsync();
-        await AssertDuplicateWatchRecoveryAsync(db, interleaving);
-    }
-
     [PostgresTheory]
     [InlineData("retained")]
     [InlineData("after-insert")]

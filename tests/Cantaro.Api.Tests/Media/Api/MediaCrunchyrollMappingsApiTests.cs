@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -287,7 +288,7 @@ public sealed class MediaCrunchyrollMappingsApiTests
         await fixture.Db.SaveChangesAsync();
 
         var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.WebHost.UseTestServer();
         builder.Services.AddSingleton(fixture.Db);
         builder.Services.AddSingleton(fixture.Mappings);
         builder.Services.AddControllers().AddApplicationPart(typeof(MediaCrunchyrollMappingsController).Assembly);
@@ -300,7 +301,7 @@ public sealed class MediaCrunchyrollMappingsApiTests
 
         var cookie = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
             .Get(CookieAuthenticationDefaults.AuthenticationScheme);
-        using var client = new HttpClient(new HttpClientHandler { UseCookies = false }) { BaseAddress = new(app.Urls.Single()) };
+        using var client = app.GetTestClient();
         var route = $"/api/media/titles/{fixture.Title.Id}/crunchyroll-mappings";
         Authenticate(first.Id);
         using var put = await client.PutAsJsonAsync(route + "/seasons", SeasonRequest(13, 24));

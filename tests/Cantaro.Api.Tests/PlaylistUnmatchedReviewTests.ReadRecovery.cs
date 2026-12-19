@@ -6,13 +6,13 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewReadRecoveryTests : PlaylistUnmatchedReviewTestBase
 {
-    [Theory]
+    [PostgresTheory]
     [InlineData("cantaro")]
     [InlineData("platform")]
     public Task ScopedDestination_OrderResolutionRetainsCanonicalEntryAndSource(string use)
-        => ResolveScopedOrderAsync(use);
+        => ResolveScopedOrderAsync(use, postgres: true);
 
     private static async Task ResolveScopedOrderAsync(string use, bool postgres = false)
     {
@@ -48,11 +48,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertDestinationRemainsScopedAsync(scope);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData(true)]
     [InlineData(false)]
     public Task ScopedDestination_InterruptedWriteRecoversOnlyPresentMembership(bool present)
-        => RecoverScopedWriteAsync(present);
+        => RecoverScopedWriteAsync(present, postgres: true);
 
     private static async Task RecoverScopedWriteAsync(bool present, bool postgres = false)
     {
@@ -96,9 +96,9 @@ public sealed partial class PlaylistUnmatchedReviewTests
         else Assert.True(provider.Searches >= 1);
     }
 
-    [Fact]
+    [PostgresFact]
     public Task ScopedDestination_NewCounterpartAcknowledgesFirstExportBeforeMetadataChanges()
-        => RecoverCreatedCounterpartAsync();
+        => RecoverCreatedCounterpartAsync(postgres: true);
 
     private static async Task RecoverCreatedCounterpartAsync(bool postgres = false)
     {
@@ -137,23 +137,16 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertDestinationRemainsScopedAsync(scope);
     }
 
-    [PostgresFact]
-    public async Task ScopedDestination_PostgresOrderInterruptedAndCreatedReadRecovery()
-    {
-        foreach (var use in new[] { "cantaro", "platform" }) await ResolveScopedOrderAsync(use, postgres: true);
-        foreach (var present in new[] { true, false }) await RecoverScopedWriteAsync(present, postgres: true);
-        await RecoverCreatedCounterpartAsync(postgres: true);
-    }
-
     private sealed class InterruptAfterWrite(IPlaylistWriter inner) : IPlaylistWriter
     {
         public string PlatformId => inner.PlatformId;
         public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken ct) => inner.ValidateCreationAsync(account, ct);
         public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken ct) => inner.CreatePlaylistAsync(account, name, ct);
         public Task ValidateDestinationAsync(PlatformAccountContext account, string id, CancellationToken ct) => inner.ValidateDestinationAsync(account, id, ct);
-        public async Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids, CancellationToken ct)
+        public async Task ReconcileAsync(PlatformAccountContext account, string id, IReadOnlyList<string> ids,
+            PlaylistRemoteSnapshot expected, CancellationToken ct)
         {
-            await inner.ReconcileAsync(account, id, ids, ct);
+            await inner.ReconcileAsync(account, id, ids, expected, ct);
             throw new PlatformApiException("provider_error", "Response lost after provider mutation", 503);
         }
     }

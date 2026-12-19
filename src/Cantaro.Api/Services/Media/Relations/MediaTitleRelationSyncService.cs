@@ -321,23 +321,66 @@ public sealed class MediaTitleRelationSyncService(
         DateTimeOffset now)
     {
         var dimensions = GetDimensions(node.MediaKind);
+        var nextOriginalTitle = node.NativeTitle ?? title.OriginalTitle;
+        var nextFormat = node.Format ?? title.Format;
+        var nextSynopsis = node.Synopsis ?? title.Synopsis;
+        var nextPosterUrl = node.PosterUrl ?? title.PosterUrl;
+        var nextBackgroundUrl = node.BackgroundUrl ?? title.BackgroundUrl;
+        var nextStartYear = node.StartYear ?? title.StartYear;
+        var nextEpisodeCount = node.EpisodeCount ?? title.EpisodeCount;
+        var nextChapterCount = node.ChapterCount ?? title.ChapterCount;
+        var nextVolumeCount = node.VolumeCount ?? title.VolumeCount;
+        var nextSupportsEpisodeProgress = dimensions.Primary == MediaProgressDimensions.Episode;
+        var nextSupportsChapterProgress = dimensions.Primary == MediaProgressDimensions.Chapter;
+        var nextSupportsVolumeProgress = dimensions.Primary == MediaProgressDimensions.Volume;
+        var nextIsCompletionOnly = dimensions.Primary == MediaProgressDimensions.CompletionOnly;
+        var synonymsChanged = !title.Synonyms.SequenceEqual(node.Synonyms, StringComparer.Ordinal);
+
+        var changed = !string.Equals(title.CanonicalTitle, node.Title, StringComparison.Ordinal)
+            || !string.Equals(title.SortTitle, node.Title, StringComparison.Ordinal)
+            || !string.Equals(title.OriginalTitle, nextOriginalTitle, StringComparison.Ordinal)
+            || synonymsChanged
+            || !string.Equals(title.MediaKind, node.MediaKind, StringComparison.Ordinal)
+            || !string.Equals(title.Format, nextFormat, StringComparison.Ordinal)
+            || !string.Equals(title.Synopsis, nextSynopsis, StringComparison.Ordinal)
+            || !string.Equals(title.PosterUrl, nextPosterUrl, StringComparison.Ordinal)
+            || !string.Equals(title.BackgroundUrl, nextBackgroundUrl, StringComparison.Ordinal)
+            || title.StartYear != nextStartYear
+            || title.EpisodeCount != nextEpisodeCount
+            || title.ChapterCount != nextChapterCount
+            || title.VolumeCount != nextVolumeCount
+            || title.SupportsEpisodeProgress != nextSupportsEpisodeProgress
+            || title.SupportsChapterProgress != nextSupportsChapterProgress
+            || title.SupportsVolumeProgress != nextSupportsVolumeProgress
+            || title.IsCompletionOnly != nextIsCompletionOnly
+            || !string.Equals(title.PrimaryProgressDimension, dimensions.Primary, StringComparison.Ordinal)
+            || !string.Equals(title.ReleaseStatusDimension, dimensions.Release, StringComparison.Ordinal);
+
+        if (!changed)
+        {
+            return;
+        }
+
         title.CanonicalTitle = node.Title;
         title.SortTitle = node.Title;
-        title.OriginalTitle = node.NativeTitle ?? title.OriginalTitle;
-        title.Synonyms = [.. node.Synonyms];
+        title.OriginalTitle = nextOriginalTitle;
+        if (synonymsChanged)
+        {
+            title.Synonyms = [.. node.Synonyms];
+        }
         title.MediaKind = node.MediaKind;
-        title.Format = node.Format ?? title.Format;
-        title.Synopsis = node.Synopsis ?? title.Synopsis;
-        title.PosterUrl = node.PosterUrl ?? title.PosterUrl;
-        title.BackgroundUrl = node.BackgroundUrl ?? title.BackgroundUrl;
-        title.StartYear = node.StartYear ?? title.StartYear;
-        title.EpisodeCount = node.EpisodeCount ?? title.EpisodeCount;
-        title.ChapterCount = node.ChapterCount ?? title.ChapterCount;
-        title.VolumeCount = node.VolumeCount ?? title.VolumeCount;
-        title.SupportsEpisodeProgress = dimensions.Primary == MediaProgressDimensions.Episode;
-        title.SupportsChapterProgress = dimensions.Primary == MediaProgressDimensions.Chapter;
-        title.SupportsVolumeProgress = dimensions.Primary == MediaProgressDimensions.Volume;
-        title.IsCompletionOnly = dimensions.Primary == MediaProgressDimensions.CompletionOnly;
+        title.Format = nextFormat;
+        title.Synopsis = nextSynopsis;
+        title.PosterUrl = nextPosterUrl;
+        title.BackgroundUrl = nextBackgroundUrl;
+        title.StartYear = nextStartYear;
+        title.EpisodeCount = nextEpisodeCount;
+        title.ChapterCount = nextChapterCount;
+        title.VolumeCount = nextVolumeCount;
+        title.SupportsEpisodeProgress = nextSupportsEpisodeProgress;
+        title.SupportsChapterProgress = nextSupportsChapterProgress;
+        title.SupportsVolumeProgress = nextSupportsVolumeProgress;
+        title.IsCompletionOnly = nextIsCompletionOnly;
         title.PrimaryProgressDimension = dimensions.Primary;
         title.ReleaseStatusDimension = dimensions.Release;
         title.UpdatedAt = now;

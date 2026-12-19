@@ -6,7 +6,7 @@ export type PopupNotice = {
   tone: 'success' | 'error';
 };
 
-export type UnsupportedTabContextSnapshot = {
+type UnsupportedTabContextSnapshot = {
   feature: 'unsupported';
   pageKind: 'unsupported';
   pageUrl: string;

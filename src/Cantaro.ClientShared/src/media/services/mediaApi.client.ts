@@ -1,11 +1,10 @@
-import {
-    normalizeMediaApiBaseUrl,
-    resolveMediaApiRuntimeConfig,
-} from './mediaApi.runtime';
-import { createMediaApiConnectionError, MediaApiError, mediaApiErrorFromStatus } from './mediaApi.errors';
+import { z } from 'zod';
+import { resolveMediaApiRuntimeConfig } from './mediaApi.runtime';
+import { createMediaApiConnectionError, MediaApiError } from './mediaApi.errors';
+import { buildMediaApiUrl, ensureMediaApiOk, requestMediaApi } from './mediaApi.transport';
+import { readSseFrames } from './mediaLibraryEventStream';
 import { mediaProviderCatalog } from './mediaProviders';
 import type {
-    MediaApiRuntimeConfig,
     MediaViewerStateCreateDto,
     MediaImportRequestDto,
     MediaFranchiseGraphDto,
@@ -21,7 +20,6 @@ import type {
     MediaLinkRequestDto,
     MediaContinueWatchingDto,
     MediaEpisodeCatalogDto,
-    MediaObservationDto,
     MediaObservationSummaryDto,
     MediaProgressUpdateDto,
     MediaScoreUpdateDto,
@@ -29,75 +27,55 @@ import type {
     MediaProviderSearchParams,
     MediaProviderSearchResultDto,
     MediaProviderTitleDetailsDto,
-    ResolveMediaObservationDto,
     MediaStatusUpdateDto,
 } from './mediaApi.types';
 
 const libraryImportTimeoutMs = 120_000;
+const importEventMaxFrameLength = 65_536;
+const importEventSchema = z.object({
+    providerId: z.string(),
+    importId: z.string(),
+    status: z.string(),
+    importedCount: z.number(),
+    createdTitles: z.number(),
+    createdEntries: z.number(),
+    updatedEntries: z.number(),
+    libraryChanged: z.boolean(),
+    // System.Text.Json can send null for the optional error message.
+    errorMessage: z.string().nullish().transform((message) => message ?? undefined),
+    occurredAt: z.string(),
+});
 
-async function withConnectionError<T>(operation: () => Promise<T>): Promise<T> {
+function parseImportEvent(eventName: string, data: string[]): MediaLibraryImportEventDto | null {
+    if (eventName !== '' && eventName !== 'message') return null;
     try {
-        return await operation();
-    } catch (error) {
-        if ((error instanceof Error || error instanceof DOMException) && error.name === 'AbortError') throw error;
-        throw createMediaApiConnectionError(error);
+        const result = importEventSchema.safeParse(JSON.parse(data.join('\n')));
+        return result.success ? result.data : null;
+    } catch {
+        return null;
     }
 }
 
+function assertImportSubscriptionActive(signal?: AbortSignal): void {
+    if (!signal?.aborted) return;
+    if (signal.reason instanceof Error || signal.reason instanceof DOMException) throw signal.reason;
+    throw new DOMException('Aborted', 'AbortError');
+}
+
+export interface MediaImportEventSubscription {
+    close: () => void;
+}
+
 export class MediaApiClient {
-    private async getRuntimeConfig(): Promise<MediaApiRuntimeConfig> {
-        return resolveMediaApiRuntimeConfig();
-    }
-
-    private buildUrl(path: string, { baseUrl }: MediaApiRuntimeConfig): string {
-        return `${normalizeMediaApiBaseUrl(baseUrl)}${path}`;
-    }
-
-    private getCredentialsMode({ accessToken, includeCredentials = true }: MediaApiRuntimeConfig): RequestCredentials {
-        return accessToken || !includeCredentials ? 'omit' : 'include';
-    }
-
-    private getHeaders(init?: HeadersInit, accessToken?: string): Headers {
-        const headers = new Headers(init);
-        if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-        if (accessToken && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${accessToken}`);
-        return headers;
-    }
-
-    private async request(path: string, init: RequestInit = {}): Promise<Response> {
-        const config = await this.getRuntimeConfig();
-        const url = this.buildUrl(path, config);
-        const send = (accessToken?: string) => withConnectionError(() => fetch(url, {
-            ...init,
-            credentials: this.getCredentialsMode({ ...config, accessToken }),
-            headers: this.getHeaders(init.headers, accessToken),
-        }));
-        const response = await send(config.accessToken);
-        const { forceRefresh } = config;
-        if (response.status !== 401 || !forceRefresh || init.signal?.aborted) return response;
-        const refreshedToken = await withConnectionError(() => forceRefresh.call(config));
-        return refreshedToken ? send(refreshedToken) : response;
-    }
-
-    private async ensureOk(response: Response, fallbackMessage: string): Promise<void> {
-        if (response.ok) return;
-        const responseBody = await response.json().catch(() => undefined);
-        const body = responseBody && typeof responseBody === 'object' ? responseBody as Record<string, unknown> : undefined;
-        throw mediaApiErrorFromStatus(response.status, fallbackMessage, {
-            code: typeof body?.code === 'string' ? body.code : undefined,
-            responseBody,
-        });
-    }
-
     async openLibraryEvents(signal: AbortSignal): Promise<Response> {
-        return this.request('/api/media/library/events', {
+        return requestMediaApi('/api/media/library/events', {
             signal,
             headers: { Accept: 'text/event-stream' },
             cache: 'no-store',
         });
     }
 
-    async getLibrary(params: MediaLibraryQueryParams = {}): Promise<MediaLibraryPageDto> {
+    async getLibrary(params: MediaLibraryQueryParams = {}, signal?: AbortSignal): Promise<MediaLibraryPageDto> {
         const query = new URLSearchParams();
         for (const [key, value] of Object.entries(params)) {
             if (value !== undefined) {
@@ -105,69 +83,72 @@ export class MediaApiClient {
             }
         }
 
-        const response = await this.request(`/api/media/library?${query.toString()}`);
-        await this.ensureOk(response, 'Failed to load media library');
+        const response = await requestMediaApi(`/api/media/library?${query.toString()}`, { signal });
+        await ensureMediaApiOk(response, 'Failed to load media library');
         return response.json() as Promise<MediaLibraryPageDto>;
     }
 
-    async getMediaTitle(mediaTitleId: string): Promise<MediaTitleDetailDto> {
-        const response = await this.request(`/api/media/titles/${encodeURIComponent(mediaTitleId)}`);
-        await this.ensureOk(response, 'Failed to load media title');
+    async getMediaTitle(mediaTitleId: string, signal?: AbortSignal): Promise<MediaTitleDetailDto> {
+        const response = await requestMediaApi(`/api/media/titles/${encodeURIComponent(mediaTitleId)}`, { signal });
+        await ensureMediaApiOk(response, 'Failed to load media title');
         return response.json() as Promise<MediaTitleDetailDto>;
     }
 
-    async getViewerState(mediaTitleId: string): Promise<MediaViewerStateDto | null> {
-        const response = await this.request(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer`);
+    async getViewerState(mediaTitleId: string, signal?: AbortSignal): Promise<MediaViewerStateDto | null> {
+        const response = await requestMediaApi(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer`, { signal });
         if (response.status === 401) return null;
-        await this.ensureOk(response, 'Failed to load your media state');
+        await ensureMediaApiOk(response, 'Failed to load your media state');
         return response.json() as Promise<MediaViewerStateDto | null>;
     }
 
-    async getFranchiseGraph(mediaTitleId: string): Promise<MediaFranchiseGraphDto> {
-        const response = await this.request(
+    async getFranchiseGraph(mediaTitleId: string, signal?: AbortSignal): Promise<MediaFranchiseGraphDto> {
+        const response = await requestMediaApi(
             `/api/media/titles/${encodeURIComponent(mediaTitleId)}/franchise`,
+            { signal },
         );
-        await this.ensureOk(response, 'Failed to load franchise connections');
+        await ensureMediaApiOk(response, 'Failed to load franchise connections');
         return response.json() as Promise<MediaFranchiseGraphDto>;
     }
 
-    async getContinueWatching(mediaTitleId: string): Promise<MediaContinueWatchingDto> {
-        const response = await this.request(
+    async getContinueWatching(mediaTitleId: string, signal?: AbortSignal): Promise<MediaContinueWatchingDto> {
+        const response = await requestMediaApi(
             `/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/continue-watching`,
+            { signal },
         );
-        await this.ensureOk(response, 'Failed to resolve the next episode');
+        await ensureMediaApiOk(response, 'Failed to resolve the next episode');
         return response.json() as Promise<MediaContinueWatchingDto>;
     }
 
-    async getEpisodes(mediaTitleId: string): Promise<MediaEpisodeCatalogDto> {
-        const response = await this.request(
+    async getEpisodes(mediaTitleId: string, signal?: AbortSignal): Promise<MediaEpisodeCatalogDto> {
+        const response = await requestMediaApi(
             `/api/media/titles/${encodeURIComponent(mediaTitleId)}/episodes`,
+            { signal },
         );
-        await this.ensureOk(response, 'Failed to load episode links');
+        await ensureMediaApiOk(response, 'Failed to load episode links');
         return response.json() as Promise<MediaEpisodeCatalogDto>;
     }
 
     async linkProvider(mediaTitleId: string, request: MediaLinkRequestDto): Promise<void> {
-        const response = await this.request(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/links`, {
+        const response = await requestMediaApi(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/links`, {
             method: 'POST',
             body: JSON.stringify(request),
         });
-        await this.ensureOk(response, 'Failed to link provider');
+        await ensureMediaApiOk(response, 'Failed to link provider');
     }
 
     async unlinkProvider(mediaTitleId: string, providerId: string): Promise<void> {
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/titles/${encodeURIComponent(mediaTitleId)}/links/${encodeURIComponent(providerId)}`,
             {
                 method: 'DELETE',
             },
         );
-        await this.ensureOk(response, 'Failed to unlink provider');
+        await ensureMediaApiOk(response, 'Failed to unlink provider');
     }
 
-    async getProviderStatus(providerId: string): Promise<MediaProviderAccountStatusDto> {
-        const response = await this.request(`/api/media/providers/${encodeURIComponent(providerId)}/status`);
-        await this.ensureOk(response, 'Failed to get media provider status');
+    async getProviderStatus(providerId: string, signal?: AbortSignal): Promise<MediaProviderAccountStatusDto> {
+        const response = await requestMediaApi(`/api/media/providers/${encodeURIComponent(providerId)}/status`, { signal });
+        await ensureMediaApiOk(response, 'Failed to get media provider status');
         return response.json() as Promise<MediaProviderAccountStatusDto>;
     }
 
@@ -198,30 +179,30 @@ export class MediaApiClient {
         const query = new URLSearchParams();
         if (options.route) query.set('route', options.route);
         if (options.trigger) query.set('trigger', options.trigger);
-        window.location.assign(this.buildUrl(`/api/media/providers/${encodeURIComponent(providerId)}/connect?${query.toString()}`, await this.getRuntimeConfig()));
+        window.location.assign(buildMediaApiUrl(`/api/media/providers/${encodeURIComponent(providerId)}/connect?${query.toString()}`, await resolveMediaApiRuntimeConfig()));
     }
 
     async disconnectProvider(providerId: string): Promise<void> {
-        const response = await this.request(`/api/media/providers/${encodeURIComponent(providerId)}/disconnect`, {
+        const response = await requestMediaApi(`/api/media/providers/${encodeURIComponent(providerId)}/disconnect`, {
             method: 'POST',
         });
-        await this.ensureOk(response, 'Failed to disconnect media provider');
+        await ensureMediaApiOk(response, 'Failed to disconnect media provider');
     }
 
     async previewInitialSync(providerId: string, signal?: AbortSignal): Promise<MediaInitialSyncPreviewDto> {
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/providers/${encodeURIComponent(providerId)}/initial-sync/preview`,
             { method: 'POST', signal },
         );
-        await this.ensureOk(response, 'Failed to prepare provider sync');
+        await ensureMediaApiOk(response, 'Failed to prepare provider sync');
         return response.json() as Promise<MediaInitialSyncPreviewDto>;
     }
 
     async getInitialSyncProgress(providerId: string, batchId: string): Promise<MediaInitialSyncProgressDto> {
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/providers/${encodeURIComponent(providerId)}/initial-sync/batches/${encodeURIComponent(batchId)}`,
         );
-        await this.ensureOk(response, 'Failed to check provider sync progress');
+        await ensureMediaApiOk(response, 'Failed to check provider sync progress');
         return response.json() as Promise<MediaInitialSyncProgressDto>;
     }
 
@@ -229,23 +210,23 @@ export class MediaApiClient {
         providerId: string,
         request: MediaInitialSyncApplyRequestDto,
     ): Promise<MediaInitialSyncApplyResultDto> {
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/providers/${encodeURIComponent(providerId)}/initial-sync/apply`,
             {
                 method: 'POST',
                 body: JSON.stringify(request),
             },
         );
-        await this.ensureOk(response, 'Failed to sync Cantaro to the provider');
+        await ensureMediaApiOk(response, 'Failed to sync Cantaro to the provider');
         return response.json() as Promise<MediaInitialSyncApplyResultDto>;
     }
 
     async importLibrary(providerId: string, signal?: AbortSignal): Promise<MediaImportRequestDto> {
-        const response = await this.request(`/api/media/providers/${encodeURIComponent(providerId)}/import`, {
+        const response = await requestMediaApi(`/api/media/providers/${encodeURIComponent(providerId)}/import`, {
             method: 'POST',
             signal,
         });
-        await this.ensureOk(response, 'Failed to import media library');
+        await ensureMediaApiOk(response, 'Failed to import media library');
         return response.json() as Promise<MediaImportRequestDto>;
     }
 
@@ -258,7 +239,7 @@ export class MediaApiClient {
 
             const requestController = new AbortController();
             const providerName = mediaProviderCatalog.find(provider => provider.id === providerId)?.name ?? 'the provider';
-            let eventSource: EventSource | undefined;
+            let eventSource: MediaImportEventSubscription | undefined;
             let settled = false;
             const settle = (finish: () => void) => {
                 if (settled) return;
@@ -290,7 +271,7 @@ export class MediaApiClient {
                             settle(() => reject(new Error(`Could not refresh ${providerName}. Try again.`)));
                         }
                         if (event.status === 'reconnect_required') reconnect();
-                    }, () => settle(() => reject(createMediaApiConnectionError())));
+                    }, () => settle(() => reject(createMediaApiConnectionError())), requestController.signal);
 
                     if (settled) source.close();
                     else eventSource = source;
@@ -302,57 +283,93 @@ export class MediaApiClient {
         });
     }
 
+    private async openImportEventStream(providerId: string, importId: string | undefined, signal: AbortSignal) {
+        const suffix = importId ? `?${new URLSearchParams({ importId })}` : '';
+        const response = await requestMediaApi(
+            `/api/media/providers/${encodeURIComponent(providerId)}/import/events${suffix}`,
+            {
+                signal,
+                headers: { Accept: 'text/event-stream' },
+                cache: 'no-store',
+            },
+        );
+        await ensureMediaApiOk(response, 'Failed to subscribe to media import events');
+        signal.throwIfAborted();
+        if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+            await response.body?.cancel().catch(() => undefined);
+            throw createMediaApiConnectionError();
+        }
+        return response.body;
+    }
+
     async subscribeToImportEvents(
         providerId: string,
         importId: string | undefined,
         onEvent: (event: MediaLibraryImportEventDto) => void,
         onError?: () => void,
-    ): Promise<EventSource> {
-        const config = await this.getRuntimeConfig();
-        const { accessToken } = config;
-        const query = new URLSearchParams();
-        if (importId) query.set('importId', importId);
-        if (accessToken) query.set('access_token', accessToken);
-        const suffix = query.size > 0 ? `?${query.toString()}` : '';
+        signal?: AbortSignal,
+    ): Promise<MediaImportEventSubscription> {
+        assertImportSubscriptionActive(signal);
 
-        const eventSource = new EventSource(
-            this.buildUrl(`/api/media/providers/${encodeURIComponent(providerId)}/import/events${suffix}`, config),
-            { withCredentials: this.getCredentialsMode(config) === 'include' },
-        );
-
-        eventSource.onmessage = (message) => {
-            onEvent(JSON.parse(message.data) as MediaLibraryImportEventDto);
+        const controller = new AbortController();
+        const close = () => {
+            signal?.removeEventListener('abort', close);
+            controller.abort();
         };
-        eventSource.onerror = () => {
-            onError?.();
-        };
+        signal?.addEventListener('abort', close, { once: true });
 
-        return eventSource;
+        let body: ReadableStream<Uint8Array>;
+        try {
+            body = await this.openImportEventStream(providerId, importId, controller.signal);
+        } catch (error) {
+            close();
+            throw error;
+        }
+
+        const disconnected = () => {
+            const notify = !controller.signal.aborted;
+            close();
+            if (notify) onError?.();
+        };
+        const providerKey = providerId.toLowerCase();
+        void readSseFrames(body, (eventName, data) => {
+            const event = parseImportEvent(eventName, data);
+            if (!event) return;
+            if (event.providerId.toLowerCase() !== providerKey) return;
+            if (importId && event.importId !== importId) return;
+            onEvent(event);
+        }, importEventMaxFrameLength, controller.signal).then(disconnected, disconnected);
+
+        return { close };
     }
 
     async searchProvider(
         providerId: string,
         params: MediaProviderSearchParams,
+        signal?: AbortSignal,
     ): Promise<MediaProviderSearchResultDto[]> {
         const query = new URLSearchParams({ query: params.query });
         if (params.limit !== undefined) query.set('limit', String(params.limit));
         for (const kind of params.mediaKinds ?? []) query.append('mediaKinds', kind);
 
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/providers/${encodeURIComponent(providerId)}/search?${query.toString()}`,
+            { signal },
         );
-        await this.ensureOk(response, 'Failed to search media provider');
+        await ensureMediaApiOk(response, 'Failed to search media provider');
         return response.json() as Promise<MediaProviderSearchResultDto[]>;
     }
 
     async getTitleDetails(
         providerId: string,
         providerMediaId: string,
+        signal?: AbortSignal,
     ): Promise<MediaProviderTitleDetailsDto> {
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/providers/${encodeURIComponent(providerId)}/titles/${encodeURIComponent(providerMediaId)}`,
+            { signal },
         );
-        await this.ensureOk(response, 'Failed to get title details');
+        await ensureMediaApiOk(response, 'Failed to get title details');
         return response.json() as Promise<MediaProviderTitleDetailsDto>;
     }
 
@@ -360,88 +377,44 @@ export class MediaApiClient {
         mediaTitleId: string,
         request: MediaViewerStateCreateDto,
     ): Promise<MediaViewerStateDto> {
-        const response = await this.request(
+        const response = await requestMediaApi(
             `/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer`,
             {
                 method: 'POST',
                 body: JSON.stringify(request),
             },
         );
-        await this.ensureOk(response, 'Failed to add media to library');
+        await ensureMediaApiOk(response, 'Failed to add media to library');
         return response.json() as Promise<MediaViewerStateDto>;
     }
 
     async updateProgress(mediaTitleId: string, request: MediaProgressUpdateDto): Promise<void> {
-        const response = await this.request(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/progress`, {
+        const response = await requestMediaApi(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/progress`, {
             method: 'POST',
             body: JSON.stringify(request),
         });
-        await this.ensureOk(response, 'Failed to update media progress');
+        await ensureMediaApiOk(response, 'Failed to update media progress');
     }
 
     async updateStatus(mediaTitleId: string, request: MediaStatusUpdateDto): Promise<void> {
-        const response = await this.request(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/status`, {
+        const response = await requestMediaApi(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/status`, {
             method: 'POST',
             body: JSON.stringify(request),
         });
-        await this.ensureOk(response, 'Failed to update media status');
+        await ensureMediaApiOk(response, 'Failed to update media status');
     }
 
     async updateScore(mediaTitleId: string, request: MediaScoreUpdateDto): Promise<void> {
-        const response = await this.request(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/score`, {
+        const response = await requestMediaApi(`/api/media/titles/${encodeURIComponent(mediaTitleId)}/viewer/score`, {
             method: 'POST',
             body: JSON.stringify(request),
         });
-        await this.ensureOk(response, 'Failed to update media score');
+        await ensureMediaApiOk(response, 'Failed to update media score');
     }
 
-    async getObservationSummary(): Promise<MediaObservationSummaryDto> {
-        const response = await this.request('/api/media/observations/summary');
-        await this.ensureOk(response, 'Failed to load media observation summary');
+    async getObservationSummary(signal?: AbortSignal): Promise<MediaObservationSummaryDto> {
+        const response = await requestMediaApi('/api/media/observations/summary', { signal });
+        await ensureMediaApiOk(response, 'Failed to load media observation summary');
         return response.json() as Promise<MediaObservationSummaryDto>;
-    }
-
-    async getObservations(options: { includeResolved?: boolean; limit?: number } = {}): Promise<MediaObservationDto[]> {
-        const query = new URLSearchParams();
-        if (options.includeResolved !== undefined) query.set('includeResolved', String(options.includeResolved));
-        if (options.limit !== undefined) query.set('limit', String(options.limit));
-
-        const suffix = query.size > 0 ? `?${query.toString()}` : '';
-        const response = await this.request(`/api/media/observations${suffix}`);
-        await this.ensureOk(response, 'Failed to load media observations');
-        return response.json() as Promise<MediaObservationDto[]>;
-    }
-
-    async resolveObservation(
-        observationId: string,
-        request: ResolveMediaObservationDto,
-    ): Promise<MediaObservationDto> {
-        const response = await this.request(
-            `/api/media/observations/${encodeURIComponent(observationId)}/resolve`,
-            {
-                method: 'POST',
-                body: JSON.stringify(request),
-            },
-        );
-        await this.ensureOk(response, 'Failed to resolve media observation');
-        return response.json() as Promise<MediaObservationDto>;
-    }
-
-    async rejectObservation(observationId: string, expectedUpdatedAt: string): Promise<MediaObservationDto> {
-        const response = await this.request(
-            `/api/media/observations/${encodeURIComponent(observationId)}/reject`,
-            { method: 'POST', body: JSON.stringify({ expectedUpdatedAt }) },
-        );
-        await this.ensureOk(response, 'Failed to reject media observation');
-        return response.json() as Promise<MediaObservationDto>;
-    }
-
-    async retryObservation(observationId: string, expectedUpdatedAt: string): Promise<MediaObservationDto> {
-        const response = await this.request(
-            `/api/media/observations/${encodeURIComponent(observationId)}/retry`,
-            { method: 'POST', body: JSON.stringify({ expectedUpdatedAt }) },
-        );
-        await this.ensureOk(response, 'Failed to retry media observation matching');
-        return response.json() as Promise<MediaObservationDto>;
     }
 }

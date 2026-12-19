@@ -33,14 +33,13 @@ public sealed class SearchController(
             });
         }
 
-        var user = await userManager.GetUserAsync(User);
-        if (user is null)
+        if (!int.TryParse(userManager.GetUserId(User), out var userId))
         {
             return Unauthorized();
         }
 
         return Ok(await searchService.SearchAsync(
-            user.Id,
+            userId,
             q,
             limitPerGroup,
             includeDiscovery,

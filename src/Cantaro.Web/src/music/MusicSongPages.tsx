@@ -38,14 +38,6 @@ function mutationErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-function selectedSourceId(value: string): string | undefined {
-  return value || undefined;
-}
-
-function ensureYouTubeVersionSelected(youtubeIds: string[], selectedYouTubeId: string) {
-  if (youtubeIds.length > 1 && !selectedYouTubeId) throw new Error('Choose which YouTube version to sync.');
-}
-
 function getMatchTone(matchStatus?: string): SongDerivedMetadata['matchTone'] {
   const normalizedStatus = matchStatus?.toLowerCase() ?? '';
   if (/ambiguous|candidate|no[_ -]?match|review|unmatched/.test(normalizedStatus)) return 'warning';
@@ -94,11 +86,12 @@ function SongIdentityStatus({ metadata }: { metadata: SongDerivedMetadata }) {
   );
 }
 
-function SongMetrics({ song }: { song: MusicLibrarySong }) {
+function SongMetrics({ song, appearances }: { song: MusicLibrarySong; appearances: SongPlaylistMembership[] }) {
   const sourceCount = song.sourceIdentities.length || song.sourcePlatforms.length;
+  const playlistCount = new Set(appearances.map((entry) => entry.playlistId)).size;
   const metrics = [
     ['Duration', formatDuration(song.durationSeconds)],
-    ['Playlists', song.playlists.length.toLocaleString()],
+    ['Playlists', playlistCount.toLocaleString()],
     ['Sources', sourceCount.toLocaleString()],
   ];
 
@@ -142,7 +135,15 @@ function SongHeroActions({ song, metadata }: { song: MusicLibrarySong; metadata:
   );
 }
 
-function SongDetailHero({ song, metadata }: { song: MusicLibrarySong; metadata: SongDerivedMetadata }) {
+function SongDetailHero({
+  song,
+  metadata,
+  appearances,
+}: {
+  song: MusicLibrarySong;
+  metadata: SongDerivedMetadata;
+  appearances: SongPlaylistMembership[];
+}) {
   const canGoBack = useCanGoBack();
   const { artworkUrl, artworkFallbacks } = songArtwork(song);
 
@@ -178,7 +179,7 @@ function SongDetailHero({ song, metadata }: { song: MusicLibrarySong; metadata: 
           </h1>
           <p className="mt-3 text-lg font-semibold text-immersive-content-muted sm:text-xl">{songArtist(song)}</p>
           {song.versionLabels?.length ? <p className="mt-3 text-sm text-immersive-content-muted">{song.versionLabels.join(' · ')}</p> : null}
-          <SongMetrics song={song} />
+          <SongMetrics song={song} appearances={appearances} />
           <SongHeroActions song={song} metadata={metadata} />
         </div>
       </div>
@@ -341,34 +342,25 @@ function LyricsSection({ song }: { song: MusicLibrarySong }) {
   );
 }
 
-function PlaylistAppearancesSection({ song, library }: { song: MusicLibrarySong; library: MusicLibraryResponse }) {
-  const [memberships, setMemberships] = useState(song.playlists);
+function PlaylistAppearancesSection({ songId, appearances, library }: { songId: string; appearances: SongPlaylistMembership[]; library: MusicLibraryResponse }) {
+  const [removedEntries, setRemovedEntries] = useState<string[]>([]);
   const [confirming, setConfirming] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [message, setMessage] = useState<string>();
   const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
-  const youtubeIds = song.sourceIdentities.filter((identity) => identity.source === 'youtube').map((identity) => identity.externalId);
-  const [selectedYouTubeId, setSelectedYouTubeId] = useState(youtubeIds.length === 1 ? youtubeIds[0] : '');
-  const available = library.playlists.filter((playlist) => canAddSongToPlaylist(playlist, memberships));
-
-  useEffect(() => {
-    setMemberships(song.playlists);
-    setConfirming(undefined);
-    setSelectedPlaylistId('');
-    setMessage(undefined);
-  }, [song]);
+  const memberships = removedEntries.reduce(withoutPlaylistEntry, appearances);
+  const available = songId.startsWith('track:')
+    ? library.playlists.filter((playlist) => canAddSongToPlaylist(playlist, memberships))
+    : [];
 
   const add = async (playlistId: string) => {
-    const playlist = library.playlists.find((item) => item.id === playlistId);
+    const playlist = available.find((item) => item.id === playlistId);
     if (!playlist) return;
     setBusy(playlistId);
     setMessage(undefined);
     try {
-      ensureYouTubeVersionSelected(youtubeIds, selectedYouTubeId);
-      await musicLibraryApi.addSongToPlaylist(song.id, playlistId, selectedSourceId(selectedYouTubeId));
-      const refreshedSong = await musicLibraryApi.getCanonicalSong(song.id).catch(() => null);
-      if (refreshedSong) setMemberships(refreshedSong.playlists);
-      setMessage(refreshedSong ? `Added to ${playlist.name}.` : `Added to ${playlist.name}. Refresh to see the updated list.`);
+      await musicLibraryApi.addSongToPlaylist(songId, playlistId);
+      setMessage(`Added to ${playlist.name}.`);
       requestPlaylistSyncDataRefresh();
       setSelectedPlaylistId('');
     } catch (error) {
@@ -382,8 +374,8 @@ function PlaylistAppearancesSection({ song, library }: { song: MusicLibrarySong;
     setBusy(membershipKey(playlist));
     setMessage(undefined);
     try {
-      await musicLibraryApi.removeSongFromPlaylist(song.id, playlist.playlistId, selectedSourceId(selectedYouTubeId), playlist.entryId);
-      setMemberships((current) => withoutPlaylistEntry(current, playlist.entryId));
+      await musicLibraryApi.removePlaylistEntry(playlist.playlistId, playlist.entryId);
+      setRemovedEntries((current) => [...current, playlist.entryId]);
       setMessage(`Removed from ${playlist.playlistName}.`);
       requestPlaylistSyncDataRefresh();
       setConfirming(undefined);
@@ -408,12 +400,6 @@ function PlaylistAppearancesSection({ song, library }: { song: MusicLibrarySong;
             <option value="">Choose a playlist…</option>
             {available.map((playlist) => <option key={playlist.id} value={playlist.id}>{playlist.name}</option>)}
           </SelectField>
-          {youtubeIds.length > 1 ? (
-            <SelectField label="YouTube version" value={selectedYouTubeId} onChange={(event) => setSelectedYouTubeId(event.target.value)} containerClassName="min-w-[15rem] flex-1 sm:max-w-sm">
-              <option value="">Choose a version…</option>
-              {youtubeIds.map((id) => <option key={id} value={id}>{id}</option>)}
-            </SelectField>
-          ) : null}
           <ActionButton tone="personal" type="submit" disabled={!selectedPlaylistId || Boolean(busy)} aria-busy={Boolean(busy)} busyLabel="Adding…">Add to playlist</ActionButton>
         </form>
       ) : null}
@@ -507,25 +493,32 @@ function MissingSongPage({ library, detail = 'Cantaro could not find this song i
 export function MusicSongDetailPage({ library, songId }: { library: MusicLibraryResponse; songId: string }) {
   const [canonicalSong, setCanonicalSong] = useState<MusicLibrarySong | undefined>();
   const [canonicalState, setCanonicalState] = useState<'idle' | 'loading' | 'error'>('idle');
-  const librarySong = library.songs.find((candidate) => candidate.id === songId);
+  const librarySong = library.songs.find((candidate) => candidate.id === songId || candidate.id === `track:${songId}`);
+  const isObservation = songId.startsWith('observation:');
 
   useEffect(() => {
-    setCanonicalSong(undefined);
-    if (librarySong?.id.startsWith('observation:')) {
-      setCanonicalState('idle');
-      return;
-    }
-    let active = true;
+    if (isObservation) return;
+    const controller = new AbortController();
     setCanonicalState('loading');
-    void musicLibraryApi.getCanonicalSong(songId)
-      .then((song) => { if (active) { setCanonicalSong(song); setCanonicalState('idle'); } })
-      .catch(() => { if (active) setCanonicalState('error'); });
-    return () => { active = false; };
-  }, [librarySong, songId]);
+    void musicLibraryApi.getCanonicalSong(songId, controller.signal)
+      .then((song) => {
+        if (!controller.signal.aborted) {
+          setCanonicalSong(song);
+          setCanonicalState('idle');
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setCanonicalSong(undefined);
+          setCanonicalState('error');
+        }
+      });
+    return () => { controller.abort(); };
+  }, [isObservation, songId]);
 
   const loadedCanonicalSong = canonicalSong?.id === (songId.startsWith('track:') ? songId : `track:${songId}`) ? canonicalSong : undefined;
   const song = librarySong?.id.startsWith('observation:') ? librarySong : loadedCanonicalSong ?? librarySong;
-  if (!song && canonicalState !== 'error') {
+  if (!song && !isObservation && canonicalState !== 'error') {
     return <MusicPageShell library={library}><div className="mx-auto min-h-[34rem] max-w-6xl animate-pulse bg-surface-subtle" aria-label="Loading song details" aria-busy="true" /></MusicPageShell>;
   }
   if (!song) {
@@ -533,18 +526,19 @@ export function MusicSongDetailPage({ library, songId }: { library: MusicLibrary
   }
 
   const metadata = getSongMetadata(song);
+  const appearances = librarySong?.playlists ?? [];
   return (
     <MusicPageShell library={library}>
       <div className="mx-auto max-w-360">
-        <SongDetailHero song={song} metadata={metadata} />
+        <SongDetailHero song={song} metadata={metadata} appearances={appearances} />
         <div className="px-4 sm:px-7 md:px-9">
           {canonicalState === 'error' && !song.id.startsWith('observation:') ? <p role="status" className="border-b border-warning-border py-4 text-sm text-warning-content">Recording details could not be refreshed. Showing the library snapshot.</p> : null}
           <div className="grid gap-x-12 xl:grid-cols-[minmax(0,1.55fr)_minmax(19rem,0.75fr)]">
-            <main className="min-w-0">
+            <div className="min-w-0">
               <LyricsSection song={song} />
               <PlatformAvailabilitySection song={song} />
-              <PlaylistAppearancesSection song={song} library={library} />
-            </main>
+              <PlaylistAppearancesSection key={song.id} songId={song.id} appearances={appearances} library={library} />
+            </div>
             <aside className="min-w-0">
               <SongCreditsSection song={song} />
               <RelatedSongsSection song={song} loading={!metadata.isObservation && !loadedCanonicalSong && canonicalState !== 'error'} error={!metadata.isObservation && canonicalState === 'error'} />

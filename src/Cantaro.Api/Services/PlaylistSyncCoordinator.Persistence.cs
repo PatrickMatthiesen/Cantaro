@@ -28,8 +28,8 @@ public sealed partial class PlaylistSyncCoordinator
 
     private async Task WithLeaseAsync(int userId, Guid playlistId, Func<Playlist, CancellationToken, Task> operation, CancellationToken ct)
     {
-        var gate = Gates.GetOrAdd(playlistId, _ => new SemaphoreSlim(1, 1));
-        if (!await gate.WaitAsync(0, ct)) throw new PlatformApiException("sync_in_progress", "This playlist is already being synced.", 409);
+        ct.ThrowIfCancellationRequested();
+        if (!ActiveLeases.TryAdd(playlistId, 0)) throw new PlatformApiException("sync_in_progress", "This playlist is already being synced.", 409);
         var leaseId = Guid.NewGuid();
         var acquired = false;
         try
@@ -105,7 +105,7 @@ public sealed partial class PlaylistSyncCoordinator
                     }
                 }
             }
-            finally { gate.Release(); }
+            finally { ActiveLeases.TryRemove(playlistId, out _); }
         }
     }
 
@@ -113,20 +113,109 @@ public sealed partial class PlaylistSyncCoordinator
     {
         var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
             .Where(item => item.PlaylistId == playlistId).OrderBy(item => item.Position).ToListAsync(ct);
-        return await NormalizeIdentitiesAsync(entries.Select(PlaylistSyncItem.From), ct);
+        return await NormalizeIdentitiesAsync(entries.Select(entry => PlaylistSyncItem.From(entry) with { LocalEntryId = entry.Id }), ct);
     }
 
     private Task<List<PlaylistSyncItem>> BindDestinationChoicesAsync(ServicePlaylistMapping link,
         PlatformAccountContext account, List<PlaylistSyncItem> incoming, CancellationToken ct,
-        HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null)
-        => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged);
+        HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null,
+        PlaylistRemoteSnapshot? spotifyAliasRead = null, PlaylistRemoteSnapshot? youtubeRead = null)
+        => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged,
+            spotifyAliasRead: spotifyAliasRead, youtubeRead: youtubeRead);
+
+    private async Task<(List<PlaylistSyncItem> Confirmed, HashSet<PlaylistSyncItem> Comparisons)> ConfirmYouTubeOccurrencesAsync(
+        ServicePlaylistMapping link, IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactOccurrences,
+        List<(PlaylistSyncItem Receipt, bool RemotePresent)> comparisonCandidates,
+        HashSet<Guid> confirmedEntries, CancellationToken ct)
+    {
+        if (exactOccurrences.Count == 0 && comparisonCandidates.Count == 0) return ([], []);
+        var byBinding = previous.ToLookup(item => item.DestinationBinding?.EntryId);
+        var scope = PlaylistDestinationBinding.From(link, new PlaylistEntry());
+        bool IsScoped(PlaylistSyncItem item) => item.DestinationBinding is { } binding
+            && binding.EntryId != Guid.Empty && byBinding[binding.EntryId].Count() == 1
+            && binding == (scope with { EntryId = binding.EntryId, ObservationTrackId = binding.ObservationTrackId });
+
+        var candidates = exactOccurrences.Where(IsScoped).ToList();
+        var comparable = comparisonCandidates.Where(candidate => IsScoped(candidate.Receipt)).ToList();
+        var ids = candidates.Concat(comparable.Select(candidate => candidate.Receipt))
+            .Select(item => item.DestinationBinding!.EntryId).Distinct().ToArray();
+        if (ids.Length == 0) return ([], []);
+        var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
+            .Where(item => item.PlaylistId == link.PlaylistId && item.OwnerUserId == link.UserId && ids.Contains(item.Id))
+            .ToDictionaryAsync(item => item.Id, ct);
+        var confirmed = new List<PlaylistSyncItem>();
+        foreach (var item in candidates)
+        {
+            if (!entries.TryGetValue(item.DestinationBinding!.EntryId, out var entry) || !MatchesEntry(item, entry)) continue;
+            if (item.TrackId is null && (item.ObservationId is null
+                || entry.TrackObservation is not { TrackId: null, SourceType: "youtube", MatchStatus: TrackMatchingStatuses.Pending } source
+                || source.ExternalId != item.ExternalId))
+                continue;
+            confirmedEntries.Add(entry.Id);
+            confirmed.Add(item);
+        }
+
+        var comparisons = new HashSet<PlaylistSyncItem>();
+        var missing = new List<PlaylistSyncItem>();
+        foreach (var (item, remotePresent) in comparable)
+        {
+            if (item.TrackId is null) continue;
+            if (!entries.TryGetValue(item.DestinationBinding!.EntryId, out var entry))
+                missing.Add(item);
+            else if (!remotePresent && MatchesEntry(item, entry))
+                comparisons.Add(item);
+        }
+        if (missing.Count > 0)
+        {
+            // A row outside this playlist or owner is not a local deletion.
+            var missingIds = missing.Select(item => item.DestinationBinding!.EntryId).ToArray();
+            var wrongScopeIds = await db.PlaylistEntries.Where(item => missingIds.Contains(item.Id))
+                .Select(item => item.Id).ToHashSetAsync(ct);
+            missing.RemoveAll(item => wrongScopeIds.Contains(item.DestinationBinding!.EntryId));
+        }
+        if (missing.Count > 0)
+        {
+            // A deleted entry can identify a previous occurrence for the merge.
+            // Check that the recording and any source evidence still agree.
+            var trackIds = missing.Select(item => item.TrackId!.Value).Distinct().ToArray();
+            var tracks = await db.Tracks.Where(item => trackIds.Contains(item.Id)).Select(item => item.Id).ToHashSetAsync(ct);
+            var observationIds = missing.Select(item => item.ObservationId).OfType<Guid>().Distinct().ToArray();
+            var observations = observationIds.Length == 0 ? [] : await db.TrackObservations.AsNoTracking()
+                .Where(item => item.OwnerUserId == link.UserId && observationIds.Contains(item.Id)
+                    && item.MatchStatus != TrackMatchingStatuses.NotMusic).ToDictionaryAsync(item => item.Id, ct);
+            foreach (var item in missing)
+                if (tracks.Contains(item.TrackId!.Value)
+                    && (item.ObservationId is { } id
+                        ? observations.TryGetValue(id, out var observation)
+                            && observation.TrackId == item.DestinationBinding!.ObservationTrackId
+                        : item.DestinationBinding!.ObservationTrackId is null))
+                    comparisons.Add(item);
+        }
+
+        if (comparisons.Count > 0)
+        {
+            // Keep ordinal matching for uncertain siblings. An unverified
+            // prior copy could otherwise consume the new slot's canonical key.
+            var keyed = confirmed.ToHashSet();
+            keyed.UnionWith(comparisons);
+            var uncertain = previous.Where(item => !keyed.Contains(item)).Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
+            comparisons.RemoveWhere(item => uncertain.Contains(item.Identity));
+        }
+        return (confirmed, comparisons);
+
+        bool MatchesEntry(PlaylistSyncItem item, PlaylistEntry entry)
+            => entry.TrackId == item.TrackId && entry.TrackObservationId == item.ObservationId
+                && item.DestinationBinding == PlaylistDestinationBinding.From(link, entry)
+                && (item.ObservationId is null || entry.TrackObservation?.OwnerUserId == link.UserId);
+    }
 
     private async Task<List<PlaylistSyncItem>> NormalizeIdentitiesAsync(IEnumerable<PlaylistSyncItem> source, CancellationToken ct)
     {
         var items = source.ToList();
         var ids = items.Where(item => item.ObservationId.HasValue).Select(item => item.ObservationId!.Value).Distinct().ToList();
+        if (ids.Count == 0) return items;
         var observations = await db.TrackObservations.AsNoTracking().Where(item => ids.Contains(item.Id))
-            .Select(item => new { item.Id, item.TrackId, item.SourceType, item.ExternalId }).ToDictionaryAsync(item => item.Id, ct);
+            .Select(item => new { item.Id, item.SourceType, item.ExternalId }).ToDictionaryAsync(item => item.Id, ct);
         return items.Select(item => item.DestinationBinding is null && item.ReadScope is null
             && item.ObservationId is { } id && observations.TryGetValue(id, out var observation)
             ? item with { ExternalId = observation.ExternalId, Service = observation.SourceType }
@@ -137,28 +226,54 @@ public sealed partial class PlaylistSyncCoordinator
         IReadOnlySet<Guid>? confirmedEntries = null)
     {
         var normalized = PlaylistSyncMerge.Normalize(target, playlist.AllowDuplicateTracks);
-        var previous = await ReadItemsAsync(playlist.Id, ct);
-        var entries = await db.PlaylistEntries.Where(item => item.PlaylistId == playlist.Id).OrderBy(item => item.Position).ToListAsync(ct);
-        var available = entries.Select((entry, index) => (Entry: entry, Item: previous[index])).ToList();
+        var entries = await db.PlaylistEntries.Include(item => item.TrackObservation)
+            .Where(item => item.PlaylistId == playlist.Id).OrderBy(item => item.Position).ToListAsync(ct);
+        var existing = entries.Select(entry => (Entry: entry, Item: PlaylistSyncItem.From(entry))).ToArray();
+        var byIdentity = existing.GroupBy(candidate => candidate.Item.Identity)
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
+        var byObservation = existing.Where(candidate => candidate.Entry.TrackObservationId is not null)
+            .GroupBy(candidate => (candidate.Item.Identity, candidate.Entry.TrackObservationId!.Value))
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
+        var bySource = existing.Where(candidate => candidate.Item.ExternalId is not null)
+            .GroupBy(candidate => (candidate.Item.Identity, candidate.Item.Service, candidate.Item.ExternalId!))
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
+        var consumed = new HashSet<Guid>();
         var retained = new PlaylistEntry?[normalized.Count];
+        if (normalized.Any(item => item.PreserveLocalEntry))
+        {
+            // Reserve the validated row before an earlier canonical sibling can consume it.
+            var byId = entries.ToDictionary(entry => entry.Id);
+            for (var index = 0; index < normalized.Count; index++)
+            {
+                var item = normalized[index];
+                if (item.PreserveLocalEntry && item.LocalEntryId is { } id && confirmedEntries?.Contains(id) == true
+                    && byId.TryGetValue(id, out var entry) && entry.OwnerUserId == playlist.UserId && entry.TrackId == item.TrackId
+                    && entry.TrackObservationId == item.ObservationId && consumed.Add(id))
+                    retained[index] = entry;
+            }
+        }
         for (var index = 0; index < normalized.Count; index++)
         {
+            if (retained[index] is not null) continue;
             var item = normalized[index];
-            var match = item.ObservationId is { } observationId
-                ? available.FindIndex(candidate => candidate.Item.Identity == item.Identity
-                    && candidate.Entry.TrackObservationId == observationId)
-                : -1;
-            if (match < 0 && item.ExternalId is not null)
-                match = available.FindIndex(candidate => candidate.Item.Identity == item.Identity
-                    && candidate.Item.Service == item.Service && candidate.Item.ExternalId == item.ExternalId);
-            if (match < 0)
-                match = available.FindIndex(candidate => candidate.Item.Identity == item.Identity);
-            if (match < 0) continue;
-            retained[index] = available[match].Entry;
-            available.RemoveAt(match);
+            var match = (item.ObservationId is { } observationId
+                    ? Consume(byObservation.GetValueOrDefault((item.Identity, observationId))) : null)
+                ?? (item.ExternalId is { } externalId
+                    ? Consume(bySource.GetValueOrDefault((item.Identity, item.Service, externalId))) : null)
+                ?? Consume(byIdentity.GetValueOrDefault(item.Identity));
+            retained[index] = match;
         }
 
-        var changed = available.Count > 0 || retained.Any(entry => entry is null);
+        PlaylistEntry? Consume(Queue<PlaylistEntry>? candidates)
+        {
+            if (candidates is null) return null;
+            while (candidates.TryDequeue(out var candidate))
+                if (consumed.Add(candidate.Id)) return candidate;
+            return null;
+        }
+
+        var available = entries.Where(entry => !consumed.Contains(entry.Id)).ToArray();
+        var changed = available.Length > 0 || retained.Any(entry => entry is null);
         var positionsChanged = false;
         for (var index = 0; index < normalized.Count; index++)
         {
@@ -175,7 +290,7 @@ public sealed partial class PlaylistSyncCoordinator
         }
         if (!changed) return;
 
-        db.PlaylistEntries.RemoveRange(available.Select(candidate => candidate.Entry));
+        db.PlaylistEntries.RemoveRange(available);
         // PostgreSQL checks the unique (PlaylistId, Position) index for each row update.
         // Move survivors above both the old and final ranges before assigning final positions.
         if (positionsChanged)
@@ -185,7 +300,7 @@ public sealed partial class PlaylistSyncCoordinator
                 if (entry is not null) entry.Position = checked(temporaryPosition++);
             await db.SaveChangesAsync(ct);
         }
-        else if (available.Count > 0)
+        else if (available.Length > 0)
             await db.SaveChangesAsync(ct);
 
         for (var index = 0; index < normalized.Count; index++)
@@ -214,6 +329,11 @@ public sealed partial class PlaylistSyncCoordinator
 
     private void RecordFailure(ServicePlaylistMapping link, Exception exception)
     {
+        if (exception is Spotify.SpotifyCatalogContinuationRequired continuation && continuation.MappingId == link.Id)
+        {
+            ScheduleSpotifyCatalogContinuation(link);
+            return;
+        }
         if (exception is PlatformReconnectRequiredException)
         {
             link.LastSyncStatus = "reconnect_required";
@@ -254,4 +374,12 @@ public sealed partial class PlaylistSyncCoordinator
     private static bool IsSpotifyQuotaExceeded(PlatformApiException exception)
         => exception.Code == "spotify_quota_exceeded"
             || exception.InnerException is PlatformApiException { Code: "spotify_quota_exceeded" };
+
+    private void ScheduleSpotifyCatalogContinuation(ServicePlaylistMapping link)
+    {
+        link.LastSyncStatus = "pending";
+        link.LastError = null;
+        link.NextAttemptAt = clock.GetUtcNow() + Spotify.SpotifyPlaylistCatalogRefresh.ContinuationDelay;
+        link.AttemptCount = 0;
+    }
 }

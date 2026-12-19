@@ -8,7 +8,7 @@ import {
 } from './media-providers/ProviderPanelSections';
 import { useProviderPanelState } from './media-providers/useProviderPanelState';
 
-export interface ProviderPanelProps {
+interface ProviderPanelProps {
     providerId: string;
     name: string;
     icon: ReactNode;

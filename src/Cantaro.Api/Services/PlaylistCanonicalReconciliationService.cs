@@ -47,10 +47,13 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
         Guid? trackId,
         CancellationToken cancellationToken)
     {
-        var observation = await _dbContext.TrackObservations.AsNoTracking().Include(o => o.ProviderCatalogItem)
-            .SingleOrDefaultAsync(o => o.Id == observationId, cancellationToken);
-        if (ObservationInput.Read(observation, observation?.OwnerUserId, DateTimeOffset.UtcNow) is null) return;
-        var ownerId = observation!.OwnerUserId;
+        var observation = _dbContext.TrackObservations.Local.FirstOrDefault(o => o.Id == observationId)
+            ?? await _dbContext.TrackObservations.AsNoTracking().Include(o => o.ProviderCatalogItem)
+                .SingleOrDefaultAsync(o => o.Id == observationId, cancellationToken);
+        if (observation is null || observation.OwnerUserId <= 0
+            || (trackId is not null && ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow) is null))
+            return;
+        var ownerId = observation.OwnerUserId;
         var entries = await _dbContext.PlaylistEntries.Include(entry => entry.TrackObservation)
             .ThenInclude(o => o!.ProviderCatalogItem)
             .Include(entry => entry.Track).ThenInclude(track => track!.ProviderItems)
@@ -74,10 +77,15 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
 
         if (trackId == null)
         {
-            foreach (var entry in entries)
+            var affected = entries.Where(entry => entry.TrackId is not null).ToArray();
+            var affectedPlaylists = affected.Select(entry => entry.PlaylistId).Distinct().ToArray();
+            foreach (var entry in affected)
             {
                 entry.TrackId = null;
             }
+            foreach (var playlist in await _dbContext.Playlists
+                .Where(item => affectedPlaylists.Contains(item.Id)).ToListAsync(cancellationToken))
+                RecordIdentityChange(playlist);
 
             return;
         }
@@ -97,8 +105,7 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
         {
             var observationEntries = entries.Where(entry => entry.PlaylistId == playlistId);
             var playlist = await _dbContext.Playlists.SingleAsync(item => item.Id == playlistId, cancellationToken);
-            playlist.SyncRevision++;
-            if (playlist.SyncEnabled) playlist.NextSyncAt ??= DateTimeOffset.UtcNow.AddDays(1);
+            RecordIdentityChange(playlist);
             if (playlist.AllowDuplicateTracks)
             {
                 foreach (var entry in observationEntries) entry.TrackId = trackId;
@@ -115,5 +122,74 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
 
             _dbContext.PlaylistEntries.RemoveRange(candidates.Where(entry => entry.Id != retainedEntry.Id));
         }
+    }
+
+    internal async Task ReconcileObservationsAsync(int ownerId, IReadOnlyDictionary<Guid, Guid?> changes,
+        CancellationToken ct)
+    {
+        if (changes.Count == 0) return;
+        var ids = changes.Keys.ToArray();
+        var playlistIds = await _dbContext.PlaylistEntries.Where(entry => entry.Playlist!.UserId == ownerId
+                && entry.TrackObservationId != null && ids.Contains(entry.TrackObservationId.Value))
+            .Select(entry => entry.PlaylistId).Distinct().ToArrayAsync(ct);
+        if (playlistIds.Length == 0) return;
+
+        var playlists = await _dbContext.Playlists.Where(item => playlistIds.Contains(item.Id) && item.UserId == ownerId)
+            .ToDictionaryAsync(item => item.Id, ct);
+        var links = await _dbContext.ServicePlaylistMappings.AsNoTracking()
+            .Where(item => item.UserId == ownerId && playlistIds.Contains(item.PlaylistId)).ToListAsync(ct);
+        var manualChoices = links.ToLookup(link => link.PlaylistId, link =>
+            (Link: link, Progress: PlaylistMatchingProgress.Read(link.MatchingProgressJson)));
+        var entries = await _dbContext.PlaylistEntries
+            .Where(entry => entry.OwnerUserId == ownerId && playlistIds.Contains(entry.PlaylistId)).ToListAsync(ct);
+        var eligible = entries.Where(entry => !manualChoices[entry.PlaylistId].Any(choice =>
+            choice.Progress.TryGetValue(entry.Id, out var saved)
+            && saved.ManualConfirmation && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
+            && saved.Scope == PlaylistMatchingProgress.ScopeFor(choice.Link, entry))).ToArray();
+        var byObservation = eligible.ToLookup(entry => entry.TrackObservationId);
+        var byRecording = eligible.Where(entry => entry.TrackId is not null)
+            .GroupBy(entry => (entry.PlaylistId, entry.TrackId!.Value))
+            .ToDictionary(group => group.Key, group => group.ToHashSet());
+        var removed = new HashSet<Guid>();
+
+        foreach (var (id, trackId) in changes)
+        {
+            foreach (var group in byObservation[id].Where(entry => !removed.Contains(entry.Id)).GroupBy(entry => entry.PlaylistId))
+            {
+                var playlist = playlists[group.Key];
+                var candidates = group.ToHashSet();
+                if (trackId is not null && !playlist.AllowDuplicateTracks
+                    && byRecording.TryGetValue((playlist.Id, trackId.Value), out var canonical))
+                    candidates.UnionWith(canonical);
+                if (trackId is null && candidates.All(entry => entry.TrackId is null)) continue;
+                RecordIdentityChange(playlist);
+                var retained = trackId is null || playlist.AllowDuplicateTracks ? candidates :
+                    candidates.OrderBy(entry => entry.Position).ThenBy(entry => entry.Id).Take(1).ToHashSet();
+                foreach (var entry in candidates)
+                {
+                    if (entry.TrackId is { } oldId)
+                        byRecording[(playlist.Id, oldId)].Remove(entry);
+                    if (!retained.Contains(entry))
+                    {
+                        removed.Add(entry.Id);
+                        _dbContext.PlaylistEntries.Remove(entry);
+                        continue;
+                    }
+                    entry.TrackId = trackId;
+                    if (trackId is { } newId)
+                    {
+                        if (!byRecording.TryGetValue((playlist.Id, newId), out var sameRecording))
+                            byRecording.Add((playlist.Id, newId), sameRecording = []);
+                        sameRecording.Add(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void RecordIdentityChange(Playlist playlist)
+    {
+        playlist.SyncRevision++;
+        if (playlist.SyncEnabled) playlist.NextSyncAt ??= DateTimeOffset.UtcNow.AddDays(1);
     }
 }

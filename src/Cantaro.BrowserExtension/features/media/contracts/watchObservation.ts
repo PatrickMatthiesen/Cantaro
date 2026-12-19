@@ -24,7 +24,7 @@ export interface WatchProgressObservation {
   extensionVersion: string;
 }
 
-export interface WatchCandidate {
+interface WatchCandidate {
   candidateId: string;
   candidateSource: string;
   mediaTitleId: string;
@@ -36,7 +36,7 @@ export interface WatchCandidate {
   explanation?: string;
 }
 
-export interface WatchProviderChoice {
+interface WatchProviderChoice {
   providerId: string;
   providerMediaId: string;
   title: string;

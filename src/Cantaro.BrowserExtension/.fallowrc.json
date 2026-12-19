@@ -6,10 +6,8 @@
     ],
     "entry": [
         "entrypoints/background.ts",
-        "entrypoints/crunchyroll-series.content/index.ts",
-        "entrypoints/crunchyroll-watch.content/index.tsx",
-        "entrypoints/spotify.content/index.ts",
-        "entrypoints/youtube-music.content/index.ts",
+        "entrypoints/crunchyroll.content/index.ts",
+        "entrypoints/youtube-lyrics.content/index.ts",
         "entrypoints/popup/index.html",
         "entrypoints/popup/main.tsx"
     ],

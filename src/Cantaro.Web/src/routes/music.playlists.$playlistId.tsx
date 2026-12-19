@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { MusicPlaylistPage } from '../pages/MusicPage';
+import { MusicLibraryPanel } from '../music/MusicLibraryPanel';
+import { MusicPlaylistDetailPage } from '../music/MusicPlaylistDetailPage';
 
 export const Route = createFileRoute('/music/playlists/$playlistId')({
   component: RouteComponent,
@@ -7,5 +8,9 @@ export const Route = createFileRoute('/music/playlists/$playlistId')({
 
 function RouteComponent() {
   const { playlistId } = Route.useParams();
-  return <MusicPlaylistPage playlistId={playlistId} />;
+  return (
+    <MusicLibraryPanel>
+      {(library) => <MusicPlaylistDetailPage key={playlistId} library={library} playlistId={playlistId} />}
+    </MusicLibraryPanel>
+  );
 }

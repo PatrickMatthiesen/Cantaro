@@ -335,16 +335,10 @@ public class MediaCatalogObservationsController(
             Error = error
         };
 
-    private async Task<int> GetCurrentUserIdAsync()
-    {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
-        {
-            throw new UnauthorizedAccessException("User not authenticated.");
-        }
-
-        return user.Id;
-    }
+    private Task<int> GetCurrentUserIdAsync() => Task.FromResult(
+        int.TryParse(_userManager.GetUserId(User), out var userId)
+            ? userId
+            : throw new UnauthorizedAccessException("User not authenticated."));
 
     private static string? TrimToNull(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();

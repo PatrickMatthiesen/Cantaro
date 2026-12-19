@@ -6,6 +6,7 @@ namespace Cantaro.Api.Services;
 public sealed class MusicSyncJobWorker(
     IServiceScopeFactory serviceScopeFactory,
     IOptions<MusicSyncJobWorkerOptions> options,
+    IConfiguration configuration,
     ILogger<MusicSyncJobWorker> logger) : BackgroundService
 {
     private readonly IServiceScopeFactory _serviceScopeFactory = serviceScopeFactory;
@@ -18,9 +19,12 @@ public sealed class MusicSyncJobWorker(
         {
             try
             {
-                using var scope = _serviceScopeFactory.CreateScope();
-                var processor = scope.ServiceProvider.GetRequiredService<MusicSyncJobProcessor>();
-                if (await processor.ProcessNextAsync(stoppingToken)) continue;
+                if (configuration.GetValue("MusicPlaylistSync:Enabled", true))
+                {
+                    using var scope = _serviceScopeFactory.CreateScope();
+                    var processor = scope.ServiceProvider.GetRequiredService<MusicSyncJobProcessor>();
+                    if (await processor.ProcessNextAsync(stoppingToken)) continue;
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

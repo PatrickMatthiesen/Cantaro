@@ -5,7 +5,7 @@ import {
   type StreamingServiceId,
 } from '@cantaro/client-shared/media';
 
-export interface WatchProviderOption {
+interface WatchProviderOption {
   id: StreamingServiceId;
   name: string;
 }

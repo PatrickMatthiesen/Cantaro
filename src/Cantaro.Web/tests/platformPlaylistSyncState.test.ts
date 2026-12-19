@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
+import type { PlaylistSyncDetails, PlaylistSyncLink } from '../../Cantaro.ClientShared/src/music/services/playlistSyncApi';
 import type { MusicSyncJobResponse, PlaylistSyncInfo, SyncStatusResponse } from '../../Cantaro.ClientShared/src/music/services/syncApi';
 import { importBlockReason, isPlaylistBusy, jobFailureMessage, pendingPlaylistIds, syncMappings } from '../src/music/platformPlaylistSyncState';
+import { hasCompletedPlaylistLinkSync } from '../src/music/playlistSyncProgress';
 
 function mapping(service: string, servicePlaylistId: string, syncMode: string): PlaylistSyncInfo {
   return {
@@ -61,5 +63,32 @@ describe('platform playlist sync state', () => {
     failed.failureCount = 0;
     expect(jobFailureMessage(failed, 'playlist')).toBe('Track has no match.');
     expect(jobFailureMessage(job('completed'), 'playlist')).toBeNull();
+  });
+});
+
+describe('playlist link sync completion', () => {
+  function details(links: Array<Pick<PlaylistSyncLink, 'mappingId' | 'state' | 'lastSyncStatus' | 'lastSyncedAt'>>): PlaylistSyncDetails {
+    return { playlistId: 'joined', links } as PlaylistSyncDetails;
+  }
+
+  test('detects a single completion while another link is still waiting', () => {
+    const first = { mappingId: 'first', state: 'active', lastSyncStatus: 'running', lastSyncedAt: null };
+    const second = { mappingId: 'second', state: 'active', lastSyncStatus: 'rate_limited', lastSyncedAt: null };
+    const finished = { ...first, lastSyncStatus: 'partial' };
+    const afterFirst = details([second, finished]);
+
+    expect(hasCompletedPlaylistLinkSync(details([first, second]), afterFirst)).toBe(true);
+    expect(hasCompletedPlaylistLinkSync(afterFirst, details([finished, second]))).toBe(false);
+    expect(hasCompletedPlaylistLinkSync(afterFirst, details([finished, { ...second, lastSyncStatus: 'success' }]))).toBe(true);
+  });
+
+  test('detects a completed sync that started and finished between polls', () => {
+    const first = { mappingId: 'first', state: 'active', lastSyncStatus: 'success', lastSyncedAt: '2026-12-12T10:00:00Z' };
+    const second = { mappingId: 'second', state: 'active', lastSyncStatus: 'pending', lastSyncedAt: null };
+    const after = details([{ ...first, lastSyncedAt: '2026-12-12T10:00:03Z' }, second]);
+
+    expect(hasCompletedPlaylistLinkSync(details([first, second]), after)).toBe(true);
+    expect(hasCompletedPlaylistLinkSync(null, after)).toBe(false);
+    expect(hasCompletedPlaylistLinkSync({ ...after, playlistId: 'another' }, after)).toBe(false);
   });
 });

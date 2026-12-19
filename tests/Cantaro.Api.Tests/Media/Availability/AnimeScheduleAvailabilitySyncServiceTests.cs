@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Text;
 using Cantaro.Api.Configuration;
@@ -6,6 +7,7 @@ using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -125,6 +127,90 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
         Assert.Contains("week=", handler.Requests[^1]);
     }
 
+    [PostgresFact]
+    public async Task SyncUserLibraryAsync_CapsMissingHistoryAndFillsGapsFromExistingCounts()
+    {
+        await using var schema = await PostgresTestSchema.CreateAsync();
+        var db = schema.Db;
+        var (user, title) = await SeedLibraryAsync(db, 12);
+        db.MediaEpisodes.Add(new MediaEpisode
+        {
+            Id = Guid.NewGuid(), MediaTitleId = title.Id, EpisodeNumber = 3,
+            AvailableSubtitleLanguageCodes = ["EN"], AvailableAudioLanguageCodes = ["ja"]
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var handler = new StubAnimeScheduleHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/anime", StringComparison.Ordinal)
+                ? AnimePageJson("Ongoing", 12, hasSub: true, hasDub: true)
+                : "[]");
+
+        var changed = await CreateService(db, handler).SyncUserLibraryAsync(user.Id, CancellationToken.None);
+
+        Assert.Equal(2, changed);
+        Assert.Equal(27, handler.Requests.Count(request => request.Contains("/timetables/")));
+        Assert.Equal([1, 2], db.ChangeTracker.Entries<MediaEpisode>()
+            .Select(entry => entry.Entity.EpisodeNumber).Order().ToArray());
+        var latest = await db.MediaEpisodes.AsNoTracking().SingleAsync(episode => episode.EpisodeNumber == 3);
+        Assert.Equal(["EN"], latest.AvailableSubtitleLanguageCodes);
+        Assert.Equal(["ja"], latest.AvailableAudioLanguageCodes);
+    }
+
+    [Fact]
+    public async Task SyncUserLibraryAsync_SkipsWriteTransactionWhenAvailabilityAlreadyCurrent()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var transactions = new TransactionCounterInterceptor();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite(connection)
+            .AddInterceptors(transactions)
+            .Options;
+        await using var db = new ApplicationDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var (user, _) = await SeedLibraryAsync(db, 4);
+        var handler = new StubAnimeScheduleHandler(_ =>
+            AnimePageJson("Finished", 4, hasSub: true, hasDub: true));
+        var service = CreateService(db, handler);
+
+        var firstChanged = await service.SyncUserLibraryAsync(user.Id, CancellationToken.None);
+        Assert.Equal(8, firstChanged);
+        var transactionsAfterFirst = transactions.StartedCount;
+
+        var secondChanged = await service.SyncUserLibraryAsync(user.Id, CancellationToken.None);
+
+        Assert.Equal(0, secondChanged);
+        Assert.Equal(transactionsAfterFirst, transactions.StartedCount);
+    }
+
+    [Fact]
+    public async Task SyncUserLibraryAsync_FillsGapsWhenEarlierEpisodeMissingEnglishTrack()
+    {
+        var (db, connection, user, title) = await CreateLibraryAsync(3);
+        await using var _ = connection;
+        await using var __ = db;
+        db.MediaEpisodes.Add(new MediaEpisode
+        {
+            Id = Guid.NewGuid(),
+            MediaTitleId = title.Id,
+            EpisodeNumber = 3,
+            AvailableSubtitleLanguageCodes = ["en"],
+            AvailableAudioLanguageCodes = ["en"]
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var handler = new StubAnimeScheduleHandler(_ =>
+            AnimePageJson("Finished", 3, hasSub: true, hasDub: true));
+
+        var changed = await CreateService(db, handler).SyncUserLibraryAsync(user.Id, CancellationToken.None);
+
+        Assert.Equal(4, changed);
+        var episodes = await db.MediaEpisodes.AsNoTracking().OrderBy(episode => episode.EpisodeNumber).ToListAsync();
+        Assert.Equal([1, 2, 3], episodes.Select(episode => episode.EpisodeNumber).ToArray());
+        Assert.All(episodes, episode => Assert.Contains("en", episode.AvailableSubtitleLanguageCodes));
+        Assert.All(episodes, episode => Assert.Contains("en", episode.AvailableAudioLanguageCodes));
+    }
+
     private static AnimeScheduleAvailabilitySyncService CreateService(
         ApplicationDbContext db,
         StubAnimeScheduleHandler handler)
@@ -148,7 +234,12 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
             .Options;
         var db = new ApplicationDbContext(options);
         await db.Database.EnsureCreatedAsync();
+        var (user, title) = await SeedLibraryAsync(db, episodeCount);
+        return (db, connection, user, title);
+    }
 
+    private static async Task<(User User, MediaTitle Title)> SeedLibraryAsync(ApplicationDbContext db, int episodeCount)
+    {
         var now = DateTimeOffset.UtcNow;
         var user = TestUserFactory.Create(900, "availability@example.com");
         var title = new MediaTitle
@@ -177,7 +268,7 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
             CreatedAt = now, UpdatedAt = now
         });
         await db.SaveChangesAsync();
-        return (db, connection, user, title);
+        return (user, title);
     }
 
     private static string AnimePageJson(
@@ -221,6 +312,30 @@ public sealed class AnimeScheduleAvailabilitySyncServiceTests
             {
                 Content = new StringContent(responseFactory(request), Encoding.UTF8, "application/json")
             });
+        }
+    }
+
+    private sealed class TransactionCounterInterceptor : DbTransactionInterceptor
+    {
+        public int StartedCount { get; private set; }
+
+        public override DbTransaction TransactionStarted(
+            DbConnection connection,
+            TransactionEndEventData eventData,
+            DbTransaction result)
+        {
+            StartedCount++;
+            return base.TransactionStarted(connection, eventData, result);
+        }
+
+        public override ValueTask<DbTransaction> TransactionStartedAsync(
+            DbConnection connection,
+            TransactionEndEventData eventData,
+            DbTransaction result,
+            CancellationToken cancellationToken = default)
+        {
+            StartedCount++;
+            return base.TransactionStartedAsync(connection, eventData, result, cancellationToken);
         }
     }
 }

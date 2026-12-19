@@ -83,15 +83,29 @@ function MusicSidebar({ library }: { library?: MusicLibraryResponse }) {
   );
 }
 
+function LibraryRefreshError({ error, reload }: { error: string; reload: () => Promise<void> }) {
+  return (
+    <section className="mb-5 border-y border-danger-border bg-danger-surface p-4 text-sm text-danger-content" role="alert">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span>{error}</span>
+        <button type="button" className="font-semibold underline" onClick={() => void reload()}>
+          Retry
+        </button>
+      </div>
+    </section>
+  );
+}
+
 export function MusicPageShell(props: {
   children: ReactNode;
   library?: MusicLibraryResponse;
 }) {
-  const { library: sharedLibrary } = useMusicLibraryContext();
+  const { library: sharedLibrary, error: libraryError, reload } = useMusicLibraryContext();
   const sidebarLibrary = props.library ?? sharedLibrary ?? undefined;
 
   return (
     <PageShell sidebar={<MusicSidebar library={sidebarLibrary} />}>
+      {sidebarLibrary && libraryError ? <LibraryRefreshError error={libraryError} reload={reload} /> : null}
       {props.children}
     </PageShell>
   );

@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { platformCatalog, type PlatformId } from '@cantaro/client-shared/music';
-import { MusicPlatformSyncSetupPage } from '../pages/MusicPage';
+import { MusicPlaylistSyncSetupPage } from '../music/MusicPlaylistSyncSetupPage';
 
 export const Route = createFileRoute('/music/platforms/sync')({
   validateSearch: (search: Record<string, unknown>): { source?: PlatformId } => {
@@ -12,5 +12,5 @@ export const Route = createFileRoute('/music/platforms/sync')({
 
 function RouteComponent() {
   const { source } = Route.useSearch();
-  return <MusicPlatformSyncSetupPage initialSourcePlatformId={source} />;
+  return <MusicPlaylistSyncSetupPage initialSourcePlatformId={source} />;
 }

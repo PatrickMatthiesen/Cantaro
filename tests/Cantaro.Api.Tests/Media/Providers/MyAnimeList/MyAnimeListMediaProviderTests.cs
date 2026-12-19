@@ -498,20 +498,17 @@ public sealed class MyAnimeListMediaProviderTests
     private sealed class ProviderFixture : IAsyncDisposable
     {
         private readonly SqliteConnection _connection;
-        private readonly string _dataProtectionDirectory;
 
         private ProviderFixture(
             SqliteConnection connection,
             ApplicationDbContext db,
             MyAnimeListMediaProvider provider,
-            RoutingHandler handler,
-            string dataProtectionDirectory)
+            RoutingHandler handler)
         {
             _connection = connection;
             Db = db;
             Provider = provider;
             Handler = handler;
-            _dataProtectionDirectory = dataProtectionDirectory;
         }
 
         public ApplicationDbContext Db { get; }
@@ -527,9 +524,7 @@ public sealed class MyAnimeListMediaProviderTests
             var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options;
             var db = new ApplicationDbContext(options);
             await db.Database.EnsureCreatedAsync();
-            var dataProtectionDirectory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
-            var dataProtection = DataProtectionProvider.Create(new DirectoryInfo(dataProtectionDirectory));
-            var encryption = new TokenEncryptionService(dataProtection);
+            var encryption = new TokenEncryptionService(new EphemeralDataProtectionProvider());
             if (connectedUserId is { } userId)
             {
                 var now = DateTime.UtcNow;
@@ -565,17 +560,13 @@ public sealed class MyAnimeListMediaProviderTests
                 encryption,
                 new MyAnimeListTokenRefreshGate(),
                 NullLogger<MyAnimeListMediaProvider>.Instance);
-            return new ProviderFixture(connection, db, provider, handler, dataProtectionDirectory);
+            return new ProviderFixture(connection, db, provider, handler);
         }
 
         public async ValueTask DisposeAsync()
         {
             await Db.DisposeAsync();
             await _connection.DisposeAsync();
-            if (Directory.Exists(_dataProtectionDirectory))
-            {
-                Directory.Delete(_dataProtectionDirectory, recursive: true);
-            }
         }
     }
 

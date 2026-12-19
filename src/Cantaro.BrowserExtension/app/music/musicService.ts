@@ -15,9 +15,8 @@ export async function addSongToPlaylist(trackId: string, playlistId: string) {
   });
 }
 
-export async function removeSongFromPlaylist(trackId: string, playlistId: string, entryId?: string) {
-  const query = entryId ? `?entryId=${encodeURIComponent(entryId)}` : '';
-  await cantaroApiClient.request(`/api/music/library/playlists/${encodeURIComponent(playlistId)}/songs/${encodeURIComponent(trackId)}${query}`, {
+export async function removePlaylistEntry(playlistId: string, entryId: string) {
+  await cantaroApiClient.request(`/api/music/library/playlists/${encodeURIComponent(playlistId)}/entries/${encodeURIComponent(entryId)}`, {
     method: 'DELETE',
   });
 }

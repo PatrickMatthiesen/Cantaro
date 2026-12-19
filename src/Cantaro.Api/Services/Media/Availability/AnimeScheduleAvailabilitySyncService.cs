@@ -11,6 +11,7 @@ public sealed class AnimeScheduleAvailabilitySyncService(
     ILogger<AnimeScheduleAvailabilitySyncService> logger)
 {
     private const int AnimeSchedulePageSize = 18;
+    private const int TimetableLookbackWeeks = 26;
     private const string EnglishLanguageCode = "en";
     private static readonly SemaphoreSlim SyncGate = new(1, 1);
     private readonly ApplicationDbContext _dbContext = dbContext;
@@ -78,10 +79,6 @@ public sealed class AnimeScheduleAvailabilitySyncService(
             .Where(title => titleIds.Contains(title.Id))
             .Select(title => new { title.Id, title.EpisodeCount })
             .ToDictionaryAsync(title => title.Id, title => title.EpisodeCount, cancellationToken);
-        var episodes = await _dbContext.MediaEpisodes
-            .Where(episode => titleIds.Contains(episode.MediaTitleId))
-            .ToListAsync(cancellationToken);
-
         var schedulesByRoute = await LoadSchedulesAsync(
             linkedTitles,
             knownEpisodeCounts,
@@ -92,7 +89,9 @@ public sealed class AnimeScheduleAvailabilitySyncService(
         }
 
         var now = DateTimeOffset.UtcNow;
-        var releasedCounts = ReadExistingTrackCounts(episodes);
+        var scheduledTitleIds = schedulesByRoute.Values.Select(schedule => schedule.MediaTitleId).Distinct().ToArray();
+        var existingCoverage = await ReadExistingTrackCoverageAsync(scheduledTitleIds, cancellationToken);
+        var releasedCounts = existingCoverage.ToDictionary(entry => entry.Key, entry => entry.Value.MaxEpisode);
         ApplyFinishedTitleCounts(schedulesByRoute.Values, releasedCounts);
 
         if (schedulesByRoute.Values.Any(schedule => !IsFinished(schedule.Anime)))
@@ -107,11 +106,24 @@ public sealed class AnimeScheduleAvailabilitySyncService(
                 cancellationToken);
         }
 
-        var changed = ApplyReleasedCounts(releasedCounts, schedulesByRoute, episodes, now);
-        if (changed > 0)
-        {
-            await _dbContext.SaveChangesAsync(cancellationToken);
-        }
+        var dirtyReleasedCounts = releasedCounts
+            .Where(entry => !existingCoverage.TryGetValue(entry.Key, out var coverage)
+                || entry.Value > coverage.MaxEpisode
+                || coverage.Count < entry.Value)
+            .ToDictionary(entry => entry.Key, entry => entry.Value);
+
+        var changed = dirtyReleasedCounts.Count == 0
+            ? 0
+            : await MediaProviderSeasonMappingService.WithWriteAsync(_dbContext, async () =>
+            {
+                _dbContext.ChangeTracker.Clear();
+                var updated = await ApplyReleasedCountsAsync(dirtyReleasedCounts, now, cancellationToken);
+                if (updated > 0)
+                {
+                    await _dbContext.SaveChangesAsync(cancellationToken);
+                }
+                return updated;
+            }, cancellationToken);
 
         _logger.LogInformation(
             "Updated language availability on {EpisodeCount} episodes from AnimeSchedule for {SyncScope}.",
@@ -150,24 +162,36 @@ public sealed class AnimeScheduleAvailabilitySyncService(
         return schedulesByRoute;
     }
 
-    private static Dictionary<TrackKey, int> ReadExistingTrackCounts(
-        IEnumerable<MediaEpisode> episodes)
+    private async Task<Dictionary<TrackKey, TrackCoverage>> ReadExistingTrackCoverageAsync(
+        Guid[] titleIds, CancellationToken cancellationToken)
     {
-        var counts = new Dictionary<TrackKey, int>();
-        foreach (var episode in episodes)
+        var maxima = await _dbContext.MediaEpisodes.AsNoTracking()
+            .Where(episode => titleIds.Contains(episode.MediaTitleId))
+            .GroupBy(episode => episode.MediaTitleId)
+            .Select(group => new
+            {
+                TitleId = group.Key,
+                SubMax = group.Max(episode => episode.AvailableSubtitleLanguageCodes.Any(code => code.ToLower() == EnglishLanguageCode)
+                    ? (int?)episode.EpisodeNumber : null),
+                SubCount = group.Count(episode => episode.AvailableSubtitleLanguageCodes.Any(code => code.ToLower() == EnglishLanguageCode)),
+                DubMax = group.Max(episode => episode.AvailableAudioLanguageCodes.Any(code => code.ToLower() == EnglishLanguageCode)
+                    ? (int?)episode.EpisodeNumber : null),
+                DubCount = group.Count(episode => episode.AvailableAudioLanguageCodes.Any(code => code.ToLower() == EnglishLanguageCode))
+            }).ToListAsync(cancellationToken);
+        var coverage = new Dictionary<TrackKey, TrackCoverage>();
+        foreach (var title in maxima)
         {
-            if (episode.AvailableSubtitleLanguageCodes.Contains(EnglishLanguageCode, StringComparer.OrdinalIgnoreCase))
+            if (title.SubMax is { } sub)
             {
-                SetMaximum(counts, new TrackKey(episode.MediaTitleId, "sub"), episode.EpisodeNumber);
+                coverage[new TrackKey(title.TitleId, "sub")] = new TrackCoverage(sub, title.SubCount);
             }
-
-            if (episode.AvailableAudioLanguageCodes.Contains(EnglishLanguageCode, StringComparer.OrdinalIgnoreCase))
+            if (title.DubMax is { } dub)
             {
-                SetMaximum(counts, new TrackKey(episode.MediaTitleId, "dub"), episode.EpisodeNumber);
+                coverage[new TrackKey(title.TitleId, "dub")] = new TrackCoverage(dub, title.DubCount);
             }
         }
 
-        return counts;
+        return coverage;
     }
 
     private static void ApplyFinishedTitleCounts(
@@ -208,7 +232,7 @@ public sealed class AnimeScheduleAvailabilitySyncService(
                 {
                     Key = new TrackKey(schedule.MediaTitleId, track),
                     Schedule = schedule,
-                    SearchStart = ResolveTrackSearchStart(schedule.Anime, track, now)
+                    SearchStart = ResolveTrackSearchStart(schedule.Anime, track)
                 }))
             .Where(item => !releasedCounts.ContainsKey(item.Key))
             .ToDictionary(item => item.Key, item => (item.Schedule, item.SearchStart));
@@ -218,8 +242,9 @@ public sealed class AnimeScheduleAvailabilitySyncService(
         }
 
         var currentWeekStart = StartOfIsoWeek(now.UtcDateTime.Date);
+        var earliestWeek = currentWeekStart.AddDays(-7 * TimetableLookbackWeeks);
         for (var cursor = currentWeekStart.AddDays(-7);
-             unresolved.Count > 0 && unresolved.Values.Any(item => cursor >= item.SearchStart.UtcDateTime.Date);
+             cursor >= earliestWeek && unresolved.Count > 0 && unresolved.Values.Any(item => cursor >= item.SearchStart.UtcDateTime.Date);
              cursor = cursor.AddDays(-7))
         {
             var year = ISOWeek.GetYear(cursor);
@@ -270,38 +295,45 @@ public sealed class AnimeScheduleAvailabilitySyncService(
         }
     }
 
-    private int ApplyReleasedCounts(
+    private async Task<int> ApplyReleasedCountsAsync(
         IReadOnlyDictionary<TrackKey, int> releasedCounts,
-        IReadOnlyDictionary<string, TitleSchedule> schedulesByRoute,
-        ICollection<MediaEpisode> episodes,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
     {
-        var schedulesByTitle = schedulesByRoute.Values
-            .DistinctBy(schedule => schedule.MediaTitleId)
-            .ToDictionary(schedule => schedule.MediaTitleId);
-        var existingByTitle = episodes
-            .GroupBy(episode => episode.MediaTitleId)
-            .ToDictionary(
-                group => group.Key,
-                group => group.ToDictionary(episode => episode.EpisodeNumber));
+        if (releasedCounts.Count == 0) return 0;
+
+        var titleIds = releasedCounts.Keys.Select(key => key.MediaTitleId).Distinct().ToArray();
+        var maxReleased = releasedCounts.Values.Max();
+        var existing = await _dbContext.MediaEpisodes.AsNoTracking()
+            .Where(episode => titleIds.Contains(episode.MediaTitleId) && episode.EpisodeNumber <= maxReleased)
+            .Select(episode => new
+            {
+                episode.Id, episode.MediaTitleId, episode.EpisodeNumber,
+                HasSub = episode.AvailableSubtitleLanguageCodes.Any(code => code.ToLower() == EnglishLanguageCode),
+                HasDub = episode.AvailableAudioLanguageCodes.Any(code => code.ToLower() == EnglishLanguageCode)
+            }).ToListAsync(cancellationToken);
+        var existingByNumber = existing.ToDictionary(episode => (episode.MediaTitleId, episode.EpisodeNumber));
+        var changedIds = existing.Where(episode =>
+                !episode.HasSub && episode.EpisodeNumber <= releasedCounts.GetValueOrDefault(new TrackKey(episode.MediaTitleId, "sub"))
+                || !episode.HasDub && episode.EpisodeNumber <= releasedCounts.GetValueOrDefault(new TrackKey(episode.MediaTitleId, "dub")))
+            .Select(episode => episode.Id).ToArray();
+        var trackedById = changedIds.Length == 0 ? [] : await _dbContext.MediaEpisodes
+            .Where(episode => changedIds.Contains(episode.Id)).ToDictionaryAsync(episode => episode.Id, cancellationToken);
+        var added = new Dictionary<(Guid, int), MediaEpisode>();
         var changed = 0;
 
         foreach (var (track, releasedThrough) in releasedCounts)
         {
-            if (!schedulesByTitle.ContainsKey(track.MediaTitleId))
-            {
-                continue;
-            }
-
-            if (!existingByTitle.TryGetValue(track.MediaTitleId, out var existing))
-            {
-                existing = [];
-                existingByTitle[track.MediaTitleId] = existing;
-            }
-
             for (var episodeNumber = 1; episodeNumber <= releasedThrough; episodeNumber++)
             {
-                if (!existing.TryGetValue(episodeNumber, out var episode))
+                var key = (track.MediaTitleId, episodeNumber);
+                MediaEpisode episode;
+                if (existingByNumber.TryGetValue(key, out var saved))
+                {
+                    if ((track.AirType == "dub" ? saved.HasDub : saved.HasSub)
+                        || !trackedById.TryGetValue(saved.Id, out episode!)) continue;
+                }
+                else if (!added.TryGetValue(key, out episode!))
                 {
                     episode = new MediaEpisode
                     {
@@ -312,8 +344,7 @@ public sealed class AnimeScheduleAvailabilitySyncService(
                         UpdatedAt = now
                     };
                     _dbContext.MediaEpisodes.Add(episode);
-                    episodes.Add(episode);
-                    existing[episodeNumber] = episode;
+                    added[key] = episode;
                 }
 
                 var languageCodes = track.AirType == "dub"
@@ -380,8 +411,7 @@ public sealed class AnimeScheduleAvailabilitySyncService(
 
     private static DateTimeOffset ResolveTrackSearchStart(
         AnimeScheduleAnime anime,
-        string airType,
-        DateTimeOffset now)
+        string airType)
     {
         var trackPremier = airType == "dub" ? anime.DubPremier : anime.SubPremier;
         if (IsMeaningfulDate(trackPremier))
@@ -391,7 +421,7 @@ public sealed class AnimeScheduleAvailabilitySyncService(
 
         return IsMeaningfulDate(anime.Premier)
             ? anime.Premier
-            : now.AddYears(-10);
+            : DateTimeOffset.MinValue;
     }
 
     private static bool IsMeaningfulDate(DateTimeOffset value) => value.Year > 1;
@@ -450,4 +480,6 @@ public sealed class AnimeScheduleAvailabilitySyncService(
         int? KnownEpisodeCount);
 
     private readonly record struct TrackKey(Guid MediaTitleId, string AirType);
+
+    private readonly record struct TrackCoverage(int MaxEpisode, int Count);
 }

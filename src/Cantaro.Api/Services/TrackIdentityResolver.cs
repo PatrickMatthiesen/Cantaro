@@ -24,13 +24,19 @@ public sealed record TrackIdentityQuery(
     string? MusicBrainzRecordingId = null,
     IReadOnlyList<string>? ArtistCredits = null,
     string? RawMetadata = null,
-    int? OwnerUserId = null);
+    int? OwnerUserId = null,
+    Guid? ExcludedObservationId = null);
 
 public sealed record TrackIdentityMatch(
     Track Track,
     TrackIdentityMatchKind Kind,
     string Reason,
-    ProviderCatalogItem? ExactSourceMapping = null);
+    ProviderCatalogItem? ExactSourceMapping = null,
+    Guid? SupportingObservationId = null)
+{
+    internal ObservationMatchProvenance Provenance(ObservationMatchKind kind) =>
+        new(kind, ExactSourceMapping?.Id, SupportingObservationId);
+}
 
 /// <summary>
 /// Resolves provider items against existing Cantaro Tracks. Callers decide
@@ -57,11 +63,17 @@ public sealed class TrackIdentityResolver
     {
     }
 
-    public async Task<TrackIdentityMatch?> ResolveExistingAsync(
-        TrackIdentityQuery query,
-        CancellationToken cancellationToken)
+    public Task<TrackIdentityMatch?> ResolveExistingAsync(
+        TrackIdentityQuery query, CancellationToken cancellationToken)
+        => ResolveExistingAsync(query, cancellationToken, null);
+
+    internal async Task<TrackIdentityMatch?> ResolveExistingAsync(
+        TrackIdentityQuery query, CancellationToken cancellationToken, OwnerObservationBatch? batch)
     {
+        if (batch is not null && batch.OwnerId != query.OwnerUserId)
+            throw new ArgumentException("The identity query must use the batch's owner.", nameof(query));
         var now = DateTimeOffset.UtcNow;
+        var associations = new ProviderRecordingAssociations(_dbContext, _options);
         var exactSource = _dbContext.ProviderCatalogItems.Local.FirstOrDefault(sourceId =>
             sourceId.SourceType == query.SourceType
             && sourceId.ExternalId == query.ExternalId
@@ -89,26 +101,25 @@ public sealed class TrackIdentityResolver
         // without establishing a shared recording association.
         if (query.OwnerUserId is { } ownerId)
         {
-            var owned = _dbContext.TrackObservations.Local.FirstOrDefault(observation =>
-                observation.SourceType == query.SourceType && observation.ExternalId == query.ExternalId
-                && observation.InputKind != ObservationInputKind.Reference && observation.TrackId != null && ProviderCatalogPolicy.HasOwnedInput(observation, ownerId));
+            var owned = batch?.FindTracked(query.SourceType, query.ExternalId)
+                ?? _dbContext.TrackObservations.Local.FirstOrDefault(observation =>
+                    observation.OwnerUserId == ownerId && observation.SourceType == query.SourceType
+                    && observation.ExternalId == query.ExternalId);
+            if (owned is not null && (owned.Id == query.ExcludedObservationId || owned.TrackId is null
+                || !ProviderCatalogPolicy.HasOwnedInput(owned, ownerId)))
+                owned = null;
             owned ??= await ObservationInput.Eligible(_dbContext.TrackObservations.AsNoTracking(), now).Include(o => o.ProviderCatalogItem).FirstOrDefaultAsync(observation =>
-                observation.SourceType == query.SourceType && observation.ExternalId == query.ExternalId
-                && observation.InputKind != ObservationInputKind.Reference && observation.TrackId != null && observation.OwnerUserId == ownerId
-, cancellationToken);
-            // Fresh provider metadata cannot renew an automatic recording result
-            // when the association that produced it no longer validates.
-            var invalidAutomaticResult = owned is
-                { InputKind: ObservationInputKind.Public, ProviderCatalogItem: { } catalog }
-                && catalog.TrackId == owned.TrackId && !ProviderCatalogPolicy.IsVerified(catalog, now)
-                && !ObservationInput.HasReviewedResult(owned);
-            if (!invalidAutomaticResult && owned?.TrackId is { } ownedTrackId
-                && ProviderCatalogPolicy.HasOwnedInput(owned, ownerId, now))
+                observation.Id != query.ExcludedObservationId
+                && observation.SourceType == query.SourceType && observation.ExternalId == query.ExternalId
+                && observation.TrackId != null && observation.OwnerUserId == ownerId, cancellationToken);
+            if (owned?.TrackId is { } ownedTrackId
+                && await associations.CanReuseObservationResultAsync(owned, ownerId, cancellationToken))
             {
                 return new TrackIdentityMatch(
                     await LoadRequiredTrackAsync(ownedTrackId, cancellationToken),
                     TrackIdentityMatchKind.ExactSource,
-                    "Matched this user's existing source observation.");
+                    "Matched this user's existing source observation.",
+                    SupportingObservationId: owned.Id);
             }
         }
 
@@ -137,20 +148,21 @@ public sealed class TrackIdentityResolver
         // query. It must not override a shared match or resolve shared ambiguity.
         if (rows.Length == 0)
         {
-            var ownedTrackId = await FindUniqueMetadataTrackIdAsync(query, cancellationToken);
-            return ownedTrackId is { } trackId
+            var owned = await FindUniqueMetadataObservationAsync(query, batch, cancellationToken);
+            return owned?.TrackId is { } trackId
                 ? new TrackIdentityMatch(await LoadRequiredTrackAsync(trackId, cancellationToken),
-                    TrackIdentityMatchKind.Metadata, "Matched this user's existing observation metadata.")
+                    TrackIdentityMatchKind.Metadata, "Matched this user's existing observation metadata.",
+                    SupportingObservationId: owned.Id)
                 : null;
         }
         if (rows.Length > MaximumMetadataCandidates) return null;
         var trackIds = rows.Select(source => source.TrackId!.Value).Distinct().ToArray();
-        var tracks = await _dbContext.Tracks.AsNoTracking().Include(track => track.ArtistCredits)
-            .Where(track => trackIds.Contains(track.Id)).ToListAsync(cancellationToken);
-        var trackById = tracks.Concat(_dbContext.Tracks.Local).DistinctBy(track => track.Id)
-            .ToDictionary(track => track.Id);
+        var existingTrackIds = await _dbContext.Tracks.AsNoTracking().Where(track => trackIds.Contains(track.Id))
+            .Select(track => track.Id).ToHashSetAsync(cancellationToken);
+        var localTracks = _dbContext.Tracks.Local;
+        existingTrackIds.UnionWith(trackIds.Where(id => localTracks.FindEntry(id) is not null));
         var queryObservation = CreateQueryObservation(query);
-        var candidates = rows.Where(source => trackById.ContainsKey(source.TrackId!.Value))
+        var candidates = rows.Where(source => existingTrackIds.Contains(source.TrackId!.Value))
             .Select(source =>
             {
                 var facts = ProviderCatalogPolicy.ReadFacts(source, now);
@@ -169,7 +181,7 @@ public sealed class TrackIdentityResolver
             && source.ExternalId == accepted.Candidate.ExternalId
             && ProviderCatalogPolicy.IsVerified(source, now)
             && source.TrackId == credibleTrackIds[0]);
-        if (acceptedRow is null || !trackById.ContainsKey(acceptedRow.TrackId!.Value)) return null;
+        if (acceptedRow is null || !existingTrackIds.Contains(acceptedRow.TrackId!.Value)) return null;
         return new TrackIdentityMatch(await LoadRequiredTrackAsync(acceptedRow.TrackId!.Value, cancellationToken), TrackIdentityMatchKind.Metadata,
             "Matched against a current verified public provider record.", acceptedRow);
     }
@@ -185,66 +197,52 @@ public sealed class TrackIdentityResolver
     {
         if (!ProviderCatalogPolicy.IsVerified(source, now))
             return false;
-        var item = source;
-        var normalizedFacts = ProviderCatalogNormalizedFacts.FromJson(item.FactsJson);
-        var title = item.NormalizedTitle ?? normalizedFacts.Title;
-        var artist = item.NormalizedArtist ?? normalizedFacts.Artist;
-        var isrc = item.NormalizedIsrc ?? normalizedFacts.Isrc;
-        var musicBrainzId = item.NormalizedMusicBrainzRecordingId ?? normalizedFacts.MusicBrainzRecordingId;
-        return source.SourceType == query.SourceType && source.ExternalId == query.ExternalId
-            || normalizedMusicBrainzId.Length > 0 && musicBrainzId == normalizedMusicBrainzId
-            || normalizedIsrc is not null && isrc == normalizedIsrc
+        if (source.SourceType == query.SourceType && source.ExternalId == query.ExternalId)
+            return true;
+        if (normalizedMusicBrainzId.Length > 0 && source.NormalizedMusicBrainzRecordingId == normalizedMusicBrainzId
+            || normalizedIsrc is not null && source.NormalizedIsrc == normalizedIsrc
             || normalizedTitle.Length > 0 && normalizedArtist.Length > 0
-                && title == normalizedTitle && artist == normalizedArtist;
+                && source.NormalizedTitle == normalizedTitle && source.NormalizedArtist == normalizedArtist)
+            return true;
+
+        var needsRecording = normalizedMusicBrainzId.Length > 0 && source.NormalizedMusicBrainzRecordingId is null;
+        var needsIsrc = normalizedIsrc is not null && source.NormalizedIsrc is null;
+        var needsTitle = normalizedTitle.Length > 0 && normalizedArtist.Length > 0
+            && (source.NormalizedTitle is null || source.NormalizedArtist is null);
+        if (!needsRecording && !needsIsrc && !needsTitle) return false;
+        var facts = ProviderCatalogNormalizedFacts.FromJson(source.FactsJson);
+        return needsRecording && facts.MusicBrainzRecordingId == normalizedMusicBrainzId
+            || needsIsrc && facts.Isrc == normalizedIsrc
+            || needsTitle && (source.NormalizedTitle ?? facts.Title) == normalizedTitle
+                && (source.NormalizedArtist ?? facts.Artist) == normalizedArtist;
     }
 
-    private async Task<Guid?> FindUniqueMetadataTrackIdAsync(
+    private async Task<TrackObservation?> FindUniqueMetadataObservationAsync(
         TrackIdentityQuery query,
+        OwnerObservationBatch? batch,
         CancellationToken cancellationToken)
     {
         if (query.OwnerUserId is not { } ownerId) return null;
         var queryObservation = CreateQueryObservation(query);
         var queryHypotheses = TrackObservationParser.ParseSearchHypotheses(queryObservation);
-        var normalizedTitles = queryHypotheses.Select(hypothesis =>
-                TrackTextNormalizer.Normalize(hypothesis.SearchTitle))
-            .Where(value => value.Length > 0)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-        if (normalizedTitles.Length == 0)
-        {
+        if (!queryHypotheses.Any(hypothesis => TrackTextNormalizer.Normalize(hypothesis.SearchTitle).Length > 0))
             return null;
-        }
+        batch ??= CreateOwnerBatch(ownerId);
         var scoredCandidates = new List<TrackMatchScoredCandidate>();
-        var byIdentity = new Dictionary<(string Source, string Id), Guid>();
-        var seen = new HashSet<Guid>();
-        var now = DateTimeOffset.UtcNow;
-        void Consider(TrackObservation candidate)
+        var byIdentity = new Dictionary<(string Source, string Id), TrackObservation>();
+        // Any candidate above the score floor can affect recording identity families,
+        // including cross-provider ISRC consensus between different titles.
+        foreach (var prepared in await batch.GetCandidatesAsync(cancellationToken))
         {
-            if (!seen.Add(candidate.Id) || candidate.InputKind != ObservationInputKind.Private
-                || candidate.TrackId is not { } trackId
-                || ObservationInput.Read(candidate, ownerId, now) is not { } input) return;
-            var scored = TrackMatchScorer.Score(queryObservation, ToSearchCandidate(input), _options);
-            if (scored.Score < _options.MinimumCandidateScore) return;
-            byIdentity[(candidate.SourceType, candidate.ExternalId)] = trackId;
+            cancellationToken.ThrowIfCancellationRequested();
+            var observation = prepared.Observation;
+            if (observation.Id == query.ExcludedObservationId) continue;
+            var scored = TrackMatchScorer.Score(queryObservation, prepared.Candidate, _options,
+                queryHypotheses, prepared.Hypotheses);
+            if (scored.Score < _options.MinimumCandidateScore
+                || !await batch.Associations.CanReuseObservationResultAsync(observation, ownerId, cancellationToken)) continue;
+            byIdentity[(observation.SourceType, observation.ExternalId)] = observation;
             scoredCandidates.Add(scored);
-        }
-        // Read owner-only input in bounded batches, without recording/credit collections.
-        // Unrelated rows cannot consume a fixed library-wide candidate allowance.
-        foreach (var candidate in _dbContext.TrackObservations.Local) Consider(candidate);
-        var storedInputs = _dbContext.TrackObservations.AsNoTracking()
-            .Where(candidate => candidate.OwnerUserId == ownerId
-                && candidate.InputKind == ObservationInputKind.Private && candidate.TrackId != null
-                && candidate.Title != null && candidate.Title.Trim() != "");
-        Guid? afterId = null;
-        while (true)
-        {
-            var page = afterId is { } previousId
-                ? storedInputs.Where(candidate => candidate.Id.CompareTo(previousId) > 0) : storedInputs;
-            var batch = await page.OrderBy(candidate => candidate.Id).Take(MaximumMetadataCandidates)
-                .ToListAsync(cancellationToken);
-            foreach (var candidate in batch) Consider(candidate);
-            if (batch.Count < MaximumMetadataCandidates) break;
-            afterId = batch[^1].Id;
         }
         var assessment = TrackMatchDecisionEngine.EvaluateScored(scoredCandidates, _options);
         if (assessment.Decision.AcceptedCandidate is not { } accepted) return null;
@@ -257,7 +255,7 @@ public sealed class TrackIdentityResolver
                 && result.Score >= _options.AmbiguousThreshold)
             .Select(result => byIdentity.TryGetValue(
                 (result.Candidate.CandidateSource, result.Candidate.ExternalId), out var observation)
-                    ? (Guid?)observation
+                    ? observation.TrackId
                     : null)
             .Where(trackId => trackId.HasValue)
             .Select(trackId => trackId!.Value)
@@ -269,10 +267,77 @@ public sealed class TrackIdentityResolver
 
         return byIdentity.TryGetValue(
                 (accepted.Candidate.CandidateSource, accepted.Candidate.ExternalId), out var acceptedObservation)
-            && acceptedObservation == credibleTrackIds[0]
-                ? (Guid?)acceptedObservation
+            && acceptedObservation.TrackId == credibleTrackIds[0]
+                ? acceptedObservation
                 : null;
     }
+
+    internal OwnerObservationBatch CreateOwnerBatch(int ownerId) => new(_dbContext, _options, ownerId);
+
+    internal sealed class OwnerObservationBatch(ApplicationDbContext db, TrackMatchingOptions options, int ownerId)
+    {
+        private IReadOnlyList<PreparedObservation>? _stored;
+        private readonly Dictionary<Guid, PreparedObservation?> _tracked = [];
+        private readonly Dictionary<(string Source, string Id), TrackObservation> _trackedBySource = [];
+
+        internal ProviderRecordingAssociations Associations { get; } = new(db, options);
+        internal int OwnerId => ownerId;
+
+        internal void Refresh(TrackObservation observation)
+        {
+            if (observation.OwnerUserId != ownerId) return;
+            _trackedBySource[(observation.SourceType, observation.ExternalId)] = observation;
+            // Keep the ID even when the new state is ineligible. It supersedes the stored row.
+            _tracked[observation.Id] = Prepare(observation);
+        }
+
+        internal TrackObservation? FindTracked(string source, string id) => _trackedBySource.GetValueOrDefault((source, id));
+
+        internal async Task<IEnumerable<PreparedObservation>> GetCandidatesAsync(CancellationToken ct)
+        {
+            if (_stored is null)
+            {
+                foreach (var observation in db.TrackObservations.Local)
+                    Refresh(observation);
+
+                var observations = await db.TrackObservations.AsNoTracking()
+                    .Where(item => item.OwnerUserId == ownerId
+                        && item.InputKind == ObservationInputKind.Private
+                        && item.TrackId != null
+                        && item.Title != null && item.Title.Trim() != ""
+                        && (item.MatchStatus == TrackMatchingStatuses.Matched
+                            || (item.MatchStatus == TrackMatchingStatuses.Pending
+                                && item.MatchProvenanceJson == null
+                                && item.AcceptedCandidateId == null)))
+                    .OrderBy(item => item.Id)
+                    .ToListAsync(ct);
+                var stored = observations.Where(item => !_tracked.ContainsKey(item.Id))
+                    .Select(Prepare).OfType<PreparedObservation>().ToArray();
+                await Associations.LoadReuseEvidenceAsync(
+                    _tracked.Values.OfType<PreparedObservation>().Concat(stored).Select(item => item.Observation),
+                    ownerId, ct);
+                _stored = stored;
+            }
+
+            return _tracked.Values.OfType<PreparedObservation>()
+                .Concat(_stored.Where(item => !_tracked.ContainsKey(item.Observation.Id)));
+        }
+
+        private PreparedObservation? Prepare(TrackObservation observation)
+        {
+            if (observation.InputKind != ObservationInputKind.Private || observation.TrackId is null
+                || (observation.MatchStatus != TrackMatchingStatuses.Matched
+                    && !ProviderRecordingAssociations.IsLegacyPrivateResult(observation))
+                || ObservationInput.Read(observation, ownerId, DateTimeOffset.UtcNow) is not { } input)
+                return null;
+
+            var candidate = ToSearchCandidate(input);
+            return new(observation, candidate, TrackMatchScorer.ParseCandidate(candidate));
+        }
+    }
+
+    internal sealed record PreparedObservation(TrackObservation Observation,
+        TrackMatchSearchCandidate Candidate, IReadOnlyList<ParsedTrackMetadata> Hypotheses);
 
     private static ObservationInput CreateQueryObservation(TrackIdentityQuery query)
     {
@@ -287,7 +352,7 @@ public sealed class TrackIdentityResolver
         };
     }
 
-    private static TrackMatchSearchCandidate ToSearchCandidate(ObservationInput input)
+    internal static TrackMatchSearchCandidate ToSearchCandidate(ObservationInput input)
     {
         return new TrackMatchSearchCandidate
         {
@@ -304,7 +369,7 @@ public sealed class TrackIdentityResolver
         Guid trackId,
         CancellationToken cancellationToken)
     {
-        var localTrack = _dbContext.Tracks.Local.FirstOrDefault(track => track.Id == trackId);
+        var localTrack = _dbContext.Tracks.Local.FindEntry(trackId)?.Entity;
         if (localTrack != null)
         {
             var credits = _dbContext.Entry(localTrack).Collection(track => track.ArtistCredits);

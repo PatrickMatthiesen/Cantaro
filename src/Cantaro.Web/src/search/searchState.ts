@@ -4,7 +4,7 @@ export type SearchGroupId = 'all' | 'songs' | 'artists' | 'playlists' | 'media';
 
 const searchGroupIds = new Set<SearchGroupId>(['all', 'songs', 'artists', 'playlists', 'media']);
 
-export interface SearchRouteState {
+interface SearchRouteState {
   q?: string;
   group: SearchGroupId;
   preview?: true;
@@ -42,7 +42,7 @@ export function getSearchResultLimit(group: SearchGroupId): number {
   return group === 'all' ? 6 : 20;
 }
 
-export type SearchSurfaceKind = 'desktop-preview' | 'mobile-preview' | 'mobile-expanded';
+type SearchSurfaceKind = 'desktop-preview' | 'mobile-preview' | 'mobile-expanded';
 
 export function getSearchSurfaceKind(isMobile: boolean, pathname: string): SearchSurfaceKind {
   if (!isMobile) return 'desktop-preview';

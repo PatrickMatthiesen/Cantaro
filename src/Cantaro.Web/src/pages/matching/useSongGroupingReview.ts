@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { matchingApi } from '@cantaro/client-shared/music';
 import type { SongGroupingSuggestionPageResponse } from '@cantaro/client-shared/music';
+import { useMatchingPageLoader } from './useMatchingPageLoader';
 
 export interface SongGroupingReviewState {
   activeSuggestionId: string | null;
@@ -18,26 +19,29 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-export function useSongGroupingReview(): SongGroupingReviewState {
+export function useSongGroupingReview(enabled = true): SongGroupingReviewState {
   const [page, setPage] = useState(1);
   const [pageData, setPageData] = useState<SongGroupingSuggestionPageResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isGenerating, setIsGenerating] = useState(false);
   const [activeSuggestionId, setActiveSuggestionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const loadSuggestions = useCallback(async () => {
+  const readSuggestions = useCallback(async (signal: AbortSignal) => {
     try {
-      const response = await matchingApi.getSongGroupingSuggestions(page);
+      const response = await matchingApi.getSongGroupingSuggestions(page, 5, signal);
+      if (signal.aborted) return;
       setPageData(response);
       if (response.page !== page) setPage(response.page);
       setError(null);
     } catch (loadError) {
-      setError(errorMessage(loadError, 'Failed to load song grouping suggestions'));
+      if (!signal.aborted) setError(errorMessage(loadError, 'Failed to load song grouping suggestions'));
     } finally {
-      setIsLoading(false);
+      if (!signal.aborted) setIsLoading(false);
     }
   }, [page]);
-  useEffect(() => { void loadSuggestions(); }, [loadSuggestions]);
+
+  const load = useMatchingPageLoader(readSuggestions, enabled);
+  const loadSuggestions = useCallback(async () => { await load(); }, [load]);
   const runGeneration = useCallback(async () => {
     setIsGenerating(true);
     try {

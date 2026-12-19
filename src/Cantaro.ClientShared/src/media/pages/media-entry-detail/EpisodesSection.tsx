@@ -75,10 +75,21 @@ function EpisodeAvailabilityLabel({
   ) : null;
 }
 
+let languageDisplayNames: Intl.DisplayNames | null | undefined;
+
+function getLanguageDisplayNames(): Intl.DisplayNames | null {
+  if (languageDisplayNames !== undefined) return languageDisplayNames;
+  try {
+    languageDisplayNames = new Intl.DisplayNames(undefined, { type: "language" });
+  } catch {
+    languageDisplayNames = null;
+  }
+  return languageDisplayNames;
+}
+
 function formatAudioLanguage(language: string) {
   try {
-    return new Intl.DisplayNames(undefined, { type: "language" }).of(language)
-      ?? language;
+    return getLanguageDisplayNames()?.of(language) ?? language;
   } catch {
     return language;
   }
