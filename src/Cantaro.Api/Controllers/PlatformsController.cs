@@ -59,7 +59,7 @@ public class PlatformsController : ControllerBase
         }
 
         var platform = _platformRegistry.GetRequired(platformId);
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var account = await platform.GetConnectedAccountAsync(userId, cancellationToken);
         var needsReconnect = string.Equals(account?.ConnectionState, "reconnect_required", StringComparison.Ordinal);
         var isConnected = account is not null && account.ConnectionState != "disconnected";
@@ -86,7 +86,7 @@ public class PlatformsController : ControllerBase
 
         var normalizedPlatformId = platformId.ToLowerInvariant();
         var platform = _platformRegistry.GetRequired(normalizedPlatformId);
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var safeReturnRoute = SanitizeReturnUrl(route, defaultPath: $"/music/platforms/{normalizedPlatformId}");
 
         var statePayload = new PlatformOAuthState
@@ -168,10 +168,9 @@ public class PlatformsController : ControllerBase
                 return Redirect($"{frontendUrl}{defaultPlatformPath}?error=invalid_callback");
             }
 
-            var currentUser = await _userManager.GetUserAsync(User);
-            if (currentUser != null && currentUser.Id != payload.UserId)
+            if (int.TryParse(_userManager.GetUserId(User), out var currentUserId) && currentUserId != payload.UserId)
             {
-                _logger.LogWarning("State userId {StateUserId} doesn't match authenticated user {ActualUserId}", payload.UserId, currentUser.Id);
+                _logger.LogWarning("State userId {StateUserId} doesn't match authenticated user {ActualUserId}", payload.UserId, currentUserId);
                 return Redirect($"{frontendUrl}{defaultPlatformPath}?error=user_mismatch");
             }
 
@@ -227,7 +226,7 @@ public class PlatformsController : ControllerBase
         try
         {
             return Ok(await _playlistLifecycle.PreviewDisconnectAsync(
-                await GetCurrentUserIdAsync(), platformId.ToLowerInvariant(), cancellationToken));
+                GetCurrentUserId(), platformId.ToLowerInvariant(), cancellationToken));
         }
         catch (PlatformApiException ex) { return PlatformError(ex); }
     }
@@ -238,7 +237,7 @@ public class PlatformsController : ControllerBase
     {
         if (!_platformRegistry.IsSupported(platformId))
             return NotFound(new { error = $"Platform '{platformId}' is not implemented" });
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         try
         {
             await _playlistLifecycle.DisconnectAsync(userId, platformId.ToLowerInvariant(),
@@ -263,7 +262,7 @@ public class PlatformsController : ControllerBase
         try
         {
             var platform = _platformRegistry.GetRequired(platformId);
-            var userId = await GetCurrentUserIdAsync();
+            var userId = GetCurrentUserId();
             var account = await platform.GetConnectedAccountAsync(userId, cancellationToken);
             if (account is null || account.ConnectionState != "connected")
             {
@@ -313,7 +312,7 @@ public class PlatformsController : ControllerBase
 
         try
         {
-            var userId = await GetCurrentUserIdAsync();
+            var userId = GetCurrentUserId();
             var account = await platform.GetConnectedAccountAsync(userId, cancellationToken);
             if (account is null || account.ConnectionState != "connected")
                 return BadRequest(new { error = $"Connect {platformId} before loading playlist songs." });
@@ -339,15 +338,15 @@ public class PlatformsController : ControllerBase
         }
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
+    private int GetCurrentUserId()
     {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
+        var value = _userManager.GetUserId(User);
+        if (!int.TryParse(value, out var userId))
         {
             throw new UnauthorizedAccessException("User not authenticated");
         }
 
-        return user.Id;
+        return userId;
     }
 
     private static string SanitizeReturnUrl(string? route, string defaultPath)

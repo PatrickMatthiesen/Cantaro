@@ -153,6 +153,30 @@ public class SharedTrackMatchingTests
         Assert.Equal("known", PlaylistDestinationIdentityResolver.Assess(ObservationInput.Read(source, source.OwnerUserId, DateTimeOffset.UtcNow)!, candidates, new()).Accepted?.Candidate.ExternalId);
     }
 
+    [Fact]
+    public void SharedMatcherUsesCoverArtistAndFullDashTitleForZoltraak()
+    {
+        const string originalTitle = "Zoltraak | Epic Orchestral Cover - Frieren: Beyond Journey's End 葬送のフリーレン";
+        var source = Observation(originalTitle, "Luke Chu", 137);
+        source.ExternalId = "zoltraak-video";
+        source.PrivateInputJson = JsonSerializer.Serialize(new TrackObservationMetadata
+        {
+            OriginalTitle = originalTitle,
+            OriginalArtist = "Luke Chu",
+            Description = "Composer: Evan Call\n\nCover Artist: Luke Chu"
+        });
+        var candidates = new[]
+        {
+            Candidate("spotify", "correct", "Zoltraak - Epic Orchestral Cover", "Luke Chu", 137, "USABC2400001"),
+            Candidate("spotify", "composer", "Zoltraak - Epic Orchestral Cover", "Evan Call", 137, "USABC2400002"),
+            Candidate("spotify", "wrong-cover", "Zoltraak - Epic Orchestral Cover", "Logan Feece", 137, "USABC2400003")
+        };
+
+        var decision = TrackMatchDecisionEngine.Evaluate(ObservationInput.Read(source, source.OwnerUserId, DateTimeOffset.UtcNow)!, candidates, new()).Decision;
+
+        Assert.Equal("correct", decision.AcceptedCandidate?.Candidate.ExternalId);
+    }
+
     private static TrackObservation Mortals(string description = "LXNGVX, Warriyo - Mortals Funk Remix\n\nFollow mommusic")
     {
         var observation = Observation("MORTALS FUNK REMIX // Victory Royale B**ch!", "MrMoMMusic", 147);

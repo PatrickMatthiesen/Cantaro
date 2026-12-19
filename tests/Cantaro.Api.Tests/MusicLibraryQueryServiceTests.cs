@@ -330,6 +330,65 @@ public class MusicLibraryQueryServiceTests
     }
 
     [Fact]
+    public async Task LookupSong_OfflineValidatesParametersScopesToUserAndMatchesLibraryShape()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(753, "lookup-offline-owner@example.test");
+        var other = TestUserFactory.Create(754, "lookup-offline-other@example.test");
+        var ownerPlaylist = MakePlaylist(owner.Id, "Owner playlist", now);
+        var otherPlaylist = MakePlaylist(other.Id, "Other playlist", now);
+        var track = new Track { Id = Guid.NewGuid() };
+        var source = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "youtube", ExternalId = "AbCdEf12345", Revision = 1,
+            FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts { Title = "Matched Song", Artist = "Artist" }),
+            VisibilityState = CatalogVisibility.Public, VerificationMethod = CatalogVerificationMethods.YouTubePublicVideo,
+            VerifiedAt = now, RevalidateAfter = now.AddDays(1)
+        };
+        track.ProviderItems.Add(CatalogFixture.Associate(source, track.Id, RecordingAssociationState.Verified, source.Revision));
+        var notMusicObservation = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = owner.Id, SourceType = "youtube", ExternalId = "NotMusic123",
+            InputKind = ObservationInputKind.Private, MatchStatus = TrackMatchingStatuses.NotMusic,
+            Title = "Podcast", PrivateInputJson = "{}"
+        };
+        db.AddRange(owner, other, ownerPlaylist, otherPlaylist, track, notMusicObservation);
+        db.PlaylistEntries.AddRange(
+            MakeEntry(ownerPlaylist, track.Id, null, 0, "cantaro", now),
+            MakeEntry(ownerPlaylist, null, notMusicObservation.Id, 1, "youtube", now));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        using var store = new UserStore<User, IdentityRole<int>, ApplicationDbContext, int>(db);
+        using var manager = new UserManager<User>(store, Options.Create(new IdentityOptions()), new PasswordHasher<User>(),
+            [], [], new UpperInvariantLookupNormalizer(), new IdentityErrorDescriber(), null!, NullLogger<UserManager<User>>.Instance);
+        var service = new MusicLibraryQueryService(db);
+        var controller = new MusicLibraryController(service, manager)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, owner.Id.ToString())], "test"));
+
+        Assert.IsType<BadRequestObjectResult>((await controller.LookupSong(" ", "AbCdEf12345", default)).Result);
+        Assert.IsType<BadRequestObjectResult>((await controller.LookupSong("youtube", "", default)).Result);
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("spotify", "AbCdEf12345", default)).Result);
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "abcdef12345", default)).Result);
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "NotMusic123", default)).Result);
+
+        var expected = Assert.Single((await service.GetLibraryAsync(owner.Id, default)).Songs);
+        var ok = Assert.IsType<OkObjectResult>((await controller.LookupSong("YouTube", "AbCdEf12345", default)).Result);
+        Assert.Equal(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(ok.Value));
+
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, other.Id.ToString())], "test"));
+        Assert.IsType<NotFoundResult>((await controller.LookupSong("youtube", "AbCdEf12345", default)).Result);
+    }
+
+    [Fact]
     public async Task GetLibraryAsync_ExcludesEntriesMarkedAsNotMusic()
     {
         var (db, connection) = await CreateDbAsync();

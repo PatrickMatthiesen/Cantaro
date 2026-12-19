@@ -120,7 +120,7 @@ public sealed class CantaroSearchService(
                     input.Title != null && input.Title.ToLower().Contains(token)
                     || input.Artist != null && input.Artist.ToLower().Contains(token)),
             cancellationToken);
-        var entrySources = from entry in _dbContext.PlaylistEntries.AsNoTracking()
+        var entryRankSources = from entry in _dbContext.PlaylistEntries.AsNoTracking()
             join input in ownedInputs on entry.TrackObservationId equals (Guid?)input.Id
             where entry.Playlist!.UserId == userId
             select new
@@ -128,34 +128,28 @@ public sealed class CantaroSearchService(
                 entry.Id, entry.TrackId, Priority = 0, Source = "", ExternalId = "",
                 IsPublic = input.InputKind == ObservationInputKind.Public,
                 Title = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedTitle : input.Title,
-                Artist = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist,
-                Artwork = input.InputKind == ObservationInputKind.Private ? input.ThumbnailUrl : null,
-                Facts = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.FactsJson : null
+                Artist = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist
             };
-        var anchorSources = OwnedCandidateAnchorInput.Eligible(_dbContext, userId, now).Select(input => new
+        var anchorRankSources = OwnedCandidateAnchorInput.Eligible(_dbContext, userId, now).Select(input => new
         {
             input.Id, TrackId = input.AnchorTrackId, Priority = 1, Source = input.CandidateSource, input.ExternalId,
             IsPublic = input.ProviderCatalogItemId != null,
             Title = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.NormalizedTitle : input.Title,
-            Artist = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist,
-            Artwork = (string?)null,
-            Facts = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.FactsJson : null
+            Artist = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist
         });
-        var displaySources = entrySources.Concat(anchorSources);
+        var rankDisplaySources = entryRankSources.Concat(anchorRankSources);
         if (detachedIds.Length > 0)
         {
-            var detachedSources = ownedInputs.Where(input => detachedIds.Contains(input.Id)).Select(input => new
+            var detachedRankSources = ownedInputs.Where(input => detachedIds.Contains(input.Id)).Select(input => new
             {
                 input.Id, input.TrackId, Priority = 2, Source = input.SourceType, input.ExternalId,
                 IsPublic = input.InputKind == ObservationInputKind.Public,
                 Title = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedTitle : input.Title,
-                Artist = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist,
-                Artwork = input.InputKind == ObservationInputKind.Private ? input.ThumbnailUrl : null,
-                Facts = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.FactsJson : null
+                Artist = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist
             });
-            displaySources = displaySources.Concat(detachedSources);
+            rankDisplaySources = rankDisplaySources.Concat(detachedRankSources);
         }
-        var ownedSources = displaySources.Where(entry => entry.IsPublic
+        var ownedSources = rankDisplaySources.Where(entry => entry.IsPublic
             ? normalizedTokens.Length > 0 && normalizedTokens.All(token =>
                 (entry.Title != null && entry.Title.Contains(token))
                 || (entry.Artist != null && entry.Artist.Contains(token)))
@@ -165,7 +159,7 @@ public sealed class CantaroSearchService(
             .Select(entry => new
             {
                 entry.Id, entry.TrackId, entry.Priority, entry.Source, entry.ExternalId,
-                entry.Title, entry.Artist, entry.Artwork, entry.Facts,
+                entry.Title, entry.Artist,
                 Rank = entry.Title != null && entry.Title.ToLower() == (entry.IsPublic ? normalizedQuery : query) ? 0
                     : entry.Title != null && entry.Title.ToLower().StartsWith(entry.IsPublic ? normalizedQuery : query) ? 1
                     : entry.Title != null && entry.Title.ToLower().Contains(entry.IsPublic ? normalizedQuery : query) ? 2
@@ -174,6 +168,13 @@ public sealed class CantaroSearchService(
             });
         var matchingTrackQuery = _dbContext.Tracks.AsNoTracking()
             .Where(track => track.PlaylistEntries.Any(entry => entry.Playlist!.UserId == userId))
+            .Where(track =>
+                (normalizedTokens.Length > 0 && currentPublicSources.Any(source =>
+                    source.TrackId == track.Id
+                    && normalizedTokens.All(token =>
+                        (source.NormalizedTitle != null && source.NormalizedTitle.Contains(token))
+                        || (source.NormalizedArtist != null && source.NormalizedArtist.Contains(token)))))
+                || ownedSources.Any(entry => entry.TrackId == track.Id))
             .Select(track => new
             {
                 track.Id,
@@ -256,11 +257,73 @@ public sealed class CantaroSearchService(
         }
         else
         {
-            var matchingOwnedDisplays = await ownedSources
-                .Where(entry => entry.TrackId != null && ownedDisplayTrackIds.Contains(entry.TrackId.Value))
+            var entryDisplaySources = from entry in _dbContext.PlaylistEntries.AsNoTracking()
+                join input in ownedInputs on entry.TrackObservationId equals (Guid?)input.Id
+                where entry.Playlist!.UserId == userId
+                    && entry.TrackId != null
+                    && ownedDisplayTrackIds.Contains(entry.TrackId.Value)
+                select new
+                {
+                    entry.Id, TrackId = entry.TrackId!.Value, Priority = 0, Source = "", ExternalId = "",
+                    IsPublic = input.InputKind == ObservationInputKind.Public,
+                    Title = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedTitle : input.Title,
+                    Artist = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist,
+                    Artwork = input.InputKind == ObservationInputKind.Private ? input.ThumbnailUrl : null,
+                    Facts = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.FactsJson : null
+                };
+            var anchorDisplaySources = OwnedCandidateAnchorInput.Eligible(_dbContext, userId, now)
+                .Where(input => input.AnchorTrackId != null && ownedDisplayTrackIds.Contains(input.AnchorTrackId.Value))
+                .Select(input => new
+                {
+                    input.Id, TrackId = input.AnchorTrackId!.Value, Priority = 1, Source = input.CandidateSource, input.ExternalId,
+                    IsPublic = input.ProviderCatalogItemId != null,
+                    Title = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.NormalizedTitle : input.Title,
+                    Artist = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist,
+                    Artwork = (string?)null,
+                    Facts = input.ProviderCatalogItemId != null ? input.ProviderCatalogItem!.FactsJson : null
+                });
+            var ownedDisplayUnion = entryDisplaySources.Concat(anchorDisplaySources);
+            if (detachedIds.Length > 0)
+            {
+                var detachedDisplaySources = ownedInputs
+                    .Where(input => detachedIds.Contains(input.Id)
+                        && input.TrackId != null
+                        && ownedDisplayTrackIds.Contains(input.TrackId.Value))
+                    .Select(input => new
+                    {
+                        input.Id, TrackId = input.TrackId!.Value, Priority = 2, Source = input.SourceType, input.ExternalId,
+                        IsPublic = input.InputKind == ObservationInputKind.Public,
+                        Title = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedTitle : input.Title,
+                        Artist = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.NormalizedArtist : input.Artist,
+                        Artwork = input.InputKind == ObservationInputKind.Private ? input.ThumbnailUrl : null,
+                        Facts = input.InputKind == ObservationInputKind.Public ? input.ProviderCatalogItem!.FactsJson : null
+                    });
+                ownedDisplayUnion = ownedDisplayUnion.Concat(detachedDisplaySources);
+            }
+
+            var matchingOwnedDisplays = await ownedDisplayUnion
+                .Where(entry => entry.IsPublic
+                    ? normalizedTokens.Length > 0 && normalizedTokens.All(token =>
+                        (entry.Title != null && entry.Title.Contains(token))
+                        || (entry.Artist != null && entry.Artist.Contains(token)))
+                    : queryTokens.All(token =>
+                        (entry.Title != null && entry.Title.ToLower().Contains(token))
+                        || (entry.Artist != null && entry.Artist.ToLower().Contains(token))))
                 .Select(entry => new OwnedSongDisplay(
-                    entry.TrackId!.Value, entry.Id, entry.Rank, entry.Priority, entry.Source, entry.ExternalId,
-                    entry.Title, entry.Artist, entry.Artwork, entry.Facts))
+                    entry.TrackId,
+                    entry.Id,
+                    entry.Title != null && entry.Title.ToLower() == (entry.IsPublic ? normalizedQuery : query) ? 0
+                        : entry.Title != null && entry.Title.ToLower().StartsWith(entry.IsPublic ? normalizedQuery : query) ? 1
+                        : entry.Title != null && entry.Title.ToLower().Contains(entry.IsPublic ? normalizedQuery : query) ? 2
+                        : entry.Artist != null && entry.Artist.ToLower() == (entry.IsPublic ? normalizedQuery : query) ? 3
+                        : entry.Artist != null && entry.Artist.ToLower().StartsWith(entry.IsPublic ? normalizedQuery : query) ? 4 : 5,
+                    entry.Priority,
+                    entry.Source,
+                    entry.ExternalId,
+                    entry.Title,
+                    entry.Artist,
+                    entry.Artwork,
+                    entry.Facts))
                 .ToListAsync(cancellationToken);
 
             ownedDisplayByTrackId = matchingOwnedDisplays

@@ -46,38 +46,46 @@ public sealed class MusicSyncJobProcessor(
                     .Select(account => account.ExternalAccountId).FirstOrDefault()
             }).ToListAsync(cancellationToken);
 
-        foreach (var checkpoint in checkpoints)
+        NpgsqlConnection? claim = null;
+        try
         {
-            // Revalidate after taking the claim. Another worker may have changed the checkpoint.
-            var next = ReadNextPlaylist(checkpoint.PlaylistsJson, checkpoint.ProcessedPlaylistCount);
-            if (next?.RetryAt > DateTimeOffset.UtcNow) continue;
-            if (next?.MappingId is { } mappingId && checkpoint.ConnectedServiceAccountId is { } accountId
-                && !string.IsNullOrWhiteSpace(next.ExternalAccountId)
-                && next.ExternalAccountId == checkpoint.CurrentExternalAccountId
-                && await outboundSync.IsJobLinkAwaitingSyncAsync(
-                    new(checkpoint.UserId, accountId, next.ExternalAccountId), checkpoint.Service, mappingId,
-                    next.CantaroPlaylistId, DestinationId(next), IncompatibleMode(next), cancellationToken))
-                continue;
+            foreach (var checkpoint in checkpoints)
+            {
+                // Revalidate after taking the claim. Another worker may have changed the checkpoint.
+                var next = ReadNextPlaylist(checkpoint.PlaylistsJson, checkpoint.ProcessedPlaylistCount);
+                if (next?.RetryAt > DateTimeOffset.UtcNow) continue;
+                if (next?.MappingId is { } mappingId && checkpoint.ConnectedServiceAccountId is { } accountId
+                    && !string.IsNullOrWhiteSpace(next.ExternalAccountId)
+                    && next.ExternalAccountId == checkpoint.CurrentExternalAccountId
+                    && await outboundSync.IsJobLinkAwaitingSyncAsync(
+                        new(checkpoint.UserId, accountId, next.ExternalAccountId), checkpoint.Service, mappingId,
+                        next.CantaroPlaylistId, DestinationId(next), IncompatibleMode(next), cancellationToken))
+                    continue;
 
-            var id = checkpoint.Id;
-            // A dedicated session keeps the claim across EF transactions and provider calls.
-            await using var claim = await OpenClaimConnectionAsync(cancellationToken);
-            if (claim is not null && !await SetClaimAsync(claim, id, acquire: true, cancellationToken))
-                continue;
-            try
-            {
-                var job = await candidates.SingleOrDefaultAsync(item => item.Id == id, cancellationToken);
-                if (job is null) continue;
-                _dbContext.ChangeTracker.Clear();
-                _dbContext.Attach(job);
-                if (await ProcessAsync(job, cancellationToken)) return true;
+                var id = checkpoint.Id;
+                // A dedicated session keeps the claim across EF transactions and provider calls.
+                claim ??= await OpenClaimConnectionAsync(cancellationToken);
+                if (claim is not null && !await SetClaimAsync(claim, id, acquire: true, cancellationToken))
+                    continue;
+                try
+                {
+                    var job = await candidates.SingleOrDefaultAsync(item => item.Id == id, cancellationToken);
+                    if (job is null) continue;
+                    _dbContext.ChangeTracker.Clear();
+                    _dbContext.Attach(job);
+                    if (await ProcessAsync(job, cancellationToken)) return true;
+                }
+                finally
+                {
+                    if (claim is not null) await SetClaimAsync(claim, id, acquire: false, CancellationToken.None);
+                }
             }
-            finally
-            {
-                if (claim is not null) await SetClaimAsync(claim, id, acquire: false, CancellationToken.None);
-            }
+            return false;
         }
-        return false;
+        finally
+        {
+            if (claim is not null) await claim.DisposeAsync();
+        }
     }
 
     private static JobPlaylist? ReadNextPlaylist(string json, int index)

@@ -28,8 +28,8 @@ public sealed partial class PlaylistSyncCoordinator
 
     private async Task WithLeaseAsync(int userId, Guid playlistId, Func<Playlist, CancellationToken, Task> operation, CancellationToken ct)
     {
-        var gate = Gates.GetOrAdd(playlistId, _ => new SemaphoreSlim(1, 1));
-        if (!await gate.WaitAsync(0, ct)) throw new PlatformApiException("sync_in_progress", "This playlist is already being synced.", 409);
+        ct.ThrowIfCancellationRequested();
+        if (!ActiveLeases.TryAdd(playlistId, 0)) throw new PlatformApiException("sync_in_progress", "This playlist is already being synced.", 409);
         var leaseId = Guid.NewGuid();
         var acquired = false;
         try
@@ -105,7 +105,7 @@ public sealed partial class PlaylistSyncCoordinator
                     }
                 }
             }
-            finally { gate.Release(); }
+            finally { ActiveLeases.TryRemove(playlistId, out _); }
         }
     }
 

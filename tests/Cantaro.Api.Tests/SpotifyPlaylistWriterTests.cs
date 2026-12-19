@@ -256,6 +256,8 @@ public sealed class SpotifyPlaylistWriterTests
         Assert.Equal("Road songs", scope.Handler.CreatedName);
         Assert.False(scope.Handler.CreatedPublic);
         Assert.Single(scope.Handler.Requests, request =>
+            request.Method == HttpMethod.Get && request.Path == "/v1/me");
+        Assert.Single(scope.Handler.Requests, request =>
             request.Method == HttpMethod.Post && request.Path == "/v1/me/playlists");
     }
 

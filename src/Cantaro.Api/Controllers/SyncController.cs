@@ -91,27 +91,43 @@ public class SyncController : ControllerBase
     [HttpGet("status")]
     public async Task<ActionResult<SyncStatusResponse>> GetSyncStatus([FromQuery] string? service, CancellationToken cancellationToken)
     {
+        if (!int.TryParse(_userManager.GetUserId(User), out var userId))
+        {
+            return Unauthorized();
+        }
+
         try
         {
-            var userId = await GetCurrentUserIdAsync();
-
             // Get all synced playlists for this user
-            var playlistInfos = await _dbContext.ServicePlaylistMappings
+            var mappings = await _dbContext.ServicePlaylistMappings
                 .AsNoTracking()
                 .Where(m => m.Playlist!.UserId == userId && m.State != "unlinked"
                     && !m.ServicePlaylistId.StartsWith("pending:"))
+                .Select(m => new
+                {
+                    m.PlaylistId,
+                    Name = m.Playlist!.Name,
+                    m.Service,
+                    m.ServicePlaylistId,
+                    m.LastSyncedAt,
+                    m.LastSyncStatus,
+                    m.SyncMode
+                })
+                .ToListAsync(cancellationToken);
+
+            var playlistInfos = mappings
                 .OrderByDescending(m => m.LastSyncedAt)
                 .Select(m => new PlaylistSyncInfo
                 {
                     PlaylistId = m.PlaylistId.ToString(),
-                    Name = m.Playlist!.Name,
+                    Name = m.Name ?? "Unknown",
                     Service = m.Service,
                     ServicePlaylistId = m.ServicePlaylistId,
                     LastSyncedAt = m.LastSyncedAt,
                     LastSyncStatus = m.LastSyncStatus,
                     SyncMode = m.SyncMode
                 })
-                .ToListAsync(cancellationToken);
+                .ToList();
 
             var lastSync = playlistInfos.Max(item => item.LastSyncedAt);
             var now = DateTimeOffset.UtcNow;
@@ -146,15 +162,6 @@ public class SyncController : ControllerBase
             _logger.LogError(ex, "Failed to get sync status");
             return StatusCode(500, new { error = "Failed to get sync status" });
         }
-    }
-
-    private async Task<int> GetCurrentUserIdAsync()
-    {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
-            throw new UnauthorizedAccessException("User not authenticated");
-
-        return user.Id;
     }
 
     private string? ResolveServiceForStatus(string? requestedService, IEnumerable<string> mappedServices)

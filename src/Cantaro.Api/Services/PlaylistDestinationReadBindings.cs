@@ -177,27 +177,39 @@ internal static class PlaylistDestinationReadBindings
             choices.Add(item with { DestinationBinding = binding });
         }
         // Fresh choices can bind an observed occurrence before its first export.
+        var existingChoiceEntries = choices.Select(item => (item.DestinationBinding!.EntryId, item.ExternalId!))
+            .ToHashSet();
         foreach (var entry in entries.Where(entry => link.State == "active" && acknowledged is null && entry.TrackId is not null
             && saved.TryGetValue(entry.Id, out var proof) && PlaylistMatchingProgress.CanReuse(proof, entry, link)
             && proof.ExternalId is not null && authorized.GetValueOrDefault(entry.Id) == proof.ExternalId))
         {
             var id = saved[entry.Id].ExternalId!;
             if (saved[entry.Id].ManualConfirmation) confirmedEntries?.Add(entry.Id);
-            if (!choices.Any(item => item.DestinationBinding!.EntryId == entry.Id && item.ExternalId == id))
+            if (existingChoiceEntries.Add((entry.Id, id)))
                 choices.Add(PlaylistSyncItem.From(entry) with { ExternalId = id, Service = link.Service,
                     DestinationBinding = PlaylistDestinationBinding.From(link, entry) });
         }
 
         var observationIds = choices.Concat(membership).Concat(scopedReads).Concat(legacy?.SelectMany(group => group) ?? [])
             .Select(item => item.ObservationId).OfType<Guid>().Distinct().ToArray();
-        var observations = await db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem).Where(item => observationIds.Contains(item.Id))
-            .ToDictionaryAsync(item => item.Id, ct);
+        var observations = new Dictionary<Guid, TrackObservation>();
+        foreach (var chunk in observationIds.Chunk(256))
+        {
+            var rows = await db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem)
+                .Where(item => chunk.Contains(item.Id)).ToListAsync(ct);
+            foreach (var row in rows) observations[row.Id] = row;
+        }
         foreach (var item in scopedReads)
             if (item.ObservationId is { } id && (!observations.TryGetValue(id, out var observation)
                 || observation.TrackId != item.ReadScope!.ObservationTrackId
                 || observation.OwnerUserId != account.UserId)) throw ChangedBinding();
         var trackIds = choices.Select(item => item.TrackId).OfType<Guid>().Distinct().ToArray();
-        var tracks = await db.Tracks.AsNoTracking().Where(item => trackIds.Contains(item.Id)).Select(item => item.Id).ToHashSetAsync(ct);
+        var tracks = new HashSet<Guid>();
+        foreach (var chunk in trackIds.Chunk(256))
+        {
+            tracks.UnionWith(await db.Tracks.AsNoTracking().Where(item => chunk.Contains(item.Id))
+                .Select(item => item.Id).ToListAsync(ct));
+        }
         var independentIds = membership.Where(item => item.ObservationId is { } id
             && observations.TryGetValue(id, out var observation) && observation.SourceType == link.Service
             && observation.OwnerUserId == account.UserId && ObservationInput.Read(observation, account.UserId, DateTimeOffset.UtcNow) is not null
@@ -240,17 +252,21 @@ internal static class PlaylistDestinationReadBindings
                 && observation.TrackId == item.DestinationBinding!.ObservationTrackId
                 && observation.OwnerUserId == account.UserId)
             && (!assignments.TryGetValue(item.ExternalId!, out var ids) || ids.All(id => id == item.TrackId))).ToList();
+        HashSet<(string ExternalId, Guid? TrackId, Guid? ObservationId)>? choiceIdentities = null;
         foreach (var item in scopedReads)
         {
             if (item.ExternalId is not { } id || legacy is null || item.TrackId is null
                 || !legacy[id].Any(receipt => (receipt.TrackId is null || receipt.TrackId == item.TrackId)
                     && receipt.ObservationId == item.ObservationId)) continue;
-            if (choices.Any(choice => choice.ExternalId == id && choice.TrackId == item.TrackId
-                && choice.ObservationId == item.ObservationId)) continue;
+            choiceIdentities ??= choices.Select(choice => (choice.ExternalId!, choice.TrackId, choice.ObservationId))
+                .ToHashSet();
+            if (choiceIdentities.Contains((id, item.TrackId, item.ObservationId))) continue;
             var member = FindLegacyMember(link, legacy[id], entries, observations, available: true);
             if (member is not { } match || catalogConflicts.Contains(id)) throw ChangedBinding();
-            choices.Add(item with { ObservationId = match.Entry.TrackObservationId,
-                DestinationBinding = PlaylistDestinationBinding.From(link, match.Entry), ReadScope = null });
+            var added = item with { ObservationId = match.Entry.TrackObservationId,
+                DestinationBinding = PlaylistDestinationBinding.From(link, match.Entry), ReadScope = null };
+            choices.Add(added);
+            choiceIdentities.Add((added.ExternalId!, added.TrackId, added.ObservationId));
         }
         var grouped = choices.DistinctBy(item => (item.ExternalId, item.DestinationBinding!.EntryId))
             .GroupBy(item => item.ExternalId!).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);

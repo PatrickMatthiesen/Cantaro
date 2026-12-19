@@ -210,6 +210,15 @@ public sealed partial class PlaylistSyncCoordinator
                         manualChoice = false;
                     }
                     var occurrence = TakeOccurrence(manualChoice, confirmedId);
+                    if (occurrence?.ExternalId is { } readableId && unavailable.Contains(readableId))
+                    {
+                        retainedExcluded.Add(entry.Id, occurrence);
+                        deferredEntries.Add(entry.Id);
+                        resolutions[entry.Id] = readableId;
+                        completed.Add(entry.Id);
+                        link.MatchingProcessedCount = completed.Count;
+                        continue;
+                    }
                     if (!exportEligible || occurrence?.ExternalId is { } occurrenceId && rejectedIds.Contains(occurrenceId))
                     {
                         // Keep an observed occurrence, but do not derive fresh
@@ -364,6 +373,7 @@ public sealed partial class PlaylistSyncCoordinator
             .ToListAsync(ct);
         associations = new ProviderRecordingAssociations(db);
         await LoadReuseEvidenceAsync(finalEntries);
+        HashSet<(string ExternalId, Guid? TrackId, Guid? ObservationId)>? scopedFreshTracks = null;
         foreach (var entry in finalEntries)
         {
             if (resolutions.GetValueOrDefault(entry.Id) is null || excludedEntries.Contains(entry.Id)
@@ -376,11 +386,14 @@ public sealed partial class PlaylistSyncCoordinator
                 var id = resolutions[entry.Id];
                 // Keeping a scoped occurrence that is still present does not
                 // renew permission to recreate it after removal.
-                if (fresh.Tracks.Any(item => item.ExternalId == id && item.TrackId == entry.TrackId
-                    && item.ObservationId == entry.TrackObservationId && item.ReadScope is { } scope
-                    && scope.UserId == playlist.UserId && scope.ConnectedServiceAccountId == link.ConnectedServiceAccountId
-                    && scope.ExternalAccountId == link.ExternalAccountId && scope.Service == link.Service
-                    && scope.ServicePlaylistId == link.ServicePlaylistId)) continue;
+                scopedFreshTracks ??= fresh.Tracks
+                    .Where(item => item.ReadScope is { } scope
+                        && scope.UserId == playlist.UserId && scope.ConnectedServiceAccountId == link.ConnectedServiceAccountId
+                        && scope.ExternalAccountId == link.ExternalAccountId && scope.Service == link.Service
+                        && scope.ServicePlaylistId == link.ServicePlaylistId)
+                    .Select(item => (item.ExternalId, item.TrackId, item.ObservationId))
+                    .ToHashSet();
+                if (id is not null && scopedFreshTracks.Contains((id, entry.TrackId, entry.TrackObservationId))) continue;
                 throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
             }
         }
@@ -389,8 +402,11 @@ public sealed partial class PlaylistSyncCoordinator
             throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
 
         var unavailableIds = UnavailableTrackIds(fresh);
+        // The YouTube resolutions already exclude new writes for unavailable IDs and
+        // retain each separately observed readable occurrence at most once.
         var protectedIds = unavailableIds.ToHashSet(StringComparer.Ordinal);
-        var writableIds = ids.Where(id => !protectedIds.Contains(id)).ToArray();
+        var writableIds = link.Service == "youtube" ? ids.ToArray()
+            : ids.Where(id => !protectedIds.Contains(id)).ToArray();
         var before = ReadableTrackIds(fresh);
         var changesTracks = !writableIds.SequenceEqual(before);
         // Even an approved export requiring no HTTP mutation creates a scoped

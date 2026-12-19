@@ -175,7 +175,7 @@ public sealed partial class ProviderCatalogAcquisitionTests
         Assert.Equal("A song (Live)", JsonSerializer.Deserialize<ProviderCatalogFacts>(withdrawn.FactsJson)!.Title);
     }
 
-    private sealed class Fixture(string path, ServiceProvider services, CatalogHandler handler) : IAsyncDisposable
+    private sealed class Fixture(SqliteConnection sentinel, ServiceProvider services, CatalogHandler handler) : IAsyncDisposable
     {
         public CatalogHandler Handler { get; } = handler;
         public ProviderCatalogStore Store => services.GetRequiredService<ProviderCatalogStore>();
@@ -245,11 +245,13 @@ public sealed partial class ProviderCatalogAcquisitionTests
 
         public static async Task<Fixture> CreateAsync()
         {
-            var path = Path.Combine(Path.GetTempPath(), $"cantaro-catalog-acquisition-{Guid.NewGuid():N}.db");
+            var connectionString = $"Data Source=cantaro-catalog-acquisition-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+            var sentinel = new SqliteConnection(connectionString);
+            await sentinel.OpenAsync();
             var handler = new CatalogHandler();
             var options = Options.Create(new SpotifyOptions { ClientId = "client", ClientSecret = "secret" });
             var services = new ServiceCollection()
-                .AddDbContext<ApplicationDbContext>(builder => builder.UseSqlite($"Data Source={path}"))
+                .AddDbContext<ApplicationDbContext>(builder => builder.UseSqlite(connectionString))
                 .AddSingleton(TimeProvider.System)
                 .AddSingleton<ISpotifyRetryDelay, SpotifyRetryDelay>()
                 .AddSingleton(new SpotifyCooldown(TimeProvider.System))
@@ -268,15 +270,13 @@ public sealed partial class ProviderCatalogAcquisitionTests
                 .BuildServiceProvider();
             await using (var scope = services.CreateAsyncScope())
                 await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.EnsureCreatedAsync();
-            return new Fixture(path, services, handler);
+            return new Fixture(sentinel, services, handler);
         }
 
         public async ValueTask DisposeAsync()
         {
             await services.DisposeAsync();
-            SqliteConnection.ClearAllPools();
-            foreach (var suffix in new[] { "", "-shm", "-wal" })
-                if (File.Exists(path + suffix)) File.Delete(path + suffix);
+            await sentinel.DisposeAsync();
         }
     }
 

@@ -186,7 +186,7 @@ public class MatchingController(
     [HttpGet("summary")]
     public async Task<ActionResult<MatchingSummaryResponse>> GetSummary(CancellationToken cancellationToken)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var grouped = await ObservationInput.Eligible(_dbContext.TrackObservations, DateTimeOffset.UtcNow)
             .Where(observation => observation.OwnerUserId == userId)
             .GroupBy(o => o.MatchStatus)
@@ -213,7 +213,7 @@ public class MatchingController(
         [FromQuery] string? query = null,
         CancellationToken cancellationToken = default)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         pageSize = Math.Clamp(pageSize, 1, 20);
 
         var unresolved = ApplyQueueFilters(
@@ -255,7 +255,7 @@ public class MatchingController(
         [FromQuery] int pageSize = 20,
         CancellationToken cancellationToken = default)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var now = DateTimeOffset.UtcNow;
         pageSize = Math.Clamp(pageSize, 1, 50);
         var eligibleIds = ObservationInput.Eligible(_dbContext.TrackObservations, now).Select(o => o.Id);
@@ -325,6 +325,8 @@ public class MatchingController(
         var totalPages = Math.Max(1, (int)Math.Ceiling(totalCount / (double)pageSize));
         page = Math.Clamp(page, 1, totalPages);
         var suggestions = await pending
+            .AsNoTracking()
+            .AsSplitQuery()
             .Include(suggestion => suggestion.CandidateTrack)
                 .ThenInclude(track => track!.ProviderItems)
             .Include(suggestion => suggestion.AnchorTrack)
@@ -381,7 +383,7 @@ public class MatchingController(
         [FromBody] MatchingQueueFilterRequest request,
         CancellationToken cancellationToken)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var ids = await ApplyQueueFilters(
                 ReviewQueue(userId, request.Status),
                 request.Status,
@@ -495,7 +497,7 @@ public class MatchingController(
 
     private async Task<MatchingQueueItemResponse> LoadQueueItemAsync(Guid observationId, CancellationToken cancellationToken)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var observation = await ObservationInput.Eligible(_dbContext.TrackObservations, DateTimeOffset.UtcNow)
             .Include(o => o.ProviderCatalogItem)
             .Include(o => o.Candidates).ThenInclude(c => c.ProviderCatalogItem)
@@ -515,7 +517,7 @@ public class MatchingController(
             bool accept,
             CancellationToken cancellationToken)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var accessible = await PublicGroupingSuggestions(_dbContext.SongGroupingSuggestions, DateTimeOffset.UtcNow).AnyAsync(
             suggestion => suggestion.Id == suggestionId,
             cancellationToken);
@@ -541,6 +543,7 @@ public class MatchingController(
         var reviewed = await PublicGroupingSuggestions(
                 _dbContext.SongGroupingSuggestions.AsNoTracking()
                     .Where(suggestion => suggestion.Id == suggestionId), reviewedAt)
+            .AsSplitQuery()
             .Include(suggestion => suggestion.CandidateTrack)
                 .ThenInclude(track => track!.ProviderItems)
             .Include(suggestion => suggestion.AnchorTrack)
@@ -848,7 +851,7 @@ public class MatchingController(
 
     private async Task<bool> ObservationExistsAsync(Guid observationId, CancellationToken cancellationToken)
     {
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         return await ObservationInput.Eligible(_dbContext.TrackObservations, DateTimeOffset.UtcNow).AnyAsync(observation => observation.Id == observationId
             && observation.OwnerUserId == userId, cancellationToken);
     }
@@ -912,7 +915,7 @@ public class MatchingController(
     {
         if (observationIds.Count == 0) return;
 
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var eligibleIds = await ObservationInput.Eligible(_dbContext.TrackObservations, DateTimeOffset.UtcNow)
             .Where(observation => observationIds.Contains(observation.Id)
                 && observation.OwnerUserId == userId
@@ -947,14 +950,14 @@ public class MatchingController(
         await _dbContext.SaveChangesAsync(cancellationToken);
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
+    private int GetCurrentUserId()
     {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
+        var value = _userManager.GetUserId(User);
+        if (!int.TryParse(value, out var userId))
         {
             throw new UnauthorizedAccessException("User not authenticated");
         }
 
-        return user.Id;
+        return userId;
     }
 }

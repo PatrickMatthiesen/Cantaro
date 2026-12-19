@@ -14,19 +14,15 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewDestinationScopeTests : PlaylistUnmatchedReviewTestBase
 {
-    [Theory]
+    [PostgresTheory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
     public Task KnownCanonicalDestinationChoice_RemainsScoped(bool canonicalOnly, bool customQuery)
-        => AssertDestinationChoiceScopedAsync(canonicalOnly, customQuery, postgres: false);
-
-    [PostgresFact]
-    public Task KnownCanonicalDestinationChoice_PostgresRemainsScoped()
-        => AssertDestinationChoiceScopedAsync(canonicalOnly: true, customQuery: true, postgres: true);
+        => AssertDestinationChoiceScopedAsync(canonicalOnly, customQuery, postgres: true);
 
     [Theory]
     [InlineData(false)]
@@ -164,8 +160,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
             .Select(item => new { item.Id, item.TrackId, item.SourceType, item.ExternalId, item.AssociationEvidenceJson }).ToArrayAsync());
         Assert.Null((await scope.Db.TrackObservations.SingleAsync(item => item.Id == imported.Id)).TrackId);
     }
+}
 
-    private sealed class DestinationVideoHandler : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected sealed class DestinationVideoHandler : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
     {
         public int Searches { get; private set; }
         public ConfigurableHttpClient CreateHttpClient(CreateHttpClientArgs args)
@@ -191,7 +190,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    private sealed partial class Scope
+    protected sealed partial class Scope
     {
         public PlaylistUnmatchedReviewService YouTubeSearchReview(DestinationVideoHandler handler)
         {

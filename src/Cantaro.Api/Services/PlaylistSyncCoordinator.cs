@@ -11,7 +11,7 @@ public sealed partial class PlaylistSyncCoordinator(
     TimeProvider clock,
     ILogger<PlaylistSyncCoordinator> logger)
 {
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> Gates = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> ActiveLeases = new();
     private const string InterruptedWriteMessage =
         "Cantaro could not verify an interrupted write. Review the platform playlist, then unlink and reattach it to resume sync.";
 
@@ -307,15 +307,12 @@ public sealed partial class PlaylistSyncCoordinator(
             var sameUnavailable = write is null || unavailable.SequenceEqual(write.Unavailable);
             if (write?.Completed == true)
             {
-                var attempted = link.Service == "youtube"
-                    ? pending.Items.Where(item => !write.Unavailable.Contains(item.ExternalId)).ToList()
-                    : await NormalizeIdentitiesAsync(pending.Items, ct);
                 // The post-write read verified the requested order. Compare
                 // subsequent removals and reorders against that verified order.
-                var protectedItems = previous?.Where(item => !before.Contains(item.ExternalId)).ToList();
                 previous = link.Service == "youtube"
-                    ? PlaylistSyncMerge.DeferMissing(protectedItems, attempted, true, _ => true, RemoteOccurrenceIdentity).Acknowledged
-                    : PlaylistSyncMerge.DeferMissing(protectedItems, attempted, playlist.AllowDuplicateTracks, _ => true).Acknowledged;
+                    ? RecoverCompletedYouTubeWrite(pending.Items, write, previous, snapshot)
+                    : PlaylistSyncMerge.DeferMissing(previous?.Where(item => !before.Contains(item.ExternalId)).ToList(),
+                        await NormalizeIdentitiesAsync(pending.Items, ct), playlist.AllowDuplicateTracks, _ => true).Acknowledged;
             }
             else if (sameUnavailable && (actual.SequenceEqual(target)
                 || link.Service == "youtube" && IsCompatiblePartialWrite(before, target, actual)))
@@ -340,6 +337,60 @@ public sealed partial class PlaylistSyncCoordinator(
             AmbiguousWrite = ambiguousWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
         };
+    }
+
+    private static List<PlaylistSyncItem> RecoverCompletedYouTubeWrite(
+        List<PlaylistSyncItem> pending, PlaylistTrackWrite write, List<PlaylistSyncItem>? previous, PlaylistRemoteSnapshot snapshot)
+    {
+        // Older receipts can include members excluded from the actual write.
+        // Only the verified target acknowledges readable occurrences.
+        var pendingById = pending.Where(item => item.ExternalId is not null)
+            .GroupBy(item => item.ExternalId!, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => new Queue<PlaylistSyncItem>(group), StringComparer.Ordinal);
+        var attempted = new Queue<PlaylistSyncItem>();
+        foreach (var id in write.Target)
+            if (pendingById.TryGetValue(id, out var members) && members.TryDequeue(out var member))
+                attempted.Enqueue(member);
+
+        var readableCounts = write.Before.GroupBy(id => id, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+        var targetIds = write.Target.ToHashSet(StringComparer.Ordinal);
+        var unavailableCounts = write.Unavailable.Where(targetIds.Contains).GroupBy(id => id, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+        var mixedProtected = new Dictionary<string, Queue<PlaylistSyncItem>>(StringComparer.Ordinal);
+        var otherProtected = new List<PlaylistSyncItem>();
+        foreach (var item in previous ?? [])
+        {
+            if (item.ExternalId is { } id && readableCounts.GetValueOrDefault(id) > 0)
+            {
+                readableCounts[id]--;
+                continue;
+            }
+            if (item.ExternalId is { } protectedId && unavailableCounts.GetValueOrDefault(protectedId) > 0)
+            {
+                unavailableCounts[protectedId]--;
+                if (!mixedProtected.TryGetValue(protectedId, out var occurrences))
+                    mixedProtected.Add(protectedId, occurrences = new Queue<PlaylistSyncItem>());
+                occurrences.Enqueue(item);
+            }
+            else otherProtected.Add(item);
+        }
+
+        // Place confirmed protected copies beside the target using the observed slots.
+        // This keeps their occurrence numbers consistent without using the observed readable order.
+        var acknowledged = new List<PlaylistSyncItem>();
+        foreach (var slot in snapshot.Tracks)
+        {
+            if (slot.IsAvailable)
+            {
+                if (attempted.TryDequeue(out var member)) acknowledged.Add(member);
+            }
+            else if (mixedProtected.TryGetValue(slot.ExternalId, out var occurrences) && occurrences.TryDequeue(out var member))
+                acknowledged.Add(member);
+        }
+        acknowledged.AddRange(attempted);
+        foreach (var occurrences in mixedProtected.Values) acknowledged.AddRange(occurrences);
+        return PlaylistSyncMerge.DeferMissing(otherProtected, acknowledged, true, _ => true, RemoteOccurrenceIdentity).Acknowledged;
     }
 
     private static bool IsCompatiblePartialWrite(IReadOnlyList<string> before, IReadOnlyList<string> target,

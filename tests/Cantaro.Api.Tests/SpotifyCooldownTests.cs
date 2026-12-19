@@ -238,6 +238,47 @@ public sealed class SpotifyCooldownTests
         Assert.True(exception.RetryAfter > TimeSpan.FromMinutes(9));
     }
 
+    [Fact]
+    public async Task AcquireRecordAndRecordSuccess_EachUseSingleServiceScopePerAttempt()
+    {
+        await using var fixture = await GateFixture.CreateAsync();
+        var countingScopes = new CountingScopeFactory(fixture.Services.GetRequiredService<IServiceScopeFactory>());
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 9, 26, 12, 0, 0, TimeSpan.Zero));
+        var gate = new SpotifyCooldown(countingScopes, clock, Options.Create(new SpotifyRequestGateOptions
+        {
+            RequestInterval = TimeSpan.FromSeconds(1)
+        }));
+
+        var needsSuccess = await gate.AcquireAsync(CancellationToken.None);
+        Assert.False(needsSuccess);
+        Assert.Equal(1, countingScopes.ScopeCount);
+
+        countingScopes.Reset();
+        await gate.RecordAsync(null, "RATE_LIMITED", CancellationToken.None);
+        Assert.Equal(1, countingScopes.ScopeCount);
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        countingScopes.Reset();
+        Assert.True(await gate.AcquireAsync(CancellationToken.None));
+        Assert.Equal(1, countingScopes.ScopeCount);
+
+        countingScopes.Reset();
+        await gate.RecordSuccessAsync(CancellationToken.None);
+        Assert.Equal(1, countingScopes.ScopeCount);
+    }
+
+    private sealed class CountingScopeFactory(IServiceScopeFactory inner) : IServiceScopeFactory
+    {
+        private int _scopeCount;
+        public int ScopeCount => Volatile.Read(ref _scopeCount);
+        public void Reset() => Interlocked.Exchange(ref _scopeCount, 0);
+        public IServiceScope CreateScope()
+        {
+            Interlocked.Increment(ref _scopeCount);
+            return inner.CreateScope();
+        }
+    }
+
     private sealed class PacingClock : FakeTimeProvider
     {
         public TaskCompletionSource<TimeSpan> TimerScheduled { get; } =

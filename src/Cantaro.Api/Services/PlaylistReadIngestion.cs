@@ -18,8 +18,13 @@ internal static class PlaylistReadIngestion
         return new ApplicationDbContext(options);
     }
 
-    public static async Task<T> RunAsync<T>(ApplicationDbContext caller, PlaylistReadAccount account,
+    public static Task<T> RunAsync<T>(ApplicationDbContext caller, PlaylistReadAccount account,
         Func<ApplicationDbContext, Task<T>> ingest, CancellationToken ct, Func<Task>? validateBeforeCommit = null)
+        => RunWithTrackMatchingAsync(caller, account, async db => (await ingest(db), false), ct, validateBeforeCommit);
+
+    public static async Task<T> RunWithTrackMatchingAsync<T>(ApplicationDbContext caller, PlaylistReadAccount account,
+        Func<ApplicationDbContext, Task<(T Result, bool TrackMatchesQueued)>> ingest, CancellationToken ct,
+        Func<Task>? validateBeforeCommit = null)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -44,7 +49,8 @@ internal static class PlaylistReadIngestion
                 "UNIQUE constraint failed: TrackObservations.OwnerUserId, TrackObservations.SourceType, TrackObservations.ExternalId", StringComparison.Ordinal));
 
     private static async Task<T> RunAttemptAsync<T>(ApplicationDbContext caller, PlaylistReadAccount account,
-        Func<ApplicationDbContext, Task<T>> ingest, CancellationToken ct, Func<Task>? validateBeforeCommit)
+        Func<ApplicationDbContext, Task<(T Result, bool TrackMatchesQueued)>> ingest, CancellationToken ct,
+        Func<Task>? validateBeforeCommit)
     {
         await using var db = CreateContext(caller);
         // HTTP has already completed. Do not replay materialization with tracked
@@ -63,13 +69,17 @@ internal static class PlaylistReadIngestion
             try
             {
                 await account.ValidateAsync(db, ct);
-                var result = await ingest(db);
+                var (result, trackMatchesQueued) = await ingest(db);
                 await db.SaveChangesAsync(ct);
                 await account.ValidateAsync(db, ct, lockUntilCommit: true);
                 if (validateBeforeCommit is not null) await validateBeforeCommit();
                 ct.ThrowIfCancellationRequested();
                 if (ambient is not null) await transaction!.ReleaseSavepointAsync(savepoint, ct);
-                else if (transaction is not null) await transaction.CommitAsync(ct);
+                else
+                {
+                    if (transaction is not null) await transaction.CommitAsync(ct);
+                    if (trackMatchesQueued) TrackMatchQueue.SignalWorkAvailable();
+                }
                 return result;
             }
             catch

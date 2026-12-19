@@ -1,8 +1,10 @@
+using System.Data.Common;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -96,6 +98,48 @@ public sealed class MediaTitleRelationSyncServiceTests
             link => Assert.NotNull(link.RelationsLastVerifiedAt));
     }
 
+    [Fact]
+    public async Task SyncAsync_SkipsMediaTitleUpdatesAndAliasReloadsWhenMetadataIsUnchanged()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var commands = new CommandRecorderInterceptor();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite(connection)
+            .AddInterceptors(commands)
+            .Options;
+        await using var dbContext = new ApplicationDbContext(options);
+        await dbContext.Database.EnsureCreatedAsync();
+
+        var service = new MediaTitleRelationSyncService(
+            dbContext,
+            NullLogger<MediaTitleRelationSyncService>.Instance);
+        var provider = new StubRelationGraphProvider(CreateSnapshot(isComplete: true, includeEdge: true));
+
+        await service.SyncAsync(42, provider, "200", CancellationToken.None);
+        var originalUpdatedAt = await dbContext.MediaTitles
+            .AsNoTracking()
+            .OrderBy(title => title.CanonicalTitle)
+            .Select(title => title.UpdatedAt)
+            .ToListAsync();
+
+        commands.SqlCommands.Clear();
+        await service.SyncAsync(42, provider, "200", CancellationToken.None);
+
+        Assert.DoesNotContain(commands.SqlCommands, sql =>
+            sql.Contains("UPDATE \"MediaTitles\"", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(commands.SqlCommands, sql =>
+            sql.Contains("MediaTitleAliases", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(commands.SqlCommands, sql =>
+            sql.Contains("MediaTitleAliasWords", StringComparison.OrdinalIgnoreCase));
+        var afterUpdatedAt = await dbContext.MediaTitles
+            .AsNoTracking()
+            .OrderBy(title => title.CanonicalTitle)
+            .Select(title => title.UpdatedAt)
+            .ToListAsync();
+        Assert.Equal(originalUpdatedAt, afterUpdatedAt);
+    }
+
     private static MediaProviderRelationGraphSnapshot CreateSnapshot(bool isComplete, bool includeEdge)
     {
         return new MediaProviderRelationGraphSnapshot
@@ -153,5 +197,48 @@ public sealed class MediaTitleRelationSyncServiceTests
             string providerMediaId,
             CancellationToken cancellationToken)
             => Task.FromResult(Snapshot);
+    }
+
+    private sealed class CommandRecorderInterceptor : DbCommandInterceptor
+    {
+        public List<string> SqlCommands { get; } = [];
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result)
+        {
+            SqlCommands.Add(command.CommandText);
+            return base.ReaderExecuting(command, eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            SqlCommands.Add(command.CommandText);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result)
+        {
+            SqlCommands.Add(command.CommandText);
+            return base.NonQueryExecuting(command, eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            SqlCommands.Add(command.CommandText);
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 }

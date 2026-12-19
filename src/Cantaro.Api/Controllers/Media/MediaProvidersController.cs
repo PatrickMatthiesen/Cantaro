@@ -181,9 +181,10 @@ public class MediaProvidersController(
             return NotFound(new { error = $"Media provider '{providerId}' is not implemented" });
         }
 
-        var userId = await GetCurrentUserIdAsync();
+        var userId = GetCurrentUserId();
         var provider = _mediaProviderRegistry.GetRequired(providerId);
         await provider.DisconnectAsync(userId, cancellationToken);
+        _mediaLibraryImportQueue.CancelPaused(userId, provider.ProviderId);
         return Ok(new { message = $"{provider.ProviderId} disconnected" });
     }
 
@@ -901,16 +902,10 @@ public class MediaProvidersController(
         };
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
-    {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
-        {
-            throw new UnauthorizedAccessException("User not authenticated");
-        }
+    private int GetCurrentUserId() => int.TryParse(_userManager.GetUserId(User), out var userId)
+        ? userId : throw new UnauthorizedAccessException("User not authenticated");
 
-        return user.Id;
-    }
+    private Task<int> GetCurrentUserIdAsync() => Task.FromResult(GetCurrentUserId());
 
     private static string SanitizeReturnUrl(string? route, string defaultPath)
     {

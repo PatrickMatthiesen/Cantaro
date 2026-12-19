@@ -1207,16 +1207,10 @@ public class MediaObservationsController(
         return values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))?.Trim();
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
-    {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
-        {
-            throw new UnauthorizedAccessException("User not authenticated.");
-        }
-
-        return user.Id;
-    }
+    private Task<int> GetCurrentUserIdAsync() => Task.FromResult(
+        int.TryParse(_userManager.GetUserId(User), out var userId)
+            ? userId
+            : throw new UnauthorizedAccessException("User not authenticated."));
 
     private sealed record ResolveTargetResult(
         Guid? MediaTitleId,

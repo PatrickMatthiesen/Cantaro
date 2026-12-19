@@ -1073,7 +1073,7 @@ public sealed class PlaylistLinkLifecycleTests
             var coordinator = new PlaylistSyncCoordinator(db, [platform], [writer], clock ?? TimeProvider.System,
                 NullLogger<PlaylistSyncCoordinator>.Instance);
             var lifecycle = new PlaylistLinkLifecycleService(db, registry, [platform], coordinator,
-                DataProtectionProvider.Create("Cantaro.Lifecycle.Tests"), configuration ?? new ConfigurationBuilder().Build());
+                new EphemeralDataProtectionProvider(), configuration ?? new ConfigurationBuilder().Build());
             return new Scope(db, playlist, account, platform, writer, lifecycle)
             {
                 Coordinator = coordinator

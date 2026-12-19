@@ -30,12 +30,6 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
     {
         var query = _dbContext.MediaLibraryEntries
             .AsNoTracking()
-            .AsSplitQuery()
-            .Include(entry => entry.MediaTitle)
-            .Include(entry => entry.ProviderBindings)
-                .ThenInclude(binding => binding.MediaProviderLink)
-            .Include(entry => entry.ProviderBindings)
-                .ThenInclude(binding => binding.ProviderListMemberships)
             .Where(entry => entry.UserId == userId);
 
         if (!string.IsNullOrWhiteSpace(options.Query))
@@ -119,20 +113,35 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
         var skip = (int)Math.Min((long)(page - 1) * pageSize, int.MaxValue);
 
         List<MediaLibraryEntry> entries;
-        if (string.Equals(_dbContext.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal))
+        if (totalCount == 0 || skip >= totalCount)
         {
-            var allFiltered = await query.ToListAsync(cancellationToken);
-            entries = ApplyEnumerableSort(allFiltered, options.SortBy, options.SortDir)
-                .Skip(skip)
-                .Take(pageSize)
-                .ToList();
+            entries = [];
         }
         else
         {
-            entries = await ApplyQueryableSort(query, options.SortBy, options.SortDir)
-                .Skip(skip)
-                .Take(pageSize)
-                .ToListAsync(cancellationToken);
+            var pageQuery = query
+                .AsSplitQuery()
+                .Include(entry => entry.MediaTitle)
+                .Include(entry => entry.ProviderBindings)
+                    .ThenInclude(binding => binding.MediaProviderLink)
+                .Include(entry => entry.ProviderBindings)
+                    .ThenInclude(binding => binding.ProviderListMemberships);
+
+            if (string.Equals(_dbContext.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal))
+            {
+                var allFiltered = await pageQuery.ToListAsync(cancellationToken);
+                entries = ApplyEnumerableSort(allFiltered, options.SortBy, options.SortDir)
+                    .Skip(skip)
+                    .Take(pageSize)
+                    .ToList();
+            }
+            else
+            {
+                entries = await ApplyQueryableSort(pageQuery, options.SortBy, options.SortDir)
+                    .Skip(skip)
+                    .Take(pageSize)
+                    .ToListAsync(cancellationToken);
+            }
         }
 
         var titleIds = entries.Select(entry => entry.MediaTitleId).Distinct().ToArray();
@@ -169,6 +178,7 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
     {
         var entry = await _dbContext.MediaLibraryEntries
             .AsNoTracking()
+            .AsSplitQuery()
             .Include(item => item.ProviderBindings)
                 .ThenInclude(binding => binding.MediaProviderLink)
             .Include(item => item.ProviderBindings)

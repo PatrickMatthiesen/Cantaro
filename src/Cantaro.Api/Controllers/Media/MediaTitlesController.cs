@@ -43,13 +43,12 @@ public class MediaTitlesController(
         Guid mediaTitleId,
         CancellationToken cancellationToken)
     {
-        var user = await _userManager.GetUserAsync(User);
-        if (user is null)
+        if (TryGetCurrentUserId() is not { } userId)
         {
             return new JsonResult(null) { StatusCode = StatusCodes.Status200OK };
         }
 
-        var state = await _queryService.GetViewerStateAsync(user.Id, mediaTitleId, cancellationToken);
+        var state = await _queryService.GetViewerStateAsync(userId, mediaTitleId, cancellationToken);
         return new JsonResult(state) { StatusCode = StatusCodes.Status200OK };
     }
 
@@ -65,9 +64,8 @@ public class MediaTitlesController(
             return BadRequest(new { error = "Unsupported media status." });
         }
 
-        var user = await _userManager.GetUserAsync(User)
-            ?? throw new UnauthorizedAccessException("User not authenticated");
-        var existing = await _queryService.GetViewerStateAsync(user.Id, mediaTitleId, cancellationToken);
+        var userId = GetCurrentUserId();
+        var existing = await _queryService.GetViewerStateAsync(userId, mediaTitleId, cancellationToken);
         if (existing is not null)
         {
             return Ok(existing);
@@ -85,7 +83,7 @@ public class MediaTitlesController(
         _dbContext.MediaLibraryEntries.Add(new MediaLibraryEntry
         {
             Id = Guid.NewGuid(),
-            UserId = user.Id,
+            UserId = userId,
             MediaTitleId = title.Id,
             Status = request.Status,
             ProgressEpisodes = title.PrimaryProgressDimension == MediaProgressDimensions.Episode ? 0 : null,
@@ -97,9 +95,9 @@ public class MediaTitlesController(
             UpdatedAt = now
         });
         await _dbContext.SaveChangesAsync(cancellationToken);
-        _eventHub.Publish(user.Id);
+        _eventHub.Publish(userId);
 
-        var created = await _queryService.GetViewerStateAsync(user.Id, mediaTitleId, cancellationToken)
+        var created = await _queryService.GetViewerStateAsync(userId, mediaTitleId, cancellationToken)
             ?? throw new InvalidOperationException("Created viewer state could not be loaded.");
         return CreatedAtAction(nameof(GetViewerState), new { mediaTitleId }, created);
     }
@@ -128,10 +126,9 @@ public class MediaTitlesController(
         Guid mediaTitleId,
         CancellationToken cancellationToken)
     {
-        var user = await _userManager.GetUserAsync(User)
-            ?? throw new UnauthorizedAccessException("User not authenticated");
+        var userId = GetCurrentUserId();
         var result = await _episodeIdentityService.ResolveContinueWatchingAsync(
-            user.Id,
+            userId,
             mediaTitleId,
             cancellationToken);
         return result is null
@@ -152,10 +149,9 @@ public class MediaTitlesController(
             return BadRequest(new { error = "ProviderId and ProviderMediaId are required." });
         }
 
-        var user = await _userManager.GetUserAsync(User)
-            ?? throw new UnauthorizedAccessException("User not authenticated");
+        var userId = GetCurrentUserId();
         var result = await _linkService.LinkProviderAsync(
-            user.Id,
+            userId,
             mediaTitleId,
             request.ProviderId,
             request.ProviderMediaId,
@@ -171,14 +167,19 @@ public class MediaTitlesController(
         string providerId,
         CancellationToken cancellationToken)
     {
-        var user = await _userManager.GetUserAsync(User)
-            ?? throw new UnauthorizedAccessException("User not authenticated");
+        var userId = GetCurrentUserId();
         return MapLinkResult(await _linkService.UnlinkProviderAsync(
-            user.Id,
+            userId,
             mediaTitleId,
             providerId,
             cancellationToken));
     }
+
+    private int? TryGetCurrentUserId() =>
+        int.TryParse(_userManager.GetUserId(User), out var userId) ? userId : null;
+
+    private int GetCurrentUserId() =>
+        TryGetCurrentUserId() ?? throw new UnauthorizedAccessException("User not authenticated");
 
     private ActionResult MapLinkResult(MediaLinkResult result)
     {

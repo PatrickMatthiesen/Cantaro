@@ -11,13 +11,10 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewConcurrencyTests : PlaylistUnmatchedReviewTestBase
 {
-    [Fact]
-    public Task ConfirmationLease_SyncBlocksConfirmationUntilRetry() => SyncBlocksConfirmationAsync(false);
-
     [PostgresFact]
-    public Task ConfirmationLease_PostgresSyncBlocksConfirmationUntilRetry() => SyncBlocksConfirmationAsync(true);
+    public Task ConfirmationLease_SyncBlocksConfirmationUntilRetry() => SyncBlocksConfirmationAsync(true);
 
     private static async Task SyncBlocksConfirmationAsync(bool postgres)
     {
@@ -66,11 +63,8 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertExportsConfirmationAsync(scope);
     }
 
-    [Fact]
-    public Task ConfirmationLease_ConfirmationBlocksSync() => ConfirmationBlocksSyncAsync(false);
-
     [PostgresFact]
-    public Task ConfirmationLease_PostgresConfirmationBlocksSync() => ConfirmationBlocksSyncAsync(true);
+    public Task ConfirmationLease_ConfirmationBlocksSync() => ConfirmationBlocksSyncAsync(true);
 
     private static async Task ConfirmationBlocksSyncAsync(bool postgres)
     {
@@ -104,24 +98,13 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertExportsConfirmationAsync(scope);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task ConfirmationLease_CancellationOrErrorReleasesLease(bool cancel) => ReleasesLeaseAsync(false, cancel);
+    public Task ConfirmationLease_CancellationOrErrorReleasesLease(bool cancel) => ReleasesLeaseAsync(true, cancel);
 
     [PostgresFact]
-    public async Task ConfirmationLease_PostgresCancellationAndErrorReleaseLease()
-    {
-        await ReleasesLeaseAsync(true, true);
-        await ReleasesLeaseAsync(true, false);
-    }
-
-    [Fact]
     public Task ConfirmationLease_CancellationAfterLeaseUpdateReleasesLease()
-        => CancellationAfterLeaseUpdateAsync(false);
-
-    [PostgresFact]
-    public Task ConfirmationLease_PostgresCancellationAfterLeaseUpdateReleasesLease()
         => CancellationAfterLeaseUpdateAsync(true);
 
     private static async Task CancellationAfterLeaseUpdateAsync(bool postgres)
@@ -225,9 +208,6 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertReleasedAsync(confirmDb, scope.Playlist.Id);
         await AssertExportsConfirmationAsync(scope);
     }
-
-    private static PlaylistSyncCoordinator Coordinator(ApplicationDbContext db, ReviewResolverProvider provider, ReviewWriter writer)
-        => new(db, [provider], [writer], TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance);
 
     private static async Task AssertBusyAsync(Func<Task> operation)
     {

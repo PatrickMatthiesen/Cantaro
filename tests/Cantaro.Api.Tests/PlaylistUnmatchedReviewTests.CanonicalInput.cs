@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewCanonicalInputTests : PlaylistUnmatchedReviewTestBase
 {
     [PostgresTheory]
     [InlineData("spotify", false)]
@@ -196,8 +196,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.True(await new MusicLibraryQueryService(scope.Db).AddCanonicalSongToPlaylistAsync(trackId, scope.Playlist.Id, scope.UserId, default));
         return (await scope.Db.PlaylistEntries.SingleAsync(e => e.PlaylistId == scope.Playlist.Id), candidate);
     }
+}
 
-    private sealed class CanonicalInputHandler : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected sealed class CanonicalInputHandler : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
     {
         public List<string> Queries { get; } = [];
         public Google.Apis.Http.ConfigurableHttpClient CreateHttpClient(Google.Apis.Http.CreateHttpClientArgs args)
@@ -228,7 +231,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    private sealed partial class Scope
+    protected sealed partial class Scope
     {
         public PlaylistUnmatchedReviewService CanonicalYouTubeReview(CanonicalInputHandler handler)
         {

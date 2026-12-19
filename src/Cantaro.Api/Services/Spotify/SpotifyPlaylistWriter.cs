@@ -23,20 +23,24 @@ public sealed class SpotifyPlaylistWriter(
     public async Task<string> CreatePlaylistAsync(
         PlatformAccountContext account, string name, CancellationToken cancellationToken)
     {
-        SpotifyAccessToken token;
-        ConnectedServiceAccount connectedAccount;
-        SpotifyProfileResponse profile;
+        string accessToken = string.Empty;
+        SpotifyProfileResponse profile = null!;
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
-            await ValidateCreationAsync(account, cancellationToken);
-            token = await tokenManager.GetFreshAccessTokenSnapshotAsync(account, false, cancellationToken);
-            connectedAccount = await ReadActiveAccountAsync(account, token.Version, cancellationToken);
-            RequirePrivateWriteScope(connectedAccount);
-            profile = await apiClient.GetProfileAsync(token.Value, cancellationToken);
-            if (!string.Equals(profile.AccountId ?? profile.Id, connectedAccount.ExternalAccountId, StringComparison.Ordinal))
-                throw new PlatformApiException("spotify_account_changed",
-                    "The connected Spotify account changed. Reconnect Spotify before creating a playlist.", 409);
+            await WithAuthorizedRetryAsync(
+                account,
+                async (tokenValue, connectedAccount, ct) =>
+                {
+                    RequirePrivateWriteScope(connectedAccount);
+                    var fetchedProfile = await apiClient.GetProfileAsync(tokenValue, ct);
+                    if (!string.Equals(fetchedProfile.AccountId ?? fetchedProfile.Id, connectedAccount.ExternalAccountId, StringComparison.Ordinal))
+                        throw new PlatformApiException("spotify_account_changed",
+                            "The connected Spotify account changed. Reconnect Spotify before creating a playlist.", 409);
+                    accessToken = tokenValue;
+                    profile = fetchedProfile;
+                },
+                cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
         }
         catch (ArgumentException ex)
@@ -65,7 +69,7 @@ public sealed class SpotifyPlaylistWriter(
 
         try
         {
-            var created = await apiClient.CreateUnlistedPlaylistAsync(token.Value, name, cancellationToken);
+            var created = await apiClient.CreateUnlistedPlaylistAsync(accessToken, name, cancellationToken);
             if (string.IsNullOrWhiteSpace(created.Id)
                 || created.Id.Length > 100
                 || !created.Id.All(char.IsLetterOrDigit)

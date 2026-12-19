@@ -98,15 +98,14 @@ public sealed class SpotifyCooldown
                 }
 
                 var nextRequestAt = AddSaturating(now, interval);
-                var needsSuccessRecord = await TryClaimAsync(now, nextRequestAt, cancellationToken);
-                if (needsSuccessRecord is { } hasRateLimitHistory)
+                var (claimed, state) = await TryClaimOrReadStateAsync(now, nextRequestAt, cancellationToken);
+                if (claimed is { } hasRateLimitHistory)
                 {
                     _localNextRequestAt = nextRequestAt;
                     return hasRateLimitHistory;
                 }
 
-                var state = await ReadStateAsync(cancellationToken);
-                RememberDeadline(state.NotBefore, state.NotBeforeIsQuotaExceeded);
+                RememberDeadline(state!.NotBefore, state.NotBeforeIsQuotaExceeded);
                 _localNextRequestAt = state.NextRequestAt;
             }
         }
@@ -116,7 +115,8 @@ public sealed class SpotifyCooldown
         }
     }
 
-    private async Task<bool?> TryClaimAsync(DateTimeOffset now, DateTimeOffset nextRequestAt, CancellationToken ct)
+    private async Task<(bool? NeedsSuccessRecord, SpotifyApiGateState? State)> TryClaimOrReadStateAsync(
+        DateTimeOffset now, DateTimeOffset nextRequestAt, CancellationToken ct)
     {
         await using var scope = _scopeFactory!.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -129,7 +129,8 @@ public sealed class SpotifyCooldown
             RETURNING ("NormalMissingRetryAfterCount" <> 0 OR "NormalLastRateLimitAt" IS NOT NULL
                 OR COALESCE("QuotaLastRateLimitAt" <= {quotaResetBefore}, FALSE)) AS "Value"
             """).ToListAsync(ct);
-        return claimed.Count == 0 ? null : claimed[0];
+        if (claimed.Count > 0) return (claimed[0], null);
+        return (null, await ReadStateAsync(db, ct));
     }
 
     public async Task<SpotifyCooldownResult> RecordAsync(
@@ -154,8 +155,10 @@ public sealed class SpotifyCooldown
             for (var attempt = 0; attempt < 32; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var now = _timeProvider.GetUtcNow();
-                var state = await ReadStateAsync(cancellationToken);
+                var state = await ReadStateAsync(db, cancellationToken);
                 var explicitDelay = GetExplicitRetryDelay(retryAfter, now);
                 var lastFailureAt = isQuota ? state.QuotaLastRateLimitAt : state.NormalLastRateLimitAt;
                 var oldCount = isQuota ? state.QuotaMissingRetryAfterCount : state.NormalMissingRetryAfterCount;
@@ -170,8 +173,6 @@ public sealed class SpotifyCooldown
                 var notBefore = extendsDeadline ? candidate : state.NotBefore;
                 var deadlineIsQuota = extendsDeadline ? isQuota : state.NotBeforeIsQuotaExceeded;
 
-                await using var scope = _scopeFactory.CreateAsyncScope();
-                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var query = db.SpotifyApiGateStates.Where(row => row.Id == 1 && row.Version == state.Version);
                 var affected = isQuota
                     ? await query.ExecuteUpdateAsync(setters => setters
@@ -219,8 +220,10 @@ public sealed class SpotifyCooldown
 
         for (var attempt = 0; attempt < 16; attempt++)
         {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var now = _timeProvider.GetUtcNow();
-            var state = await ReadStateAsync(cancellationToken);
+            var state = await ReadStateAsync(db, cancellationToken);
             var resetNormal = state.NotBefore <= now
                 && (state.NormalMissingRetryAfterCount != 0 || state.NormalLastRateLimitAt is not null);
             var resetQuota = state.QuotaLastRateLimitAt is { } quotaAt
@@ -228,8 +231,6 @@ public sealed class SpotifyCooldown
                 && (state.QuotaMissingRetryAfterCount != 0 || state.QuotaLastRateLimitAt is not null);
             if (!resetNormal && !resetQuota) return;
 
-            await using var scope = _scopeFactory.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var query = db.SpotifyApiGateStates.Where(row => row.Id == 1 && row.Version == state.Version);
             var affected = await query.ExecuteUpdateAsync(setters => setters
                 .SetProperty(row => row.NormalMissingRetryAfterCount, resetNormal ? 0 : state.NormalMissingRetryAfterCount)
@@ -250,16 +251,16 @@ public sealed class SpotifyCooldown
                 return _memoryNotBefore > _timeProvider.GetUtcNow() ? _memoryNotBefore : null;
         }
 
-        var state = await ReadStateAsync(cancellationToken);
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var state = await ReadStateAsync(db, cancellationToken);
         RememberDeadline(state.NotBefore, state.NotBeforeIsQuotaExceeded);
         lock (_memoryLock)
             return _memoryNotBefore > _timeProvider.GetUtcNow() ? _memoryNotBefore : null;
     }
 
-    private async Task<SpotifyApiGateState> ReadStateAsync(CancellationToken cancellationToken)
+    private async Task<SpotifyApiGateState> ReadStateAsync(ApplicationDbContext db, CancellationToken cancellationToken)
     {
-        await using var scope = _scopeFactory!.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var state = await db.SpotifyApiGateStates.AsNoTracking().SingleOrDefaultAsync(row => row.Id == 1, cancellationToken);
         if (state is not null) return state;
 
@@ -272,7 +273,7 @@ public sealed class SpotifyCooldown
             .OrderByDescending(link => link.NextAttemptAt)
             .Select(link => new { link.NextAttemptAt, link.LastSyncStatus })
             .FirstOrDefaultAsync(cancellationToken);
-        db.SpotifyApiGateStates.Add(new SpotifyApiGateState
+        var created = new SpotifyApiGateState
         {
             Id = 1,
             NotBefore = legacyCooldown?.NextAttemptAt is { } deadline && deadline > now
@@ -282,20 +283,21 @@ public sealed class SpotifyCooldown
             NotBeforeIsQuotaExceeded = legacyCooldown?.LastSyncStatus == "quota_limited",
             UpdatedAt = now,
             Version = 0
-        });
+        };
+        db.SpotifyApiGateStates.Add(created);
         try
         {
             await db.SaveChangesAsync(cancellationToken);
+            db.Entry(created).State = EntityState.Detached;
+            return created;
         }
         catch (DbUpdateException)
         {
             // A concurrent first request inserted the singleton row.
+            db.Entry(created).State = EntityState.Detached;
+            return await db.SpotifyApiGateStates.AsNoTracking()
+                .SingleAsync(row => row.Id == 1, cancellationToken);
         }
-
-        await using var reloadScope = _scopeFactory!.CreateAsyncScope();
-        var reloadDb = reloadScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        return await reloadDb.SpotifyApiGateStates.AsNoTracking()
-            .SingleAsync(row => row.Id == 1, cancellationToken);
     }
 
     private TimeSpan RecordMemory(RetryConditionHeaderValue? retryAfter, bool isQuotaExceeded)

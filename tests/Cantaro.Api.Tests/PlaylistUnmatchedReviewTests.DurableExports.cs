@@ -9,25 +9,20 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewDurableExportsTests : PlaylistUnmatchedReviewTestBase
 {
-    public static IEnumerable<object[]> DurableExportHistoryCases(bool postgres)
+    public static IEnumerable<object[]> DurableExportHistoryCases()
     {
         foreach (var service in new[] { "spotify", "youtube" })
         foreach (var history in new[] { "delete", "remove" })
         foreach (var read in new[] { "provider", "preview", "import" })
-            yield return [service, history, read, postgres];
+            yield return [service, history, read];
     }
 
-    [Theory]
-    [MemberData(nameof(DurableExportHistoryCases), false)]
-    public Task DurableExport_ProductionReadsRejectForgottenScopedExports(string service, string history, string read, bool postgres)
-        => CheckDurableExportHistoryAsync(service, history, read, postgres);
-
     [PostgresTheory]
-    [MemberData(nameof(DurableExportHistoryCases), true)]
-    public Task DurableExport_PostgresProductionReadsRejectForgottenScopedExports(string service, string history, string read, bool postgres)
-        => CheckDurableExportHistoryAsync(service, history, read, postgres);
+    [MemberData(nameof(DurableExportHistoryCases))]
+    public Task DurableExport_ProductionReadsRejectForgottenScopedExports(string service, string history, string read)
+        => CheckDurableExportHistoryAsync(service, history, read, postgres: true);
 
     private static async Task CheckDurableExportHistoryAsync(string service, string history, string read, bool postgres)
     {
@@ -97,22 +92,17 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.False(await persisted.PlaylistEntries.AnyAsync(entry => entry.PlaylistId == target.Id));
     }
 
-    public static IEnumerable<object[]> DurableExportFailureCases(bool postgres)
+    public static IEnumerable<object[]> DurableExportFailureCases()
     {
         foreach (var service in new[] { "spotify", "youtube" })
         foreach (var failure in new[] { "before", "after", "cancel" })
-            yield return [service, failure, postgres];
+            yield return [service, failure];
     }
 
-    [Theory]
-    [MemberData(nameof(DurableExportFailureCases), false)]
-    public Task DurableExport_AttemptIsCommittedBeforeFailedOrCancelledWrite(string service, string failure, bool postgres)
-        => CheckDurableExportFailureAsync(service, failure, postgres);
-
     [PostgresTheory]
-    [MemberData(nameof(DurableExportFailureCases), true)]
-    public Task DurableExport_PostgresAttemptIsCommittedBeforeFailedOrCancelledWrite(string service, string failure, bool postgres)
-        => CheckDurableExportFailureAsync(service, failure, postgres);
+    [MemberData(nameof(DurableExportFailureCases))]
+    public Task DurableExport_AttemptIsCommittedBeforeFailedOrCancelledWrite(string service, string failure)
+        => CheckDurableExportFailureAsync(service, failure, postgres: true);
 
     private static async Task CheckDurableExportFailureAsync(string service, string failure, bool postgres)
     {
@@ -161,22 +151,17 @@ public sealed partial class PlaylistUnmatchedReviewTests
         Assert.Single(await persisted.PlaylistExportAttempts.ToArrayAsync());
     }
 
-    public static IEnumerable<object[]> DurableExportScopeCases(bool postgres)
+    public static IEnumerable<object[]> DurableExportScopeCases()
     {
         foreach (var service in new[] { "spotify", "youtube" })
         foreach (var scope in new[] { "same", "reconnect", "account", "user", "remote", "service", "recording", "observation" })
-            yield return [service, scope, postgres];
+            yield return [service, scope];
     }
 
-    [Theory]
-    [MemberData(nameof(DurableExportScopeCases), false)]
-    public Task DurableExport_ExactReadScopeAndIndependentEvidence(string service, string scopeChange, bool postgres)
-        => CheckDurableExportScopeAsync(service, scopeChange, postgres);
-
     [PostgresTheory]
-    [MemberData(nameof(DurableExportScopeCases), true)]
-    public Task DurableExport_PostgresExactReadScopeAndIndependentEvidence(string service, string scopeChange, bool postgres)
-        => CheckDurableExportScopeAsync(service, scopeChange, postgres);
+    [MemberData(nameof(DurableExportScopeCases))]
+    public Task DurableExport_ExactReadScopeAndIndependentEvidence(string service, string scopeChange)
+        => CheckDurableExportScopeAsync(service, scopeChange, postgres: true);
 
     private static async Task CheckDurableExportScopeAsync(string service, string scopeChange, bool postgres)
     {
@@ -262,17 +247,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    [Theory]
-    [InlineData("spotify", false)]
-    [InlineData("youtube", false)]
-    public Task DurableExport_DeduplicatesOccurrencesAndRetainsReplacedIdsWithoutRenewingAuthority(string service, bool postgres)
-        => CheckDurableExportReplacementAsync(service, postgres);
-
     [PostgresTheory]
-    [InlineData("spotify", true)]
-    [InlineData("youtube", true)]
-    public Task DurableExport_PostgresDeduplicatesOccurrencesAndRetainsReplacedIdsWithoutRenewingAuthority(string service, bool postgres)
-        => CheckDurableExportReplacementAsync(service, postgres);
+    [InlineData("spotify")]
+    [InlineData("youtube")]
+    public Task DurableExport_DeduplicatesOccurrencesAndRetainsReplacedIdsWithoutRenewingAuthority(string service)
+        => CheckDurableExportReplacementAsync(service, postgres: true);
 
     private static async Task CheckDurableExportReplacementAsync(string service, bool postgres)
     {
@@ -413,17 +392,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    [Theory]
-    [InlineData("spotify", false)]
-    [InlineData("youtube", false)]
-    public Task DurableExport_UnchangedApprovedExportRetainsProvenanceAfterDeletion(string service, bool postgres)
-        => CheckUnchangedApprovedExportAsync(service, postgres);
-
     [PostgresTheory]
-    [InlineData("spotify", true)]
-    [InlineData("youtube", true)]
-    public Task DurableExport_PostgresUnchangedApprovedExportRetainsProvenanceAfterDeletion(string service, bool postgres)
-        => CheckUnchangedApprovedExportAsync(service, postgres);
+    [InlineData("spotify")]
+    [InlineData("youtube")]
+    public Task DurableExport_UnchangedApprovedExportRetainsProvenanceAfterDeletion(string service)
+        => CheckUnchangedApprovedExportAsync(service, postgres: true);
 
     private static async Task CheckUnchangedApprovedExportAsync(string service, bool postgres)
     {

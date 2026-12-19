@@ -38,32 +38,31 @@ public sealed class MusicRecognitionController(
         if (!string.Equals(request.Site, "youtube", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(request.Site, "youtube_music", StringComparison.OrdinalIgnoreCase))
             return BadRequest(new { error = "Unsupported YouTube site." });
-        var user = await userManager.GetUserAsync(User);
-        if (user is null) return Unauthorized();
+        if (!int.TryParse(userManager.GetUserId(User), out var userId)) return Unauthorized();
 
         var existing = await dbContext.TrackObservations.Include(o => o.ProviderCatalogItem)
-            .FirstOrDefaultAsync(x => x.OwnerUserId == user.Id && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
+            .FirstOrDefaultAsync(x => x.OwnerUserId == userId && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
         var associations = new ProviderRecordingAssociations(dbContext, matchingOptions?.Value);
         var reconciler = new PlaylistCanonicalReconciliationService(dbContext);
         if (existing?.MatchStatus == TrackMatchingStatuses.NotMusic)
             return Ok(NotMusicResponse());
         if (existing is { TrackId: { } existingTrackId }
-            && await associations.CanReuseObservationResultAsync(existing, user.Id, cancellationToken))
-            return Ok(await BuildMatchedResponse(existingTrackId, user.Id, cancellationToken));
+            && await associations.CanReuseObservationResultAsync(existing, userId, cancellationToken))
+            return Ok(await BuildMatchedResponse(existingTrackId, userId, cancellationToken));
 
         if (existing is null || existing.TrackId is null)
         {
             var source = await associations.FindUsableAsync("youtube", videoId, cancellationToken);
-            if (source is not null) return Ok(await BuildMatchedResponse(source.TrackId!.Value, user.Id, cancellationToken));
+            if (source is not null) return Ok(await BuildMatchedResponse(source.TrackId!.Value, userId, cancellationToken));
         }
-        if (ObservationInput.Read(existing, user.Id, DateTimeOffset.UtcNow) is not null)
+        if (ObservationInput.Read(existing, userId, DateTimeOffset.UtcNow) is not null)
         {
             await RefreshAndQueueAsync(existing!, associations, reconciler, cancellationToken);
-            return Ok(await CurrentResponseAsync(existing!, user.Id, cancellationToken));
+            return Ok(await CurrentResponseAsync(existing!, userId, cancellationToken));
         }
 
         YouTubeVideoMetadataDto? metadata = null;
-        try { metadata = await youtubeService.GetVideoMetadataAsync(user.Id, videoId, cancellationToken); }
+        try { metadata = await youtubeService.GetVideoMetadataAsync(userId, videoId, cancellationToken); }
         catch (Google.GoogleApiException) { }
         if (metadata is null)
         {
@@ -81,7 +80,7 @@ public sealed class MusicRecognitionController(
             metadata.ChannelTitle);
         var observation = existing ?? new TrackObservation
         {
-            Id = Guid.NewGuid(), OwnerUserId = user.Id, SourceType = "youtube", ExternalId = videoId,
+            Id = Guid.NewGuid(), OwnerUserId = userId, SourceType = "youtube", ExternalId = videoId,
             Title = parsedMetadata.DisplayTitle,
             Artist = parsedMetadata.DisplayArtist,
             ThumbnailUrl = metadata.ThumbnailUrl,
@@ -106,12 +105,12 @@ public sealed class MusicRecognitionController(
             {
                 dbContext.Entry(observation).State = EntityState.Detached;
                 observation = await dbContext.TrackObservations.Include(o => o.ProviderCatalogItem)
-                    .SingleAsync(x => x.OwnerUserId == user.Id && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
+                    .SingleAsync(x => x.OwnerUserId == userId && x.SourceType == "youtube" && x.ExternalId == videoId, cancellationToken);
             }
         }
 
         await RefreshAndQueueAsync(observation, associations, reconciler, cancellationToken);
-        return Ok(await CurrentResponseAsync(observation, user.Id, cancellationToken));
+        return Ok(await CurrentResponseAsync(observation, userId, cancellationToken));
     }
 
     private async Task RefreshAndQueueAsync(TrackObservation observation, ProviderRecordingAssociations associations,

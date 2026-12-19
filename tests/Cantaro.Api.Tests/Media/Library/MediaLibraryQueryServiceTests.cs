@@ -272,6 +272,72 @@ public class MediaLibraryQueryServiceTests
         Assert.Equal("Episode 1", result.NextReleaseLabel);
     }
 
+    [Fact]
+    public async Task GetLibraryAsync_AggregatesAvailableReleasedCountsWithoutTrackingAndHandlesOutOfRangePages()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var user = TestUserFactory.Create(308, "availability@example.test");
+        var dubAndSub = MakeTitle("Dub And Sub");
+        var subOnly = MakeTitle("Sub Only");
+        db.AddRange(
+            user,
+            new UserSettings { UserId = user.Id, PreferredMediaReleaseTrack = "dub:en" },
+            dubAndSub,
+            subOnly,
+            MakeEntry(user.Id, dubAndSub, 1),
+            MakeEntry(user.Id, subOnly, 1),
+            new MediaEpisode
+            {
+                Id = Guid.NewGuid(),
+                MediaTitleId = dubAndSub.Id,
+                EpisodeNumber = 12,
+                AvailableSubtitleLanguageCodes = ["en"],
+                AvailableAudioLanguageCodes = ["ja"]
+            },
+            new MediaEpisode
+            {
+                Id = Guid.NewGuid(),
+                MediaTitleId = dubAndSub.Id,
+                EpisodeNumber = 8,
+                AvailableSubtitleLanguageCodes = ["en"],
+                AvailableAudioLanguageCodes = ["EN"]
+            },
+            new MediaEpisode
+            {
+                Id = Guid.NewGuid(),
+                MediaTitleId = subOnly.Id,
+                EpisodeNumber = 5,
+                AvailableSubtitleLanguageCodes = ["en"],
+                AvailableAudioLanguageCodes = ["ja"]
+            });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var service = new MediaLibraryQueryService(db);
+        var page = await service.GetLibraryAsync(user.Id, new()
+        {
+            SortBy = "title",
+            SortDir = "asc"
+        }, CancellationToken.None);
+
+        Assert.Equal(2, page.TotalCount);
+        Assert.Equal(8, Assert.Single(page.Items, item => item.MediaTitleId == dubAndSub.Id).AvailableReleasedCount);
+        Assert.Equal(5, Assert.Single(page.Items, item => item.MediaTitleId == subOnly.Id).AvailableReleasedCount);
+        Assert.Empty(db.ChangeTracker.Entries());
+
+        var emptyPage = await service.GetLibraryAsync(user.Id, new()
+        {
+            Page = 5,
+            PageSize = 10
+        }, CancellationToken.None);
+
+        Assert.Equal(2, emptyPage.TotalCount);
+        Assert.Empty(emptyPage.Items);
+        Assert.Empty(db.ChangeTracker.Entries());
+    }
+
     private static async Task<(ApplicationDbContext Db, SqliteConnection Connection)> CreateDbAsync()
     {
         var connection = new SqliteConnection("Data Source=:memory:");

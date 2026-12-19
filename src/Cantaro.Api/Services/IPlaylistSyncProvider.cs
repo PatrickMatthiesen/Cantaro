@@ -10,7 +10,8 @@ public sealed record PlaylistRemoteTrack(
     int Position,
     bool IsAvailable = true,
     PlaylistDestinationBinding? DestinationBinding = null,
-    [property: System.Text.Json.Serialization.JsonIgnore] PlaylistReadScope? ReadScope = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] PlaylistReadScope? ReadScope = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? RemoteItemId = null);
 
 public sealed record PlaylistRemoteSnapshot(
     string Id,

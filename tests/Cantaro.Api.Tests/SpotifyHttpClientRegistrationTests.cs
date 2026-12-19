@@ -4,10 +4,12 @@ using Cantaro.Api.Configuration;
 using Cantaro.Api.Data;
 using Cantaro.Api.Services;
 using Cantaro.Api.Services.Spotify;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Http.Resilience;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -60,6 +62,57 @@ public sealed class SpotifyHttpClientRegistrationTests
         Assert.Equal(503, failure.StatusCode);
         Assert.Equal(1, handler.RequestCount);
         Assert.Equal(["spotify:track:track1"], handler.AppliedUris);
+    }
+
+    [Fact]
+    public async Task AddSpotifyApiClient_RegistersSharedCooldownAndDisablesAppendRetries()
+    {
+        var connectionString = $"Data Source=cantaro-spotify-reg-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+        await using var sentinel = new SqliteConnection(connectionString);
+        await sentinel.OpenAsync();
+        var handler = new PlaylistAppendHandler(HttpStatusCode.ServiceUnavailable);
+        var services = new ServiceCollection();
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+        services.AddDbContext<ApplicationDbContext>(options => options.UseSqlite(connectionString));
+        services.AddLogging();
+        services.Configure<SpotifyOptions>(_ => { });
+        services.ConfigureHttpClientDefaults(client => client.AddStandardResilienceHandler());
+        services.AddSingleton<ISpotifyRetryDelay, NoDelay>();
+        services.AddSpotifyApiClient().ConfigurePrimaryHttpMessageHandler(() => handler);
+        await using var provider = services.BuildServiceProvider();
+        await using (var initScope = provider.CreateAsyncScope())
+            await initScope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.EnsureCreatedAsync();
+
+        var cooldown = provider.GetRequiredService<SpotifyCooldown>();
+        await using var scope = provider.CreateAsyncScope();
+        Assert.Same(cooldown, scope.ServiceProvider.GetRequiredService<SpotifyCooldown>());
+        var first = provider.GetRequiredService<SpotifyApiClient>();
+        var second = scope.ServiceProvider.GetRequiredService<SpotifyApiClient>();
+        Assert.NotSame(first, second);
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            first.AddPlaylistItemsAsync("access-token", "playlist1", ["track1"], CancellationToken.None));
+        Assert.Equal(503, failure.StatusCode);
+        Assert.Equal(1, handler.RequestCount);
+        Assert.Equal(["spotify:track:track1"], handler.AppliedUris);
+    }
+
+    [Fact]
+    public void AddSpotifyApiClient_ValidatesRequestGateOptions()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Spotify:RequestGate:RequestInterval"] = "00:00:00"
+            })
+            .Build();
+        var services = new ServiceCollection();
+        services.AddSingleton<IConfiguration>(configuration);
+        services.AddSpotifyApiClient();
+        using var provider = services.BuildServiceProvider();
+
+        Assert.Throws<OptionsValidationException>(() =>
+            provider.GetRequiredService<IOptions<SpotifyRequestGateOptions>>().Value);
     }
 
     private static ServiceProvider CreateProvider(PostgresTestSchema schema, HttpMessageHandler handler)

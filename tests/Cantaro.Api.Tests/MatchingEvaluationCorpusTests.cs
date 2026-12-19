@@ -9,7 +9,8 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed class MatchingEvaluationCorpusTests
+public sealed class MatchingEvaluationCorpusTests(MatchingEvaluationCorpusTests.CorpusDbFixture dbFixture)
+    : IClassFixture<MatchingEvaluationCorpusTests.CorpusDbFixture>
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -93,16 +94,7 @@ public sealed class MatchingEvaluationCorpusTests
     [MemberData(nameof(Cases))]
     public async Task Corpus_ProducesExpectedSafetyDecision(MatchingEvaluationCase testCase)
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlite(connection)
-            .Options;
-        await using var dbContext = new ApplicationDbContext(options);
-        await dbContext.Database.EnsureCreatedAsync();
-        dbContext.Users.Add(TestUserFactory.Create(900001, "matching-corpus@example.test"));
-        await dbContext.SaveChangesAsync();
+        await using var dbContext = await dbFixture.CreateCleanContextAsync();
 
         var observation = new TrackObservation
         {
@@ -201,6 +193,44 @@ public sealed class MatchingEvaluationCorpusTests
                 .ToArray();
 
             return Task.FromResult(results);
+        }
+    }
+
+    public sealed class CorpusDbFixture : IAsyncLifetime
+    {
+        private readonly SqliteConnection _connection = new("Data Source=:memory:");
+        private DbContextOptions<ApplicationDbContext>? _options;
+
+        public async Task InitializeAsync()
+        {
+            await _connection.OpenAsync();
+            _options = new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseSqlite(_connection)
+                .Options;
+            await using var db = new ApplicationDbContext(_options);
+            await db.Database.EnsureCreatedAsync();
+            db.Users.Add(TestUserFactory.Create(900001, "matching-corpus@example.test"));
+            await db.SaveChangesAsync();
+        }
+
+        public async Task<ApplicationDbContext> CreateCleanContextAsync()
+        {
+            var db = new ApplicationDbContext(_options!);
+            await db.TrackObservations.ExecuteUpdateAsync(setters =>
+                setters.SetProperty(observation => observation.AcceptedCandidateId, (Guid?)null));
+            await db.TrackResolutionCandidates.ExecuteDeleteAsync();
+            await db.TrackObservations.ExecuteDeleteAsync();
+            await db.TrackArtistCredits.ExecuteDeleteAsync();
+            await db.ProviderCatalogItems.ExecuteDeleteAsync();
+            await db.ArtistProviderLinks.ExecuteDeleteAsync();
+            await db.Artists.ExecuteDeleteAsync();
+            await db.Tracks.ExecuteDeleteAsync();
+            return db;
+        }
+
+        public async Task DisposeAsync()
+        {
+            await _connection.DisposeAsync();
         }
     }
 }

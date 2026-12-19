@@ -464,15 +464,6 @@ public sealed class MediaEpisodeIdentityRemappingPolicyTests
         Assert.Empty(fixture.Db.MediaProviderEpisodeMappings);
     }
 
-    [Fact]
-    public async Task SqliteRevalidatesProgressAfterConcurrentMappingEdit()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await using var editor = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlite(fixture.Db.Database.GetConnectionString()).Options);
-        await AssertProgressRevalidatesAsync(fixture.Db, editor);
-    }
-
     internal static async Task AssertProgressRevalidatesAsync(ApplicationDbContext watchDb, ApplicationDbContext editor)
     {
         var now = DateTimeOffset.UtcNow;

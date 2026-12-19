@@ -37,9 +37,8 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
     public ApplicationDbContext Db { get; }
     public DbContextOptions<ApplicationDbContext> Options { get; }
 
-    private static string GetAdminConnectionString()
+    internal static string ValidateConnectionString(string? raw)
     {
-        var raw = Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES");
         if (string.IsNullOrWhiteSpace(raw)) throw new InvalidOperationException("CANTARO_TEST_POSTGRES is required.");
         var admin = new NpgsqlConnectionStringBuilder(raw);
         if (admin.Host is not ("localhost" or "127.0.0.1" or "::1"))
@@ -50,6 +49,9 @@ internal sealed class PostgresTestSchema : IAsyncDisposable
 
         return admin.ConnectionString;
     }
+
+    private static string GetAdminConnectionString()
+        => ValidateConnectionString(Environment.GetEnvironmentVariable("CANTARO_TEST_POSTGRES"));
 
     // Use reusable: false for tests that change database definitions.
     public static Task<PostgresTestSchema> CreateAsync(

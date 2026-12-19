@@ -102,4 +102,29 @@ public class MediaLibraryImportQueueTests
         Assert.True(queue.TryGetLatestEvent(123, first.ImportId, out var latestEvent));
         Assert.Equal("queued", latestEvent?.Status);
     }
+
+    [Fact]
+    public async Task CancelPaused_ClearsPausedImportAndCompleteIgnoresStaleWorkItem()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var queue = new MediaLibraryImportQueue();
+        var first = await queue.EnqueueAsync(123, "simkl", timeout.Token);
+        await using var queued = queue.ReadAllAsync(timeout.Token).GetAsyncEnumerator();
+        Assert.True(await queued.MoveNextAsync());
+        queue.Pause(first, queue.GetReconnectVersion(first));
+
+        Assert.True(queue.CancelPaused(123, "SIMKL"));
+        Assert.False(queue.CancelPaused(123, "simkl"));
+        Assert.True(queue.TryGetLatestEvent(123, first.ImportId, out var failedEvent));
+        Assert.Equal("failed", failedEvent?.Status);
+        Assert.Contains("disconnected", failedEvent?.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        var second = await queue.EnqueueAsync(123, "simkl", timeout.Token);
+        Assert.NotEqual(first.ImportId, second.ImportId);
+
+        // Stale completion for the cancelled import must not evict the new active import.
+        queue.Complete(first);
+        var reused = await queue.EnqueueAsync(123, "simkl", timeout.Token);
+        Assert.Equal(second.ImportId, reused.ImportId);
+    }
 }

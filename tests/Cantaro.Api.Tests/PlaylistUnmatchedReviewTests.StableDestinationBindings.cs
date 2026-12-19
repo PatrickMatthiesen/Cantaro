@@ -7,9 +7,9 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewStableDestinationBindingsTests : PlaylistUnmatchedReviewTestBase
 {
-    [Theory]
+    [PostgresTheory]
     [InlineData(true, "artwork")]
     [InlineData(false, "artwork")]
     [InlineData(true, "title")]
@@ -17,7 +17,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
     [InlineData(true, "duration")]
     [InlineData(false, "duration")]
     public Task AcknowledgedDestination_MetadataUpdatePreservesOriginalMembership(bool manual, string update)
-        => MetadataUpdatePreservesOriginalMembershipAsync(manual, update);
+        => MetadataUpdatePreservesOriginalMembershipAsync(manual, update, postgres: true);
 
     private static async Task MetadataUpdatePreservesOriginalMembershipAsync(bool manual, string update, bool postgres = false)
     {
@@ -56,13 +56,13 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertDestinationRemainsScopedAsync(scope);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)]
     [InlineData(false, true)]
     public Task AcknowledgedDestination_RepeatedRemoteIdNormalizesBeforeMerge(bool manual, bool duplicates)
-        => RepeatedRemoteIdNormalizesBeforeMergeAsync(manual, duplicates);
+        => RepeatedRemoteIdNormalizesBeforeMergeAsync(manual, duplicates, postgres: true);
 
     private static async Task RepeatedRemoteIdNormalizesBeforeMergeAsync(bool manual, bool duplicates, bool postgres = false)
     {
@@ -85,13 +85,13 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await AssertDestinationRemainsScopedAsync(scope);
     }
 
-    [Theory]
+    [PostgresTheory]
     [InlineData(true, true)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(false, false)]
     public Task AcknowledgedDestination_RealRemovalOnEitherSidePropagates(bool manual, bool removeLocal)
-        => RealRemovalOnEitherSidePropagatesAsync(manual, removeLocal);
+        => RealRemovalOnEitherSidePropagatesAsync(manual, removeLocal, postgres: true);
 
     private static async Task RealRemovalOnEitherSidePropagatesAsync(bool manual, bool removeLocal, bool postgres = false)
     {
@@ -111,20 +111,6 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
         Assert.Equal(removeLocal ? 2 : 1, writer.Writes.Count);
         await AssertDestinationRemainsScopedAsync(scope);
-    }
-
-    [PostgresFact]
-    public async Task AcknowledgedDestination_PostgresMetadataDuplicatesAndRemovalMatrix()
-    {
-        foreach (var manual in new[] { true, false })
-        {
-            foreach (var update in new[] { "artwork", "title", "duration" })
-                await MetadataUpdatePreservesOriginalMembershipAsync(manual, update, postgres: true);
-            foreach (var duplicates in new[] { true, false })
-                await RepeatedRemoteIdNormalizesBeforeMergeAsync(manual, duplicates, postgres: true);
-            foreach (var removeLocal in new[] { true, false })
-                await RealRemovalOnEitherSidePropagatesAsync(manual, removeLocal, postgres: true);
-        }
     }
 
     [Theory]
@@ -281,8 +267,11 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
         Assert.Equal(2, writer.Writes.Count);
     }
+}
 
-    private static async Task<(ReviewResolverProvider Provider, ReviewWriter Writer)> ExportScopedDestinationAsync(Scope scope, bool manual)
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected static async Task<(ReviewResolverProvider Provider, ReviewWriter Writer)> ExportScopedDestinationAsync(Scope scope, bool manual)
     {
         // PostgreSQL normalizes JSON metadata. Confirm against persisted evidence.
         scope.Db.ChangeTracker.Clear();
@@ -308,7 +297,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         return (provider, writer);
     }
 
-    private static async Task RunDestinationSyncAsync(Scope scope, ReviewResolverProvider provider, ReviewWriter writer)
+    protected static async Task RunDestinationSyncAsync(Scope scope, ReviewResolverProvider provider, ReviewWriter writer)
     {
         scope.Db.ChangeTracker.Clear();
         var coordinator = new PlaylistSyncCoordinator(scope.Db, [provider], [writer], TimeProvider.System,
@@ -316,7 +305,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default);
     }
 
-    private static async Task AssertDestinationRemainsScopedAsync(Scope scope)
+    protected static async Task AssertDestinationRemainsScopedAsync(Scope scope)
     {
         Assert.False(await scope.Db.ProviderCatalogItems.AnyAsync(item => item.SourceType == "youtube" && item.ExternalId == "chosen-id"));
         Assert.Null((await scope.Db.TrackObservations.SingleAsync(item => item.SourceType == "youtube" && item.ExternalId == "chosen-id")).TrackId);

@@ -37,24 +37,33 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
             var ids = provenance.Select(item => item.ObservationId).OfType<Guid>().Distinct()
                 .Where(id => !_supportingObservations.ContainsKey(id)).ToArray();
             if (ids.Length == 0) break;
-            frontier = await db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem)
-                .Where(item => item.OwnerUserId == ownerId && ids.Contains(item.Id)).ToArrayAsync(ct);
-            foreach (var id in ids) _supportingObservations.Add(id, null);
-            foreach (var observation in frontier) _supportingObservations[observation.Id] = observation;
+            var nextFrontier = new List<TrackObservation>();
+            foreach (var chunk in ids.Chunk(256))
+            {
+                var loaded = await db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem)
+                    .Where(item => item.OwnerUserId == ownerId && chunk.Contains(item.Id)).ToListAsync(ct);
+                foreach (var id in chunk) _supportingObservations.Add(id, null);
+                foreach (var observation in loaded)
+                {
+                    _supportingObservations[observation.Id] = observation;
+                    nextFrontier.Add(observation);
+                }
+            }
+            frontier = [.. nextFrontier];
         }
         var acceptedIds = candidateIds.Where(id => !_acceptedCandidates.ContainsKey(id)).ToArray();
-        if (acceptedIds.Length > 0)
+        foreach (var chunk in acceptedIds.Chunk(256))
         {
             var candidates = await db.TrackResolutionCandidates.AsNoTracking().Include(item => item.ProviderCatalogItem)
-                .Where(item => acceptedIds.Contains(item.Id) && item.TrackObservation!.OwnerUserId == ownerId).ToArrayAsync(ct);
-            foreach (var id in acceptedIds) _acceptedCandidates.Add(id, null);
+                .Where(item => chunk.Contains(item.Id) && item.TrackObservation!.OwnerUserId == ownerId).ToListAsync(ct);
+            foreach (var id in chunk) _acceptedCandidates.Add(id, null);
             foreach (var candidate in candidates) _acceptedCandidates[candidate.Id] = candidate;
         }
         var providerIds = catalogIds.Where(id => !_catalogEvidence.ContainsKey(id)).ToArray();
-        if (providerIds.Length > 0)
+        foreach (var chunk in providerIds.Chunk(256))
         {
-            var sources = await db.ProviderCatalogItems.AsNoTracking().Where(item => providerIds.Contains(item.Id)).ToArrayAsync(ct);
-            foreach (var id in providerIds) _catalogEvidence.Add(id, null);
+            var sources = await db.ProviderCatalogItems.AsNoTracking().Where(item => chunk.Contains(item.Id)).ToListAsync(ct);
+            foreach (var id in chunk) _catalogEvidence.Add(id, null);
             foreach (var source in sources) _catalogEvidence[source.Id] = source;
         }
     }

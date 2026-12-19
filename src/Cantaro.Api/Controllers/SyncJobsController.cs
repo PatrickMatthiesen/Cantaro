@@ -441,10 +441,12 @@ public sealed class SyncJobsController(
         return (job is not null, job);
     }
 
-    private async Task<int> GetCurrentUserIdAsync()
+    private Task<int> GetCurrentUserIdAsync()
     {
-        var user = await _userManager.GetUserAsync(User);
-        return user?.Id ?? throw new UnauthorizedAccessException("User not authenticated");
+        var rawUserId = _userManager.GetUserId(User);
+        if (int.TryParse(rawUserId, out var userId))
+            return Task.FromResult(userId);
+        throw new UnauthorizedAccessException("User not authenticated");
     }
 
     internal static MusicSyncJobResponse ToResponse(MusicSyncJob job)

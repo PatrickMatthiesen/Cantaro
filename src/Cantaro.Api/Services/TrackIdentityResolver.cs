@@ -230,6 +230,8 @@ public sealed class TrackIdentityResolver
         batch ??= CreateOwnerBatch(ownerId);
         var scoredCandidates = new List<TrackMatchScoredCandidate>();
         var byIdentity = new Dictionary<(string Source, string Id), TrackObservation>();
+        // Any candidate above the score floor can affect recording identity families,
+        // including cross-provider ISRC consensus between different titles.
         foreach (var prepared in await batch.GetCandidatesAsync(cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -274,9 +276,10 @@ public sealed class TrackIdentityResolver
 
     internal sealed class OwnerObservationBatch(ApplicationDbContext db, TrackMatchingOptions options, int ownerId)
     {
-        private Dictionary<Guid, PreparedObservation>? _stored;
+        private IReadOnlyList<PreparedObservation>? _stored;
         private readonly Dictionary<Guid, PreparedObservation?> _tracked = [];
         private readonly Dictionary<(string Source, string Id), TrackObservation> _trackedBySource = [];
+
         internal ProviderRecordingAssociations Associations { get; } = new(db, options);
         internal int OwnerId => ownerId;
 
@@ -284,6 +287,7 @@ public sealed class TrackIdentityResolver
         {
             if (observation.OwnerUserId != ownerId) return;
             _trackedBySource[(observation.SourceType, observation.ExternalId)] = observation;
+            // Keep the ID even when the new state is ineligible. It supersedes the stored row.
             _tracked[observation.Id] = Prepare(observation);
         }
 
@@ -295,25 +299,38 @@ public sealed class TrackIdentityResolver
             {
                 foreach (var observation in db.TrackObservations.Local)
                     Refresh(observation);
+
                 var observations = await db.TrackObservations.AsNoTracking()
-                    .Where(item => item.OwnerUserId == ownerId && item.InputKind == ObservationInputKind.Private
-                        && item.TrackId != null && item.Title != null && item.Title.Trim() != "")
-                    .OrderBy(item => item.Id).ToListAsync(ct);
-                await Associations.LoadReuseEvidenceAsync(observations.Concat(_tracked.Values
-                    .OfType<PreparedObservation>().Select(item => item.Observation)), ownerId, ct);
-                _stored = observations.Select(Prepare).OfType<PreparedObservation>()
-                    .ToDictionary(item => item.Observation.Id);
+                    .Where(item => item.OwnerUserId == ownerId
+                        && item.InputKind == ObservationInputKind.Private
+                        && item.TrackId != null
+                        && item.Title != null && item.Title.Trim() != ""
+                        && (item.MatchStatus == TrackMatchingStatuses.Matched
+                            || (item.MatchStatus == TrackMatchingStatuses.Pending
+                                && item.MatchProvenanceJson == null
+                                && item.AcceptedCandidateId == null)))
+                    .OrderBy(item => item.Id)
+                    .ToListAsync(ct);
+                var stored = observations.Where(item => !_tracked.ContainsKey(item.Id))
+                    .Select(Prepare).OfType<PreparedObservation>().ToArray();
+                await Associations.LoadReuseEvidenceAsync(
+                    _tracked.Values.OfType<PreparedObservation>().Concat(stored).Select(item => item.Observation),
+                    ownerId, ct);
+                _stored = stored;
             }
 
             return _tracked.Values.OfType<PreparedObservation>()
-                .Concat(_stored.Values.Where(item => !_tracked.ContainsKey(item.Observation.Id)));
+                .Concat(_stored.Where(item => !_tracked.ContainsKey(item.Observation.Id)));
         }
 
         private PreparedObservation? Prepare(TrackObservation observation)
         {
             if (observation.InputKind != ObservationInputKind.Private || observation.TrackId is null
+                || (observation.MatchStatus != TrackMatchingStatuses.Matched
+                    && !ProviderRecordingAssociations.IsLegacyPrivateResult(observation))
                 || ObservationInput.Read(observation, ownerId, DateTimeOffset.UtcNow) is not { } input)
                 return null;
+
             var candidate = ToSearchCandidate(input);
             return new(observation, candidate, TrackMatchScorer.ParseCandidate(candidate));
         }

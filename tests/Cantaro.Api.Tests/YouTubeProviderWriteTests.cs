@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -45,12 +46,16 @@ public sealed class YouTubeProviderWriteTests
         Assert.Equal(0, scope.Wire.Writes);
     }
 
-    [Fact]
-    public async Task GuardedWriteReadsItemsOnceAndReusesAuthorizationAcrossMutations()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("!missing-playlist-item:0")]
+    public async Task GuardedWriteReadsItemsOnceAndReusesAuthorizationAcrossMutations(string? remoteItemId)
     {
         await using var scope = await Scope.CreateAsync();
+        var expected = new PlaylistRemoteSnapshot("owned", "Songs",
+            [new PlaylistRemoteTrack("a", null, null, "a", 0, RemoteItemId: remoteItemId)], "revision");
 
-        await scope.Writer.ReconcileAsync(scope.Account, "owned", ["a", "b", "c"], Snapshot("a"), default);
+        await scope.Writer.ReconcileAsync(scope.Account, "owned", ["a", "b", "c"], expected, default);
 
         Assert.Equal(["a", "b", "c"], scope.Wire.Items.Select(item => item.VideoId));
         Assert.Equal(1, scope.Wire.ItemReads);
@@ -182,6 +187,170 @@ public sealed class YouTubeProviderWriteTests
         Assert.Equal(0, scope.Wire.ItemReads);
     }
 
+    [Fact]
+    public async Task GuardedWriteWithRemoteItemIdsReadsFreshStateAndReusesWriteSession()
+    {
+        await using var scope = await Scope.CreateAsync();
+        var expected = new PlaylistRemoteSnapshot("owned", "Songs",
+            [new PlaylistRemoteTrack("a", null, null, "a", 0, RemoteItemId: "item-a")], "revision");
+
+        await scope.Writer.ReconcileAsync(scope.Account, "owned", ["a", "b", "c", "d", "e", "f"], expected, default);
+
+        Assert.Equal(["a", "b", "c", "d", "e", "f"], scope.Wire.Items.Select(item => item.VideoId));
+        Assert.Equal(2, scope.Wire.PlaylistReads);
+        Assert.Equal(1, scope.Wire.ItemReads);
+        Assert.Equal(1, scope.Wire.VideoReads);
+        Assert.Equal(5, scope.Wire.Writes);
+        Assert.Equal(1, scope.Wire.Refreshes);
+        // One client each for token refresh, preflight reads, and all five inserts.
+        Assert.Equal(3, scope.Wire.CreatedClients);
+        Assert.Equal(scope.Wire.CreatedClients, scope.Wire.DisposedClients);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public async Task GuardedWriteWithRemoteItemIdsRejectsChangedRevision(bool duringItemRead, int itemReads)
+    {
+        await using var scope = await Scope.CreateAsync();
+        if (duringItemRead)
+            scope.Wire.OnItemRead = () => scope.Wire.Revision = "edited-revision";
+        else
+            scope.Wire.Revision = "edited-revision";
+        var expected = new PlaylistRemoteSnapshot("owned", "Songs",
+            [new PlaylistRemoteTrack("a", null, null, "a", 0, RemoteItemId: "item-a")], "revision");
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "owned", ["a", "b"], expected, default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Equal(itemReads, scope.Wire.ItemReads);
+        Assert.Equal(0, scope.Wire.Writes);
+    }
+
+    [Fact]
+    public async Task GuardedWriteRejectsChangedVideoAvailabilityWithUnchangedPlaylistMetadata()
+    {
+        await using var scope = await Scope.CreateAsync();
+        var expected = new PlaylistRemoteSnapshot("owned", "Songs",
+            [new PlaylistRemoteTrack("a", null, null, "a", 0, RemoteItemId: "item-a")], "revision");
+        scope.Wire.UnavailableVideoId = "a";
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "owned", ["a", "b"], expected, default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Equal(1, scope.Wire.VideoReads);
+        Assert.Equal(0, scope.Wire.Writes);
+    }
+
+    [Fact]
+    public async Task GuardedWriteRejectsReplacedItemForSameVideoWithUnchangedPlaylistMetadata()
+    {
+        await using var scope = await Scope.CreateAsync();
+        var expected = new PlaylistRemoteSnapshot("owned", "Songs",
+            [new PlaylistRemoteTrack("a", null, null, "a", 0, RemoteItemId: "item-a")], "revision");
+        scope.Wire.Items[0] = ("replacement-a", "a", true);
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Writer.ReconcileAsync(scope.Account, "owned", ["a", "b"], expected, default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Equal(1, scope.Wire.ItemReads);
+        Assert.Equal(0, scope.Wire.Writes);
+    }
+
+    [Fact]
+    public async Task CredentialRaceReportsDisconnectedAccountInsteadOfStaleRetryError()
+    {
+        await using var scope = await Scope.CreateAsync();
+        var stale = await scope.Db.ConnectedServiceAccounts.AsNoTracking().SingleAsync();
+        stale.EncryptedRefreshToken = null;
+        await scope.Db.ConnectedServiceAccounts.ExecuteUpdateAsync(setters => setters
+            .SetProperty(account => account.ConnectionState, "disconnected")
+            .SetProperty(account => account.EncryptedRefreshToken, (string?)null)
+            .SetProperty(account => account.TokenVersion, account => account.TokenVersion + 1));
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Service.CreateYouTubeServiceAsync(stale));
+
+        Assert.Equal("account_not_connected", error.Code);
+        Assert.Equal(409, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task SearchVideoCandidatesAsync_BatchesPublicUpsertAndWithdrawalsInOneScope()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(connection).Options;
+        await using var db = new ApplicationDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var clock = new Clock();
+        var encryption = new TokenEncryptionService(new EphemeralDataProtectionProvider());
+        db.Users.Add(TestUserFactory.Create(7, "search-batch@example.test"));
+        var account = new ConnectedServiceAccount
+        {
+            UserId = 7, Service = "youtube", ExternalAccountId = "channel", ConnectionState = "connected",
+            EncryptedRefreshToken = encryption.Encrypt("refresh"), TokenVersion = 1,
+            Scopes = "https://www.googleapis.com/auth/youtube.force-ssl",
+            CreatedAt = clock.Now.UtcDateTime, UpdatedAt = clock.Now.UtcDateTime
+        };
+        db.ConnectedServiceAccounts.Add(account);
+        await db.SaveChangesAsync();
+
+        var scopeCount = 0;
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddScoped(_ => new ApplicationDbContext(options))
+            .BuildServiceProvider();
+        await using var _ = services;
+        var countingScopes = new CountingScopeFactory(
+            services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
+            () => Interlocked.Increment(ref scopeCount));
+        var catalogStore = new ProviderCatalogStore(countingScopes, clock);
+        var wire = new Wire
+        {
+            SearchVideoResults =
+            [
+                ("vid-1", "Track One", "Artist A", "public"),
+                ("vid-2", "Track Two", "Artist B", "public"),
+                ("vid-3", "Track Three", "Artist C", "public"),
+                ("vid-priv", "Private Video", "Artist D", "private")
+            ]
+        };
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["YouTube:ClientId"] = "client",
+            ["YouTube:ClientSecret"] = "secret"
+        }).Build();
+        var youtube = new YouTubeService(config, db, encryption, NullLogger<YouTubeService>.Instance,
+            (_, _) => Task.FromResult(new Google.Apis.YouTube.v3.YouTubeService(new Google.Apis.Services.BaseClientService.Initializer
+            {
+                HttpClientFactory = wire,
+                ApplicationName = "Cantaro.Test"
+            })), catalogStore);
+
+        var candidates = await youtube.SearchVideoCandidatesAsync(
+            new PlatformAccountContext(7, account.Id, "channel"),
+            new ObservationInput { SourceType = "spotify", ExternalId = "sp-1", Title = "Track One", Artist = "Artist A" },
+            default);
+
+        Assert.Equal(3, candidates.Count);
+        Assert.All(candidates, c => Assert.NotNull(c.ProviderCatalogItemId));
+        Assert.Equal(1, scopeCount);
+    }
+
+    private sealed class CountingScopeFactory(
+        Microsoft.Extensions.DependencyInjection.IServiceScopeFactory inner,
+        Action onCreate) : Microsoft.Extensions.DependencyInjection.IServiceScopeFactory
+    {
+        public Microsoft.Extensions.DependencyInjection.IServiceScope CreateScope()
+        {
+            onCreate();
+            return inner.CreateScope();
+        }
+    }
+
     private static PlaylistRemoteSnapshot Snapshot(params string[] ids)
         => new("owned", "Songs", ids.Select((id, position) => new PlaylistRemoteTrack(id, null, null, id, position)).ToArray(), "revision");
 
@@ -241,13 +410,17 @@ public sealed class YouTubeProviderWriteTests
     private sealed class Wire : Google.Apis.Http.IHttpClientFactory
     {
         public List<(string ItemId, string VideoId, bool Available)> Items { get; } = [("item-a", "a", true)];
+        public List<(string VideoId, string Title, string Channel, string Privacy)>? SearchVideoResults { get; init; }
         public string Name { get; set; } = "Songs";
         public string Revision { get; set; } = "revision";
+        public string? UnavailableVideoId { get; set; }
         public Action? OnItemRead { get; set; }
         public (int Status, string Reason)? ReadFailure { get; set; }
         public (int Status, string Reason)? InsertFailure { get; set; }
         public int Refreshes { get; private set; }
+        public int PlaylistReads { get; private set; }
         public int ItemReads { get; private set; }
+        public int VideoReads { get; private set; }
         public int Writes { get; private set; }
         public int CreatedClients { get; private set; }
         public int DisposedClients { get; private set; }
@@ -272,12 +445,15 @@ public sealed class YouTubeProviderWriteTests
                 if (wire.ReadFailure is { } readError && request.Method == HttpMethod.Get)
                     return Error(readError);
                 if (endpoint == "playlists" && request.Method == HttpMethod.Get)
+                {
+                    wire.PlaylistReads++;
                     return Json(new
                     {
                         items = new[] { new { id = "owned", etag = wire.Revision,
                             snippet = new { title = wire.Name, channelId = "channel" },
                             contentDetails = new { itemCount = wire.Items.Count } } }
                     });
+                }
                 if (endpoint == "playlistItems" && request.Method == HttpMethod.Get)
                 {
                     wire.ItemReads++;
@@ -289,9 +465,27 @@ public sealed class YouTubeProviderWriteTests
                             status = new { privacyStatus = item.Available ? "public" : "private" } })
                     });
                 }
+                if (endpoint == "search" && request.Method == HttpMethod.Get && wire.SearchVideoResults is not null)
+                    return Json(new
+                    {
+                        items = wire.SearchVideoResults.Select(v => new { id = new { videoId = v.VideoId } })
+                    });
                 if (endpoint == "videos" && request.Method == HttpMethod.Get)
-                    return Json(new { items = wire.Items.Where(item => item.Available)
+                {
+                    wire.VideoReads++;
+                    if (wire.SearchVideoResults is not null)
+                        return Json(new
+                        {
+                            items = wire.SearchVideoResults.Select(v => new
+                            {
+                                id = v.VideoId,
+                                snippet = new { title = v.Title, channelTitle = v.Channel },
+                                status = new { privacyStatus = v.Privacy }
+                            })
+                        });
+                    return Json(new { items = wire.Items.Where(item => item.Available && item.VideoId != wire.UnavailableVideoId)
                         .Select(item => new { id = item.VideoId, status = new { privacyStatus = "public" } }) });
+                }
                 if (endpoint == "playlists" && request.Method == HttpMethod.Put)
                 {
                     wire.Writes++;

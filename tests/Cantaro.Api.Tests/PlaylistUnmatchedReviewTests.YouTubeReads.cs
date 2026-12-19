@@ -7,6 +7,7 @@ using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Google.Apis.Http;
 using Google.Apis.Services;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,7 +17,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed partial class PlaylistUnmatchedReviewTests
+public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatchedReviewTestBase
 {
     [Theory]
     [InlineData(false)]
@@ -523,8 +524,39 @@ public sealed partial class PlaylistUnmatchedReviewTests
             UserId = scope.UserId, Service = "youtube", ExternalAccountId = "account",
             ServicePlaylistId = remoteId, ExternalTrackId = id
         }));
+}
 
-    private sealed class ProductionYouTubeReadHandler(string name) : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
+public abstract partial class PlaylistUnmatchedReviewTestBase
+{
+    protected static async Task InitializeYouTubeReadAsync(Scope scope, ProductionYouTubeReadHandler handler, bool export = true)
+    {
+        scope.Db.ChangeTracker.Clear();
+        await scope.Review.ConfirmAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, scope.Entry.Id,
+            scope.Token(new TrackMatchSearchCandidate { CandidateSource = "youtube", ExternalId = "chosen-id",
+                Title = "Everything Goes On", Artist = "Porter Robinson", DurationSeconds = 160 }), default);
+        var link = await scope.Db.ServicePlaylistMappings.SingleAsync();
+        link.BaselineJson = new PlaylistSyncBaseline([]).Serialize();
+        link.BaselineName = scope.Playlist.Name;
+        await scope.Db.SaveChangesAsync();
+        if (!export) return;
+        scope.Db.ChangeTracker.Clear();
+        await new PlaylistSyncCoordinator(scope.Db, [CreateYouTubeReadProvider(scope.Db, handler)], [new ProductionYouTubeReadWriter(handler)],
+            TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance).RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default);
+        Assert.Equal("success", (await scope.Db.ServicePlaylistMappings.SingleAsync()).LastSyncStatus);
+    }
+
+    protected static YouTubePlaylistSyncProvider CreateYouTubeReadProvider(ApplicationDbContext db, ProductionYouTubeReadHandler handler)
+    {
+        var service = new YouTubeService(new ConfigurationBuilder().Build(), db,
+            new TokenEncryptionService(new EphemeralDataProtectionProvider()), NullLogger<YouTubeService>.Instance,
+            (_, _) => Task.FromResult(new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
+            { ApplicationName = "Cantaro rejected read tests", HttpClientFactory = handler })));
+        return new(db, service, new TrackMatchQueue(db, TimeProvider.System),
+            new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance),
+            new PlaylistCanonicalReconciliationService(db), Options.Create(new TrackMatchingOptions()));
+    }
+
+    protected sealed class ProductionYouTubeReadHandler(string name) : HttpMessageHandler, Google.Apis.Http.IHttpClientFactory
     {
         public List<string> RemoteIds { get; set; } = [];
         public Dictionary<string, string?> VideoPrivacy { get; } = new(StringComparer.Ordinal);
@@ -560,7 +592,7 @@ public sealed partial class PlaylistUnmatchedReviewTests
         }
     }
 
-    private sealed class ProductionYouTubeReadWriter(ProductionYouTubeReadHandler handler) : IPlaylistWriter
+    protected sealed class ProductionYouTubeReadWriter(ProductionYouTubeReadHandler handler) : IPlaylistWriter
     {
         public string PlatformId => "youtube";
         public string CreatedPlaylistId { get; set; } = "playlist";

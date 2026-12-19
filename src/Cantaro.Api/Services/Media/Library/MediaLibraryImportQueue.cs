@@ -83,6 +83,25 @@ public sealed class MediaLibraryImportQueue : IDisposable
         }
     }
 
+    internal bool CancelPaused(int userId, string providerId)
+    {
+        lock (_sync)
+        {
+            var key = GetImportKey(userId, providerId);
+            if (!_activeImports.TryGetValue(key, out var active) || !active.Paused) return false;
+            _activeImports.Remove(key);
+            PublishCore(userId, new MediaLibraryImportEventDto
+            {
+                ProviderId = active.Item.ProviderId,
+                ImportId = active.Item.ImportId,
+                Status = "failed",
+                ErrorMessage = $"{active.Item.ProviderId} disconnected.",
+                OccurredAt = DateTimeOffset.UtcNow
+            });
+            return true;
+        }
+    }
+
     public ChannelReader<MediaLibraryImportEventDto> Subscribe(int userId, out Guid subscriptionId, Guid? importId = null)
     {
         subscriptionId = Guid.NewGuid();
@@ -144,7 +163,11 @@ public sealed class MediaLibraryImportQueue : IDisposable
     {
         lock (_sync)
         {
-            _activeImports.Remove(GetImportKey(item.UserId, item.ProviderId));
+            var key = GetImportKey(item.UserId, item.ProviderId);
+            if (_activeImports.TryGetValue(key, out var active) && active.Item.ImportId == item.ImportId)
+            {
+                _activeImports.Remove(key);
+            }
         }
     }
 

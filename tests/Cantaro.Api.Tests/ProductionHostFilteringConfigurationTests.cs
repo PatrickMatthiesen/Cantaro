@@ -1,9 +1,8 @@
 using Cantaro.Api.Configuration;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -74,7 +73,7 @@ public class ProductionHostFilteringConfigurationTests
         {
             EnvironmentName = Environments.Production
         });
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.WebHost.UseTestServer();
         builder.Configuration["AllowedHosts"] = "*";
         builder.Configuration["Frontend:HttpsBaseUrl"] = "https://cantaro.example";
         ProductionHostFilteringConfiguration.Configure(
@@ -86,9 +85,7 @@ public class ProductionHostFilteringConfigurationTests
         await app.StartAsync();
         try
         {
-            var server = app.Services.GetRequiredService<IServer>();
-            var address = server.Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-            using var client = new HttpClient { BaseAddress = new Uri(address) };
+            using var client = app.GetTestClient();
 
             using var allowedResponse = await SendWithHostAsync(client, "cantaro.example");
             using var rejectedDnsResponse = await SendWithHostAsync(client, "untrusted.example");
