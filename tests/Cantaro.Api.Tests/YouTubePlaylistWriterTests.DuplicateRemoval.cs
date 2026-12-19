@@ -1,6 +1,7 @@
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -109,5 +110,68 @@ public sealed partial class YouTubePlaylistWriterTests
             Assert.Equal(copies.Select(entry => PlaylistDestinationBinding.From(link, entry)),
                 receipts.Select(item => item.DestinationBinding));
         }
+    }
+
+    [Fact]
+    public async Task Coordinator_RefusesToDeleteAReplacementForTheSecondReadableDuplicate()
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (_, client, provider, _, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
+        var ct = CancellationToken.None;
+        provider.ReadBindingDb = db;
+        provider.UseExportReadGuard = true;
+        var entries = await ReadOpaqueEntryIdsAsync(db);
+        Assert.True(await new MusicLibraryQueryService(db)
+            .RemoveEntryFromPlaylistAsync(entries[3], link.PlaylistId, Account.UserId, ct));
+
+        var writesBeforeReplacement = client.WriteCount;
+        var replacingProvider = new ReplacingDuplicateProvider(provider, async () =>
+        {
+            Assert.Equal(writesBeforeReplacement, client.WriteCount);
+            var original = client.Snapshot().Tracks[3];
+            Assert.Equal("item-3", original.RemoteItemId);
+            await client.DeletePlaylistItemAsync(Account, "item-3", ct);
+            Assert.Equal("item-4", await client.InsertPlaylistItemAsync(Account, "owned", "b", 3, ct));
+            Assert.Equal(original with { RemoteItemId = "item-4" }, client.Snapshot().Tracks[3]);
+        });
+        var coordinator = new PlaylistSyncCoordinator(db, [replacingProvider], [new YouTubePlaylistWriter(client)],
+            TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance);
+
+        await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
+
+        var savedLink = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
+        Assert.Multiple(
+            () => Assert.Equal(["item-3"], client.DeletedItemIds),
+            () => Assert.Equal(["item-0", "item-1", "item-2", "item-4"], client.ItemIds),
+            () => Assert.Equal(writesBeforeReplacement + 2, client.WriteCount),
+            () => Assert.Equal("The platform playlist changed during sync. Cantaro will read it again before writing.", savedLink.LastError),
+            () => Assert.Null(savedLink.PendingWriteJson));
+    }
+
+    private sealed class ReplacingDuplicateProvider(CoordinatorProvider provider, Func<Task> replaceDuplicate)
+        : IPlaylistSyncProvider
+    {
+        private int readCount;
+
+        public string PlatformId => provider.PlatformId;
+
+        public async Task<PlaylistRemoteSnapshot> ReadAsync(
+            PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
+        {
+            if (++readCount == 2) await replaceDuplicate();
+            return await provider.ReadAsync(account, playlistId, cancellationToken);
+        }
+
+        public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
+            => provider.ResolveAsync(account, entry, cancellationToken);
+
+        public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(
+            PlatformAccountContext account, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task RenameAsync(PlatformAccountContext account, string playlistId, string name, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task DeleteAsync(PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 }

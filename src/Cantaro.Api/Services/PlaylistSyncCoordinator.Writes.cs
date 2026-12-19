@@ -486,8 +486,11 @@ public sealed partial class PlaylistSyncCoordinator
         var fresh = await provider.ReadAsync(read.Account, link.ServicePlaylistId, ct);
         RequireComplete(fresh);
         VerifyScopedYouTube(fresh);
-        if (!fresh.Tracks.Select(item => (item.ExternalId, item.IsAvailable)).SequenceEqual(read.Snapshot.Tracks.Select(item => (item.ExternalId, item.IsAvailable)))
-            || fresh.Name != read.Snapshot.Name)
+        if (fresh.Name != read.Snapshot.Name || fresh.Tracks.Count != read.Snapshot.Tracks.Count
+            || read.Snapshot.Tracks.Zip(fresh.Tracks).Any(pair =>
+                pair.First.ExternalId != pair.Second.ExternalId || pair.First.IsAvailable != pair.Second.IsAvailable
+                || link.Service == "youtube" && IsStableYouTubeItemId(pair.First.RemoteItemId)
+                    && pair.First.RemoteItemId != pair.Second.RemoteItemId))
             throw new PlatformApiException("remote_changed", "The platform playlist changed during sync. Cantaro will read it again before writing.", 409);
         var revision = await db.Playlists.AsNoTracking().Where(item => item.Id == playlist.Id).Select(item => item.SyncRevision).SingleAsync(ct);
         if (revision != matchedRevision)
