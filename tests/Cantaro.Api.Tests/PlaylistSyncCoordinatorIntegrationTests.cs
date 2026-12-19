@@ -1295,6 +1295,157 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SpotifyRetry_AppendsEditedSuffixAfterLocalOrYouTubeRemoval(bool youtubeRemoval)
+    {
+        var target = SpotifyBatchTarget();
+        await using var scenario = await CreateSpotifyBatchScenarioAsync(target);
+        if (youtubeRemoval)
+        {
+            scenario.Link("youtube", ["A"]);
+            await scenario.SaveAsync();
+        }
+        var spotify = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        writer.FailSpotifyBatchAtOffset = 100;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        Assert.Equal(target.Take(100), spotify.Items);
+
+        if (youtubeRemoval)
+            scenario.Provider("youtube").Items.Clear();
+        else
+        {
+            var removed = await scenario.Db.PlaylistEntries.SingleAsync(entry => entry.Position == 249);
+            scenario.Db.PlaylistEntries.Remove(removed);
+            scenario.Playlist.SyncRevision++;
+        }
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry { OwnerUserId = 42, Id = Guid.NewGuid(),
+            PlaylistId = scenario.Playlist.Id, TrackId = scenario.AddTrack("D"), Position = 250 });
+        scenario.Playlist.SyncRevision++;
+        await scenario.SaveAsync();
+        spotify.OnResolve = (entry, _) => entry.TrackId == scenario.TrackId("D")
+            ? throw new PlatformApiException("no_match", "No destination match.", 404)
+            : Task.FromResult<string?>(null);
+
+        writer.FailSpotifyBatchAtOffset = null;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, youtubeRemoval ? null : "spotify", default);
+
+        Assert.Equal(target[..^1], spotify.Items);
+        var canonical = await scenario.CanonicalIdsAsync();
+        Assert.Equal(target[..^1].Append("D"), canonical);
+        Assert.Equal([0, 100, 200], writer.SpotifyAppliedOffsets);
+        Assert.Null(scenario.Mapping("spotify").PendingWriteJson);
+        Assert.Equal("partial", scenario.Mapping("spotify").LastSyncStatus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SpotifyRetry_ReplacesEditedPrefixAndPreservesPreviousProofUntilReplacementIsAcknowledged(
+        bool loseResponse)
+    {
+        var target = SpotifyBatchTarget();
+        (target[0], target[^1]) = (target[^1], target[0]);
+        await using var scenario = await CreateSpotifyBatchScenarioAsync(target);
+        var link = scenario.Mapping("spotify");
+        var spotify = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        writer.FailSpotifyBatchAtOffset = 100;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        var previousPrefix = spotify.Items.ToArray();
+        var previousRevision = spotify.Revision;
+        var removed = await scenario.Db.PlaylistEntries.SingleAsync(entry => entry.Position == 0);
+        scenario.Db.PlaylistEntries.Remove(removed);
+        scenario.Playlist.SyncRevision++;
+        await scenario.SaveAsync();
+        var editedTarget = target[1..];
+
+        writer.FailSpotifyBatchAtOffset = null;
+        writer.OnReconcile = () => throw PlaylistWritePreflight.RemoteChanged();
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        var storedLink = await scenario.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        var storedWrite = PlaylistSyncBaseline.Parse(storedLink.PendingWriteJson)!.TrackWrite!;
+        Assert.Equal(editedTarget, storedWrite.Target);
+        Assert.Equal(previousPrefix, storedWrite.SpotifyCheckpoint!.PreviousPrefix);
+        Assert.Equal(previousRevision, storedWrite.SpotifyCheckpoint.Revision);
+        Assert.Equal(previousPrefix, spotify.Items);
+        var account = new PlatformAccountContext(42, 8, "spotify-owner");
+        var bound = await PlaylistDestinationReadBindings.BindReadAsync(scenario.Db, account, "spotify", "spotify-playlist",
+            previousPrefix.Select((id, index) => new PlaylistRemoteTrack(id, null, null, id, index)).ToArray(), default);
+        Assert.NotNull(bound[0].ReadScope);
+        await PlaylistExportAttemptStore.GuardReadAsync(scenario.Db, new(account, "spotify", "spotify-owner", 0),
+            "spotify-playlist", bound, default);
+        // Reload the durable replacement intent as a subsequent process would.
+        scenario.Db.ChangeTracker.Clear();
+
+        writer.OnReconcile = null;
+        writer.FailSpotifyBatchAtOffset = loseResponse ? 0 : 100;
+        writer.ApplyFailedSpotifyBatch = loseResponse;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        var write = PlaylistSyncBaseline.Parse(scenario.Mapping("spotify").PendingWriteJson)!.TrackWrite!;
+        Assert.Equal(editedTarget.Take(100), spotify.Items);
+        Assert.Equal(loseResponse ? previousRevision : spotify.Revision, write.SpotifyCheckpoint!.Revision);
+        Assert.Equal(loseResponse ? previousPrefix : null, write.SpotifyCheckpoint.PreviousPrefix);
+        if (!loseResponse)
+            Assert.DoesNotContain(PlaylistSyncBaseline.Parse(scenario.Mapping("spotify").PendingWriteJson)!.Items,
+                item => item.ExternalId == "A");
+        writer.FailSpotifyBatchAtOffset = null;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal(editedTarget, await scenario.CanonicalIdsAsync());
+        Assert.Equal(loseResponse ? editedTarget.Take(100) : editedTarget, spotify.Items);
+        Assert.Equal(loseResponse ? new[] { 0, 0 } : [0, 0, 100, 200], writer.SpotifyAppliedOffsets);
+        if (loseResponse) Assert.Contains("reattach", scenario.Mapping("spotify").LastError);
+        else Assert.Null(scenario.Mapping("spotify").PendingWriteJson);
+    }
+
+    [Theory]
+    [InlineData("failed lookup")]
+    [InlineData("stale proof")]
+    [InlineData("revision drift")]
+    public async Task SpotifyRetry_DoesNotWriteAnEditedTargetWithoutCurrentEvidence(string failure)
+    {
+        var target = SpotifyBatchTarget();
+        await using var scenario = await CreateSpotifyBatchScenarioAsync(target);
+        var link = scenario.Mapping("spotify");
+        var spotify = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        writer.FailSpotifyBatchAtOffset = 100;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+        var previousPrefix = spotify.Items.ToArray();
+        var previousIntent = link.PendingWriteJson;
+        var entries = await scenario.Db.PlaylistEntries.OrderBy(entry => entry.Position).ToListAsync();
+        (entries[0].Position, entries[1].Position) = (entries[1].Position, entries[0].Position);
+        scenario.Playlist.SyncRevision++;
+
+        if (failure == "revision drift")
+        {
+            var finalRead = spotify.ReadCount + 2;
+            spotify.AfterRead = count => { if (count == finalRead) spotify.Revision = "changed"; };
+        }
+        else
+        {
+            var unverifiedEntry = failure == "failed lookup" ? entries[^1] : entries[0];
+            var matching = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
+            matching.Remove(unverifiedEntry.Id);
+            link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(matching);
+            spotify.OnResolve = (entry, _) => entry.Id == unverifiedEntry.Id
+                ? throw new PlatformApiException("no_match", "No destination match.", 404)
+                : Task.FromResult<string?>(null);
+        }
+        await scenario.SaveAsync();
+        writer.FailSpotifyBatchAtOffset = null;
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal(previousPrefix, spotify.Items);
+        Assert.Equal(target.Length, (await scenario.CanonicalIdsAsync()).Length);
+        Assert.Equal(previousIntent, link.PendingWriteJson);
+        Assert.Equal(1, writer.ReconcileCount);
+        Assert.Equal("error", link.LastSyncStatus);
+    }
+
+    [Theory]
     [InlineData("revision drift")]
     [InlineData("conflicting prefix")]
     [InlineData("unknown response")]
@@ -1696,6 +1847,7 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         public Action? OnReconcile { get; set; }
         public int? FailSpotifyBatchAtOffset { get; set; }
         public bool ApplyFailedSpotifyBatch { get; set; }
+        private int _spotifyWriteCount;
         public List<int> SpotifyAppliedOffsets { get; } = [];
         public IReadOnlyList<string>? Requested { get; private set; }
         public PlaylistRemoteSnapshot? Expected { get; private set; }
@@ -1751,7 +1903,7 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
                 provider.Items.AddRange(batch);
                 SpotifyAppliedOffsets.Add(offset);
                 offset += batch.Length;
-                provider.Revision = $"write-{offset}";
+                provider.Revision = $"write-{++_spotifyWriteCount}";
                 if (fail) throw new HttpRequestException("Response was lost.");
                 await checkpoint(offset, provider.Revision);
             }

@@ -362,6 +362,7 @@ public sealed partial class PlaylistSyncCoordinator
         entries = await db.PlaylistEntries.AsNoTracking().Where(item => item.PlaylistId == playlist.Id)
             .Include(item => item.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem).OrderBy(item => item.Position).ToListAsync(ct);
         var ids = new List<string>();
+        var resolvedEntryIds = new List<Guid>();
         var desiredMembers = new List<PlaylistSyncItem>();
         var unresolved = 0;
         foreach (var entry in entries)
@@ -374,6 +375,7 @@ public sealed partial class PlaylistSyncCoordinator
                 continue;
             }
             ids.Add(id);
+            resolvedEntryIds.Add(entry.Id);
             if (retainedExcluded.TryGetValue(entry.Id, out var retained))
             {
                 desiredMembers.Add(retained);
@@ -394,6 +396,49 @@ public sealed partial class PlaylistSyncCoordinator
         if (revision != playlist.SyncRevision)
             throw new PlatformApiException("remote_changed", "The Cantaro playlist changed during sync. The platform was not overwritten.", 409);
 
+        var unavailableIds = UnavailableTrackIds(fresh);
+        // The YouTube resolutions already exclude new writes for unavailable IDs and
+        // retain each separately observed readable occurrence at most once.
+        var protectedIds = unavailableIds.ToHashSet(StringComparer.Ordinal);
+        var writableIds = link.Service == "youtube" ? ids.ToArray()
+            : ids.Where(id => !protectedIds.Contains(id)).ToArray();
+        var before = ReadableTrackIds(fresh);
+        var changesTracks = !writableIds.SequenceEqual(before);
+        var recovery = read.SpotifyPendingWrite;
+        var interrupted = recovery?.TrackWrite;
+        int? resumeOffset = null;
+        var recoveryExports = new HashSet<Guid>();
+        if (interrupted is not null)
+        {
+            if (!MatchesSpotifyCheckpoint(interrupted, link, read.Account, fresh))
+                throw PlaylistWritePreflight.RemoteChanged();
+
+            var scope = PlaylistDestinationBinding.From(link, new PlaylistEntry());
+            var previousEntries = recovery!.Items.Where(item => item.DestinationBinding is { } binding
+                && binding == (scope with { EntryId = binding.EntryId, ObservationTrackId = binding.ObservationTrackId }))
+                .Select(item => item.DestinationBinding!.EntryId).ToHashSet();
+            var unboundMembers = recovery.Items.Where(item => item.DestinationBinding is null)
+                .Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
+            var missing = entries.Where(entry => string.IsNullOrWhiteSpace(resolutions[entry.Id])
+                && (previousEntries.Contains(entry.Id) || unboundMembers.Contains(PlaylistSyncItem.From(entry).Identity)))
+                .ToArray();
+            if (missing.Length > 0)
+            {
+                // A failed match for a surviving occurrence cannot shrink the target.
+                foreach (var entry in missing)
+                    if (progress.TryGetValue(entry.Id, out var saved) && saved.ExternalId is null)
+                        progress.Remove(entry.Id);
+                await CheckpointAsync(ct);
+                throw new PlatformApiException("remote_changed",
+                    "Cantaro could not verify tracks from the interrupted Spotify write. It will refresh before writing.", 409);
+            }
+
+            if (before.SequenceEqual(writableIds.Take(before.Length)))
+                resumeOffset = before.Length;
+            if (changesTracks)
+                recoveryExports.UnionWith(resolvedEntryIds.Skip(resumeOffset ?? 0));
+        }
+
         // Recheck the exact source and catalog revisions after the potentially
         // slow remote read. An expired or withdrawn shared association cannot
         // authorize a new outbound write using an earlier matching checkpoint.
@@ -407,8 +452,9 @@ public sealed partial class PlaylistSyncCoordinator
         HashSet<(string ExternalId, Guid? TrackId, Guid? ObservationId)>? scopedFreshTracks = null;
         foreach (var entry in finalEntries)
         {
+            var requiresExport = recoveryExports.Contains(entry.Id);
             if (resolutions.GetValueOrDefault(entry.Id) is not { } id || excludedEntries.Contains(entry.Id)
-                || deferredEntries.Contains(entry.Id) || retainedAcknowledgements.Contains(entry.Id)) continue;
+                || deferredEntries.Contains(entry.Id) || retainedAcknowledgements.Contains(entry.Id) && !requiresExport) continue;
             if (!await CanExportFromObservationAsync(entry))
                 throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
             if (!progress.TryGetValue(entry.Id, out var proof) || proof.ExternalId != id
@@ -423,11 +469,14 @@ public sealed partial class PlaylistSyncCoordinator
                         && scope.ServicePlaylistId == link.ServicePlaylistId)
                     .Select(item => (item.ExternalId, item.TrackId, item.ObservationId))
                     .ToHashSet();
-                if (scopedFreshTracks.Contains((id, entry.TrackId, entry.TrackObservationId))) continue;
+                if (!requiresExport && scopedFreshTracks.Contains((id, entry.TrackId, entry.TrackObservationId))) continue;
                 throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
             }
             exports.Add((entry, id));
         }
+        if (!recoveryExports.IsSubsetOf(exports.Select(export => export.Entry.Id)))
+            throw new PlatformApiException("remote_changed",
+                "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
 
         var exportIds = exports.Select(export => export.ExternalId).ToArray();
         var finalRestrictions = await PlaylistDestinationIdentityEvidence.LoadRestrictionsAsync(db, playlist.UserId,
@@ -444,38 +493,32 @@ public sealed partial class PlaylistSyncCoordinator
             throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
         }
 
-        var unavailableIds = UnavailableTrackIds(fresh);
-        // The YouTube resolutions already exclude new writes for unavailable IDs and
-        // retain each separately observed readable occurrence at most once.
-        var protectedIds = unavailableIds.ToHashSet(StringComparer.Ordinal);
-        var writableIds = link.Service == "youtube" ? ids.ToArray()
-            : ids.Where(id => !protectedIds.Contains(id)).ToArray();
-        var before = ReadableTrackIds(fresh);
-        var changesTracks = !writableIds.SequenceEqual(before);
-        var recovery = read.SpotifyPendingWrite;
-        if (recovery?.TrackWrite is { } interrupted)
-        {
-            if (!MatchesSpotifyCheckpoint(interrupted, link, read.Account, fresh))
-                throw PlaylistWritePreflight.RemoteChanged();
-            if (!writableIds.SequenceEqual(interrupted.Target))
-                throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
-        }
-
         // Even an approved export requiring no HTTP mutation creates a scoped
         // acknowledgement. Retain its suppression before that receipt can go away.
         await PlaylistExportAttemptStore.RecordAsync(db, read.Account, link.Service, link.ServicePlaylistId, exportIds, ct);
         var verified = fresh;
         if (changesTracks || recovery is not null)
         {
-            var pending = recovery ?? new PlaylistSyncBaseline(desiredMembers, fresh.Revision)
+            var pendingMembers = desiredMembers;
+            if (recovery is not null && resumeOffset is null)
             {
-                TrackWrite = new PlaylistTrackWrite(before, writableIds, unavailableIds)
-            };
-            if (recovery is null)
-            {
-                link.PendingWriteJson = pending.Serialize();
-                await db.SaveChangesAsync(ct);
+                // The old prefix may still be read before the replacement succeeds.
+                // Keep its receipts available to the provider's ingestion guard.
+                var previousPrefixIds = before.ToHashSet(StringComparer.Ordinal);
+                pendingMembers = recovery.Items.Where(item => item.ExternalId is { } id && previousPrefixIds.Contains(id))
+                    .Concat(desiredMembers).Distinct().ToList();
             }
+            var pending = new PlaylistSyncBaseline(pendingMembers, recovery?.ProviderRevision ?? fresh.Revision)
+            {
+                TrackWrite = new PlaylistTrackWrite(interrupted?.Before ?? before, writableIds, unavailableIds)
+                {
+                    SpotifyCheckpoint = interrupted?.SpotifyCheckpoint is { } checkpoint
+                        ? checkpoint with { PreviousPrefix = resumeOffset is null ? before : null }
+                        : null
+                }
+            };
+            link.PendingWriteJson = pending.Serialize();
+            await db.SaveChangesAsync(ct);
             if (changesTracks)
             {
                 var writer = Writer(link.Service);
@@ -484,7 +527,7 @@ public sealed partial class PlaylistSyncCoordinator
                     if (link.Service == "spotify" && writer is ISpotifyPlaylistBatchWriter spotify)
                     {
                         await spotify.ReconcileBatchesAsync(read.Account, link.ServicePlaylistId, writableIds, fresh,
-                            pending.TrackWrite!.SpotifyCheckpoint?.Offset, SaveSpotifyCheckpointAsync, ct);
+                            resumeOffset, SaveSpotifyCheckpointAsync, ct);
                     }
                     else if (recovery is null)
                         await writer.ReconcileAsync(read.Account, link.ServicePlaylistId, writableIds, fresh, ct);
@@ -516,6 +559,7 @@ public sealed partial class PlaylistSyncCoordinator
             {
                 pending = pending with
                 {
+                    Items = desiredMembers,
                     TrackWrite = pending.TrackWrite! with
                     {
                         SpotifyCheckpoint = new(read.Account, link.Id, link.ServicePlaylistId, offset, snapshot)

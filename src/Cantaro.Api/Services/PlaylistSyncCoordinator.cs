@@ -400,11 +400,14 @@ public sealed partial class PlaylistSyncCoordinator(
             && checkpoint.MappingId == link.Id && checkpoint.PlaylistId == link.ServicePlaylistId
             && snapshot.IsComplete && snapshot.Id == checkpoint.PlaylistId
             && !string.IsNullOrWhiteSpace(checkpoint.Revision) && checkpoint.Revision == snapshot.Revision
-            && checkpoint.Offset >= 0 && checkpoint.Offset <= write.Target.Length
+            && checkpoint.Offset >= 0
+            && (checkpoint.PreviousPrefix is { } prefix ? prefix.Length == checkpoint.Offset
+                : checkpoint.Offset <= write.Target.Length)
             && snapshot.UnavailableItemCount == 0 && write.Unavailable.Length == 0
             && snapshot.Tracks.Count == checkpoint.Offset
             && snapshot.Tracks.All(item => item.IsAvailable && !IsOpaqueUnavailableId(item.ExternalId))
-            && snapshot.Tracks.Select(item => item.ExternalId).SequenceEqual(write.Target.Take(checkpoint.Offset));
+            && snapshot.Tracks.Select(item => item.ExternalId)
+                .SequenceEqual(checkpoint.PreviousPrefix ?? write.Target.Take(checkpoint.Offset));
 
     private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred, List<PlaylistSyncItem>? Positioned)
         DeferExpiredSpotifyMembership(List<PlaylistSyncItem> incoming)

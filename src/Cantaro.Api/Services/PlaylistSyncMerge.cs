@@ -72,7 +72,12 @@ internal sealed record PlaylistTrackWrite(
 }
 
 internal sealed record SpotifyPlaylistWriteCheckpoint(
-    PlatformAccountContext Account, Guid MappingId, string PlaylistId, int Offset, string Revision);
+    PlatformAccountContext Account, Guid MappingId, string PlaylistId, int Offset, string Revision)
+{
+    // A replacement may be pending while the previous write's prefix is still on Spotify.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? PreviousPrefix { get; init; }
+}
 
 public sealed record PlaylistMergeResult(List<PlaylistSyncItem> Items, bool OrderConflict);
 
