@@ -7,37 +7,55 @@ namespace Cantaro.Api.Services.Spotify;
 internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition catalog)
 {
     internal const int MaxLookups = 8;
+    internal static readonly TimeSpan ContinuationDelay = TimeSpan.FromMinutes(5);
     private const string Service = SpotifyService.ServiceName;
     private readonly Dictionary<Guid, LookupBudget> _budgets = [];
 
-    public async Task RefreshAsync(ApplicationDbContext db, PlaylistReadAccount account,
+    public async Task<HashSet<Guid>> RefreshAsync(ApplicationDbContext db, PlaylistReadAccount account,
         SpotifySyncReadSnapshot snapshot, CancellationToken ct)
     {
         // Catalog writes use their own connection. Never issue them under a caller's transaction.
         if (db.Database.IsRelational()
             && (db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null))
-            return;
+            return [];
 
         var records = await ReadAcknowledgedCatalogAsync(db, account, snapshot, catalog.GetUtcNow(), ct);
+        var continuations = new HashSet<Guid>();
         foreach (var group in records.GroupBy(record => (record.MappingId, record.LeaseId)))
         {
             var (mappingId, leaseId) = group.Key;
             if (!_budgets.TryGetValue(mappingId, out var budget) || budget.LeaseId != leaseId)
                 _budgets[mappingId] = budget = new LookupBudget(leaseId);
-            foreach (var record in group)
+            // Stale receipts for deleted entries cannot be deferred by the ingestion read.
+            foreach (var record in group.OrderByDescending(record => record.HasRemovedEntry))
             {
-                if (budget.Remaining == 0) break;
+                if (budget.Failed) break;
+                if (budget.Remaining == 0)
+                {
+                    if (leaseId is not null && budget.MadeProgress)
+                    {
+                        if (record.HasRemovedEntry) throw new SpotifyCatalogContinuationRequired(mappingId);
+                        continuations.Add(mappingId);
+                    }
+                    break;
+                }
                 budget.Remaining--;
                 var refreshed = await catalog.EnsureSpotifyAsync(record.Item, ct);
                 if (refreshed is not null && HasRecordingEvidence(refreshed, record.TrackId)
-                    && refreshed.Revision == record.Item.Revision) continue;
+                    && refreshed.Revision == record.Item.Revision
+                    && ProviderCatalogPolicy.IsVerified(refreshed, catalog.GetUtcNow()))
+                {
+                    budget.MadeProgress = true;
+                    continue;
+                }
 
                 // A failed check may leave stale evidence or may record a withdrawal.
                 // The ingestion read checks the stored state before it binds anything.
-                budget.Remaining = 0;
+                budget.Failed = true;
                 break;
             }
         }
+        return continuations;
     }
 
     internal static bool HasRecordingEvidence(ProviderCatalogItem item, Guid trackId)
@@ -89,31 +107,42 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
             }
             var expiredGroups = groups.Where(group => observations.ContainsKey(group.First().ObservationId!.Value)).ToArray();
             var entries = new Dictionary<Guid, PlaylistEntry>();
-            foreach (var ids in expiredGroups.SelectMany(group => group).Select(item => item.DestinationBinding!.EntryId).Chunk(256))
+            foreach (var ids in expiredGroups.SelectMany(group => group).Select(item => item.DestinationBinding!.EntryId).Distinct().Chunk(256))
             {
                 var rows = await db.PlaylistEntries.AsNoTracking().Include(entry => entry.Track)
                     .Include(entry => entry.TrackObservation)
-                    .Where(entry => ids.Contains(entry.Id) && entry.PlaylistId == link.PlaylistId).ToListAsync(ct);
+                    .Where(entry => ids.Contains(entry.Id)).ToListAsync(ct);
                 foreach (var entry in rows) entries.Add(entry.Id, entry);
             }
             foreach (var group in expiredGroups)
             {
                 var source = observations[group.First().ObservationId!.Value];
                 var item = source.ProviderCatalogItem!;
-                if (group.Any(receipt => !entries.TryGetValue(receipt.DestinationBinding!.EntryId, out var entry)
-                        || PlaylistDestinationReadBindings.TryDeferSpotify(link, receipt, entry, source, item, now) is null))
+                if (group.Any(receipt => !PlaylistDestinationReadBindings.CanRefreshExpiredSpotifyReceipt(link, receipt,
+                    entries.GetValueOrDefault(receipt.DestinationBinding!.EntryId), source, item, now)))
                     continue;
-                result.Add(new(link.Id, row.SyncLeaseId, source.TrackId!.Value, item));
+                result.Add(new(link.Id, row.SyncLeaseId, source.TrackId!.Value, item,
+                    group.Any(receipt => !entries.ContainsKey(receipt.DestinationBinding!.EntryId))));
             }
         }
         return result;
     }
 
-    private sealed record AcknowledgedCatalogItem(Guid MappingId, Guid? LeaseId, Guid TrackId, ProviderCatalogItem Item);
+    private sealed record AcknowledgedCatalogItem(Guid MappingId, Guid? LeaseId, Guid TrackId, ProviderCatalogItem Item,
+        bool HasRemovedEntry);
 
     private sealed class LookupBudget(Guid? leaseId)
     {
         public Guid? LeaseId { get; } = leaseId;
         public int Remaining { get; set; } = MaxLookups;
+        public bool MadeProgress { get; set; }
+        public bool Failed { get; set; }
     }
+}
+
+internal sealed class SpotifyCatalogContinuationRequired(Guid mappingId)
+    : PlatformApiException("spotify_catalog_refresh_pending",
+        "Cantaro needs another pass to verify existing Spotify tracks.", StatusCodes.Status503ServiceUnavailable)
+{
+    public Guid MappingId { get; } = mappingId;
 }

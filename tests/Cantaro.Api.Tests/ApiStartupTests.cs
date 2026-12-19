@@ -28,18 +28,7 @@ public sealed class ApiStartupTests
         await using var factory = new ApiFactory(schema.Db.Database.GetConnectionString()!);
         using var client = CreateClient(factory);
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/profile");
-        request.Headers.Add("Origin", FrontendOrigin);
-        using var response = await client.SendAsync(request);
-        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-        Assert.Equal(FrontendOrigin, Assert.Single(response.Headers.GetValues("Access-Control-Allow-Origin")));
-        Assert.Equal("true", Assert.Single(response.Headers.GetValues("Access-Control-Allow-Credentials")));
-        Assert.Equal("nosniff", Assert.Single(response.Headers.GetValues("X-Content-Type-Options")));
-
-        using var wrongHost = new HttpRequestMessage(HttpMethod.Get, "/api/profile");
-        wrongHost.Headers.Host = "other.test";
-        using var rejected = await client.SendAsync(wrongHost);
-        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        await AssertProfileMiddlewareAsync(client);
     }
 
     [PostgresFact]
@@ -82,6 +71,11 @@ public sealed class ApiStartupTests
             Assert.NotNull(services.GetRequiredService<IPlatformRegistry>().GetRequired("spotify"));
         }
 
+        await AssertProfileMiddlewareAsync(client);
+    }
+
+    private static async Task AssertProfileMiddlewareAsync(HttpClient client)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, "/api/profile");
         request.Headers.Add("Origin", FrontendOrigin);
         using var response = await client.SendAsync(request);

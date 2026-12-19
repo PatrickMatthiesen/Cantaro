@@ -40,8 +40,8 @@ public sealed class SpotifyPlaylistSyncProvider(
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
         account = account with { ExpectedExternalAccountId = validated.ExternalAccountId };
         var readAccount = new PlaylistReadAccount(account, PlatformId, validated.ExternalAccountId, validated.TokenVersion);
-        if (_catalogRefresh is not null)
-            await _catalogRefresh.RefreshAsync(dbContext, readAccount, raw, cancellationToken);
+        var continuations = _catalogRefresh is null ? null
+            : await _catalogRefresh.RefreshAsync(dbContext, readAccount, raw, cancellationToken);
         Func<Task>? validateProvenance = null;
         return await PlaylistReadIngestion.RunAsync(dbContext, readAccount, async readDb =>
         {
@@ -130,7 +130,10 @@ public sealed class SpotifyPlaylistSyncProvider(
                 tracks.Add(new PlaylistRemoteTrack(snapshot.Id, ids.TrackId, ids.ObservationId,
                     snapshot.Name, item.Position));
             }
-            return new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.SnapshotId, raw.IsComplete);
+            return new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.SnapshotId, raw.IsComplete)
+            {
+                SpotifyCatalogContinuationLinks = continuations
+            };
         }, cancellationToken, () => validateProvenance!());
     }
 

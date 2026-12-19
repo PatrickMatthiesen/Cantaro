@@ -7,7 +7,7 @@ namespace Cantaro.Api.Services.Spotify;
 public sealed class SpotifyPlaylistWriter(
     ApplicationDbContext dbContext,
     SpotifyApiClient apiClient,
-    SpotifyTokenManager tokenManager) : IPlaylistWriter
+    SpotifyTokenManager tokenManager) : ISpotifyPlaylistBatchWriter
 {
     private const int WriteBatchSize = 100;
 
@@ -118,6 +118,26 @@ public sealed class SpotifyPlaylistWriter(
         IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected,
         CancellationToken cancellationToken)
+        => ReconcileCoreAsync(account, playlistId, trackIds, expected, null, null, cancellationToken);
+
+    Task ISpotifyPlaylistBatchWriter.ReconcileBatchesAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> trackIds,
+        PlaylistRemoteSnapshot expected,
+        int? resumeOffset,
+        Func<int, string, Task> checkpoint,
+        CancellationToken cancellationToken)
+        => ReconcileCoreAsync(account, playlistId, trackIds, expected, resumeOffset, checkpoint, cancellationToken);
+
+    private Task ReconcileCoreAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> trackIds,
+        PlaylistRemoteSnapshot expected,
+        int? resumeOffset,
+        Func<int, string, Task>? checkpoint,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(expected);
         ValidateId(playlistId, "playlist");
@@ -138,20 +158,30 @@ public sealed class SpotifyPlaylistWriter(
                     throw PlaylistWritePreflight.RemoteChanged();
 
                 var currentIds = expected.Tracks.Select(item => item.ExternalId);
+                if (resumeOffset is { } offset && (offset < 0 || offset > trackIds.Count
+                    || expected.Tracks.Count != offset || expected.Tracks.Any(item => !item.IsAvailable)
+                    || !currentIds.SequenceEqual(trackIds.Take(offset), StringComparer.Ordinal)))
+                    throw PlaylistWritePreflight.RemoteChanged();
+
                 if (currentIds.SequenceEqual(trackIds, StringComparer.Ordinal))
                 {
                     return;
                 }
 
                 mutationStarted = true;
-                await apiClient.ReplacePlaylistItemsAsync(
-                    accessToken,
-                    playlistId,
-                    trackIds.Take(WriteBatchSize).ToArray(),
-                    ct);
-                foreach (var batch in trackIds.Skip(WriteBatchSize).Chunk(WriteBatchSize))
+                var written = resumeOffset ?? 0;
+                if (resumeOffset is null)
                 {
-                    await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct);
+                    var firstBatch = trackIds.Take(WriteBatchSize).ToArray();
+                    var snapshot = await apiClient.ReplacePlaylistItemsAsync(accessToken, playlistId, firstBatch, ct);
+                    written = firstBatch.Length;
+                    if (checkpoint is not null) await checkpoint(written, snapshot);
+                }
+                foreach (var batch in trackIds.Skip(written).Chunk(WriteBatchSize))
+                {
+                    var snapshot = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct);
+                    written += batch.Length;
+                    if (checkpoint is not null) await checkpoint(written, snapshot);
                 }
             },
             cancellationToken,

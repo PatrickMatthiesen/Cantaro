@@ -452,31 +452,78 @@ public sealed partial class PlaylistSyncCoordinator
             : ids.Where(id => !protectedIds.Contains(id)).ToArray();
         var before = ReadableTrackIds(fresh);
         var changesTracks = !writableIds.SequenceEqual(before);
+        var recovery = read.SpotifyPendingWrite;
+        if (recovery?.TrackWrite is { } interrupted)
+        {
+            if (!MatchesSpotifyCheckpoint(interrupted, link, read.Account, fresh))
+                throw PlaylistWritePreflight.RemoteChanged();
+            if (!writableIds.SequenceEqual(interrupted.Target))
+                throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
+        }
+
         // Even an approved export requiring no HTTP mutation creates a scoped
         // acknowledgement. Retain its suppression before that receipt can go away.
         await PlaylistExportAttemptStore.RecordAsync(db, read.Account, link.Service, link.ServicePlaylistId, exportIds, ct);
         var verified = fresh;
-        if (changesTracks)
+        if (changesTracks || recovery is not null)
         {
-            var write = new PlaylistTrackWrite(before, writableIds, unavailableIds);
-            var pending = new PlaylistSyncBaseline(desiredMembers, fresh.Revision) { TrackWrite = write };
-            link.PendingWriteJson = pending.Serialize();
-            await db.SaveChangesAsync(ct);
-            try
+            var pending = recovery ?? new PlaylistSyncBaseline(desiredMembers, fresh.Revision)
             {
-                await Writer(link.Service).ReconcileAsync(read.Account, link.ServicePlaylistId, writableIds, fresh, ct);
-            }
-            catch (PlatformApiException ex) when (ex.Code == "remote_changed")
+                TrackWrite = new PlaylistTrackWrite(before, writableIds, unavailableIds)
+            };
+            if (recovery is null)
             {
-                // Snapshot rejection happens before the writer sends any mutations.
-                link.PendingWriteJson = null;
-                await db.SaveChangesAsync(CancellationToken.None);
-                throw;
+                link.PendingWriteJson = pending.Serialize();
+                await db.SaveChangesAsync(ct);
             }
-            verified = await provider.ReadAsync(read.Account, link.ServicePlaylistId, ct);
+            if (changesTracks)
+            {
+                var writer = Writer(link.Service);
+                try
+                {
+                    if (link.Service == "spotify" && writer is ISpotifyPlaylistBatchWriter spotify)
+                    {
+                        await spotify.ReconcileBatchesAsync(read.Account, link.ServicePlaylistId, writableIds, fresh,
+                            pending.TrackWrite!.SpotifyCheckpoint?.Offset, SaveSpotifyCheckpointAsync, ct);
+                    }
+                    else if (recovery is null)
+                        await writer.ReconcileAsync(read.Account, link.ServicePlaylistId, writableIds, fresh, ct);
+                    else
+                        throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
+                }
+                catch (PlatformApiException ex) when (ex.Code == "remote_changed"
+                    && recovery is null && pending.TrackWrite!.SpotifyCheckpoint is null)
+                {
+                    // The initial snapshot rejection happened before any mutations.
+                    link.PendingWriteJson = null;
+                    await db.SaveChangesAsync(CancellationToken.None);
+                    throw;
+                }
+                verified = await provider.ReadAsync(read.Account, link.ServicePlaylistId, ct);
+            }
             VerifyTracks(verified);
-            link.PendingWriteJson = (pending with { TrackWrite = write with { Completed = true } }).Serialize();
+            if (pending.TrackWrite!.SpotifyCheckpoint is not null
+                && !MatchesSpotifyCheckpoint(pending.TrackWrite, link, read.Account, verified))
+                throw PlaylistWritePreflight.RemoteChanged();
+            link.PendingWriteJson = (pending with
+            {
+                Items = desiredMembers,
+                TrackWrite = pending.TrackWrite with { Completed = true }
+            }).Serialize();
             await db.SaveChangesAsync(CancellationToken.None);
+
+            Task SaveSpotifyCheckpointAsync(int offset, string snapshot)
+            {
+                pending = pending with
+                {
+                    TrackWrite = pending.TrackWrite! with
+                    {
+                        SpotifyCheckpoint = new(read.Account, link.Id, link.ServicePlaylistId, offset, snapshot)
+                    }
+                };
+                link.PendingWriteJson = pending.Serialize();
+                return db.SaveChangesAsync(CancellationToken.None);
+            }
         }
 
         if (link.DesiredName is { } desiredName && desiredName != verified.Name)

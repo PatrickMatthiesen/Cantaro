@@ -19,7 +19,11 @@ public sealed record PlaylistRemoteSnapshot(
     IReadOnlyList<PlaylistRemoteTrack> Tracks,
     string? Revision = null,
     bool IsComplete = true,
-    int UnavailableItemCount = 0);
+    int UnavailableItemCount = 0)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal IReadOnlySet<Guid>? SpotifyCatalogContinuationLinks { get; init; }
+}
 
 public sealed record PlaylistRemoteCatalogItem(string Id, string Name);
 

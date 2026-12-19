@@ -10,6 +10,8 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -597,6 +599,7 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
     [InlineData("added occurrence")]
     [InlineData("reused entry")]
     [InlineData("wrong mapping")]
+    [InlineData("deleted entry with wrong mapping")]
     public async Task PlaylistRead_RejectsAmbiguousExpiredDuplicatesWithoutRefreshing(string change)
     {
         await using var scope = await TestScope.CreateAsync();
@@ -605,11 +608,14 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
         var count = change == "removed occurrence" ? 1 : change == "added occurrence" ? 3 : 2;
         scope.Handler.Tracks = [.. Enumerable.Repeat(("expired", "Private title"), count), ("newitem", "New title")];
         if (change == "reused entry") baseline.Items[1] = baseline.Items[0];
-        if (change == "wrong mapping")
+        if (change is "wrong mapping" or "deleted entry with wrong mapping")
             baseline.Items[1] = baseline.Items[1] with
             {
                 DestinationBinding = baseline.Items[1].DestinationBinding! with { MappingId = Guid.NewGuid() }
             };
+        if (change == "deleted entry with wrong mapping")
+            await scope.Db.PlaylistEntries.Where(entry => entry.Id == baseline.Items[1].DestinationBinding!.EntryId)
+                .ExecuteDeleteAsync();
         link.BaselineJson = baseline.Serialize();
         await scope.Db.SaveChangesAsync();
 
@@ -655,6 +661,135 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
         Assert.Equal(["expired"], scope.Handler.CatalogRequests);
     }
 
+    [Fact]
+    public async Task Sync_RemovesOnlyTheDeletedOccurrenceOfAnExpiredSpotifyTrack()
+    {
+        await using var scope = await TestScope.CreateAsync(coordinateSync: true);
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true), ("expired", true)]);
+        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var keptEntry = receipts[0].DestinationBinding!.EntryId;
+        var removedEntry = receipts[1].DestinationBinding!.EntryId;
+        await scope.Db.PlaylistEntries.Where(entry => entry.Id == removedEntry).ExecuteDeleteAsync();
+        scope.Db.ChangeTracker.Clear();
+        scope.Handler.Tracks = [("expired", "Private title"), ("expired", "Private title")];
+        var writer = new StubPlaylistWriter(scope.Handler, new Dictionary<string, string> { ["expired"] = "Private title" });
+        var coordinator = new PlaylistSyncCoordinator(scope.Db, [scope.Provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+
+        await coordinator.RunAsync(link.UserId, link.PlaylistId, link.Service, default);
+
+        var saved = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.True(saved.LastSyncStatus == "success", saved.LastError);
+        Assert.Equal(keptEntry, (await scope.Db.PlaylistEntries.SingleAsync()).Id);
+        Assert.Equal(["expired"], Assert.Single(writer.Writes));
+        Assert.Equal(["expired"], scope.Handler.CatalogRequests);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(17)]
+    public async Task Scheduler_ContinuesCatalogRefreshAcrossLeasesAndPropagatesLocalRemovals(int removed)
+    {
+        await using var scope = await TestScope.CreateAsync(coordinateSync: true);
+        const int expiredCount = 17;
+        var catalogIds = Enumerable.Range(0, expiredCount).Select(index => $"catalog{index}").ToArray();
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1",
+            [.. catalogIds.Select(id => (id, true)), ("kept", false)]);
+        scope.Handler.Tracks = [.. catalogIds.Select(id => (id, "Private title")), ("kept", "Private title")];
+        var expected = catalogIds.Take(expiredCount - removed).Append("kept").ToArray();
+        var deleteIds = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.Take(expiredCount).TakeLast(removed)
+            .Select(item => item.DestinationBinding!.EntryId).ToArray();
+        await scope.Db.PlaylistEntries.Where(entry => deleteIds.Contains(entry.Id)).ExecuteDeleteAsync();
+        var other = await scope.AddOtherProviderAsync(link.PlaylistId);
+        var now = scope.CatalogClock.GetUtcNow();
+        var fullRun = removed == expiredCount;
+        await scope.Db.Playlists.Where(item => item.Id == link.PlaylistId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(playlist => playlist.SyncEnabled, true)
+                .SetProperty(playlist => playlist.NextSyncAt, fullRun ? now : now.AddDays(1)));
+        if (!fullRun) link.NextAttemptAt = now;
+        await scope.Db.SaveChangesAsync();
+        scope.Db.ChangeTracker.Clear();
+
+        var writer = new StubPlaylistWriter(scope.Handler, expected.ToDictionary(id => id, _ => "Private title"));
+        using var services = SchedulerServices(scope, writer, other);
+        var scheduler = CreateScheduler(scope, services);
+        for (var pass = 1; pass <= 2; pass++)
+        {
+            Assert.True(await scheduler.ProcessNextAsync(default));
+            Assert.Equal(pass * SpotifyPlaylistCatalogRefresh.MaxLookups, scope.Handler.CatalogRequests.Count);
+            Assert.Equal(0, other.ReadCount);
+            var pending = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync(item => item.Id == link.Id);
+            Assert.Equal("pending", pending.LastSyncStatus);
+            Assert.Null(pending.LastError);
+            Assert.Equal(0, pending.AttemptCount);
+            Assert.Equal(scope.CatalogClock.GetUtcNow() + SpotifyPlaylistCatalogRefresh.ContinuationDelay,
+                pending.NextAttemptAt);
+            Assert.Empty(writer.Writes);
+            Assert.Equal(expected.Length, await scope.Db.PlaylistEntries.CountAsync());
+            Assert.False(await scheduler.ProcessNextAsync(default));
+            scope.CatalogClock.Advance(SpotifyPlaylistCatalogRefresh.ContinuationDelay);
+        }
+
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        Assert.Equal(catalogIds.Order(), scope.Handler.CatalogRequests.Order());
+        Assert.Equal(fullRun ? 1 : 0, other.ReadCount);
+        if (removed == 0) Assert.Empty(writer.Writes);
+        else Assert.Equal(expected, Assert.Single(writer.Writes));
+        var saved = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync(item => item.Id == link.Id);
+        Assert.True(saved.LastSyncStatus == "success", saved.LastError);
+        Assert.Null(saved.NextAttemptAt);
+        Assert.Equal(expected, PlaylistSyncBaseline.Parse(saved.BaselineJson)!.Items.Select(item => item.ExternalId));
+        Assert.Equal(expected.Length, await scope.Db.PlaylistEntries.CountAsync());
+        Assert.False(await scheduler.ProcessNextAsync(default));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task Scheduler_StopsCatalogContinuationAfterFailedCheckDespiteProgress(HttpStatusCode status)
+    {
+        await using var scope = await TestScope.CreateAsync(coordinateSync: true);
+        var ids = Enumerable.Range(0, SpotifyPlaylistCatalogRefresh.MaxLookups + 3)
+            .Select(index => $"catalog{index}").ToArray();
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", ids.Select(id => (id, true)).ToArray());
+        scope.Handler.Tracks = ids.Select(id => (id, "Private title")).ToArray();
+        link.NextAttemptAt = scope.CatalogClock.GetUtcNow();
+        await scope.Db.SaveChangesAsync();
+        scope.Db.ChangeTracker.Clear();
+
+        var writer = new StubPlaylistWriter(scope.Handler, new Dictionary<string, string>());
+        using var services = SchedulerServices(scope, writer);
+        var scheduler = CreateScheduler(scope, services);
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        var failedIndex = SpotifyPlaylistCatalogRefresh.MaxLookups + 1;
+        scope.Handler.CatalogFailures[ids[failedIndex]] = status;
+        scope.CatalogClock.Advance(SpotifyPlaylistCatalogRefresh.ContinuationDelay);
+
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        Assert.Equal(ids.Take(failedIndex + 1), scope.Handler.CatalogRequests);
+        var saved = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.Equal("partial", saved.LastSyncStatus);
+        Assert.Null(saved.NextAttemptAt);
+        Assert.Equal(0, saved.AttemptCount);
+        Assert.Empty(writer.Writes);
+        scope.CatalogClock.Advance(SpotifyPlaylistCatalogRefresh.ContinuationDelay);
+        Assert.False(await scheduler.ProcessNextAsync(default));
+    }
+
+    private static ServiceProvider SchedulerServices(TestScope scope, StubPlaylistWriter writer, OtherProvider? other = null)
+    {
+        IPlaylistSyncProvider[] providers = other is null ? [scope.Provider] : [scope.Provider, other];
+        return new ServiceCollection().AddSingleton(scope.Db)
+            .AddSingleton(new PlaylistSyncCoordinator(scope.Db, providers, [writer], scope.CatalogClock,
+                NullLogger<PlaylistSyncCoordinator>.Instance))
+            .BuildServiceProvider();
+    }
+
+    private static PlaylistSyncScheduler CreateScheduler(TestScope scope, ServiceProvider services)
+        => new(services.GetRequiredService<IServiceScopeFactory>(), new ConfigurationBuilder().Build(), scope.CatalogClock,
+            NullLogger<PlaylistSyncScheduler>.Instance);
+
     private sealed class TestScope : IAsyncDisposable
     {
         private readonly SqliteConnection _connection;
@@ -684,6 +819,23 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
         public PlatformAccountContext Account { get; }
         public FakeTimeProvider CatalogClock { get; }
         private ProviderCatalogAcquisition Catalog { get; }
+
+        public async Task<OtherProvider> AddOtherProviderAsync(Guid playlistId)
+        {
+            var account = new ConnectedServiceAccount
+            {
+                UserId = Account.UserId, Service = "youtube", ExternalAccountId = "youtube-user",
+                CreatedAt = Now.UtcDateTime, UpdatedAt = Now.UtcDateTime
+            };
+            Db.ServicePlaylistMappings.Add(new ServicePlaylistMapping
+            {
+                Id = Guid.NewGuid(), PlaylistId = playlistId, UserId = Account.UserId, Service = account.Service,
+                ConnectedServiceAccount = account, ExternalAccountId = account.ExternalAccountId,
+                ServicePlaylistId = "youtube-playlist", SyncMode = "import_only"
+            });
+            await Db.SaveChangesAsync();
+            return new OtherProvider();
+        }
 
         public async Task<ServicePlaylistMapping> AddAcknowledgedCatalogAsync(string remoteId,
             (string Id, bool Expired)[] tracks)
@@ -840,7 +992,7 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
             await connection.OpenAsync();
             var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>()
                 .UseSqlite(connectionString).Options;
-            var dbContext = coordinateSync ? new SqliteReviewDbContext(dbOptions) : new ApplicationDbContext(dbOptions);
+            var dbContext = coordinateSync ? new SqliteSchedulerDbContext(dbOptions) : new ApplicationDbContext(dbOptions);
             await dbContext.Database.EnsureCreatedAsync();
             const int userId = 87;
             dbContext.Users.Add(new User
@@ -894,6 +1046,43 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
             await _dbContext.DisposeAsync();
             await _connection.DisposeAsync();
         }
+    }
+
+    private sealed class SqliteSchedulerDbContext(DbContextOptions<ApplicationDbContext> options) : ApplicationDbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder builder)
+        {
+            base.OnModelCreating(builder);
+            var timestamps = new Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter<DateTimeOffset, long>(
+                value => value.UtcTicks, value => new DateTimeOffset(value, TimeSpan.Zero));
+            builder.Entity<Playlist>().Property(item => item.SyncLeaseExpiresAt).HasConversion(timestamps);
+            builder.Entity<Playlist>().Property(item => item.NextSyncAt).HasConversion(timestamps);
+            builder.Entity<ServicePlaylistMapping>().Property(item => item.NextAttemptAt).HasConversion(timestamps);
+        }
+    }
+
+    private sealed class OtherProvider : IPlaylistSyncProvider
+    {
+        public string PlatformId => "youtube";
+        public int ReadCount { get; private set; }
+
+        public Task<PlaylistRemoteSnapshot> ReadAsync(PlatformAccountContext account, string playlistId, CancellationToken ct)
+        {
+            ReadCount++;
+            return Task.FromResult(new PlaylistRemoteSnapshot(playlistId, "YouTube playlist", []));
+        }
+
+        public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(PlatformAccountContext account, CancellationToken ct)
+            => throw new NotSupportedException();
+
+        public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry, CancellationToken ct)
+            => throw new NotSupportedException();
+
+        public Task RenameAsync(PlatformAccountContext account, string playlistId, string name, CancellationToken ct)
+            => throw new NotSupportedException();
+
+        public Task DeleteAsync(PlatformAccountContext account, string playlistId, CancellationToken ct)
+            => throw new NotSupportedException();
     }
 
     private sealed class StubPlaylistWriter(PlaylistHandler handler, IReadOnlyDictionary<string, string> tracks) : IPlaylistWriter

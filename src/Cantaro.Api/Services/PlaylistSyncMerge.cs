@@ -32,6 +32,10 @@ public sealed record PlaylistSyncItem(Guid? TrackId, Guid? ObservationId, string
     PlaylistDestinationBinding? DestinationBinding = null,
     [property: JsonIgnore] PlaylistReadScope? ReadScope = null)
 {
+    // YouTube playlist-item identity in this link's acknowledgment. It only records membership.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? RemoteItemId { get; init; }
+
     [JsonIgnore]
     internal Guid? LocalEntryId { get; init; }
     [JsonIgnore]
@@ -61,7 +65,14 @@ public sealed record PlaylistSyncBaseline(List<PlaylistSyncItem> Items, string? 
 }
 
 internal sealed record PlaylistTrackWrite(
-    string[] Before, string[] Target, string[] Unavailable, bool Completed = false);
+    string[] Before, string[] Target, string[] Unavailable, bool Completed = false)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SpotifyPlaylistWriteCheckpoint? SpotifyCheckpoint { get; init; }
+}
+
+internal sealed record SpotifyPlaylistWriteCheckpoint(
+    PlatformAccountContext Account, Guid MappingId, string PlaylistId, int Offset, string Revision);
 
 public sealed record PlaylistMergeResult(List<PlaylistSyncItem> Items, bool OrderConflict);
 

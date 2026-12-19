@@ -134,7 +134,8 @@ internal static class PlaylistDestinationReadBindings
         // Recovery requires an unambiguous receipt from the original baseline.
         var sourceReceipts = ownedYouTubeReferenceSlots is not null && rawRead is not null
             && link.Service == "youtube" && link.State == "active" && link.PendingWriteJson is null
-            ? savedMembership.Where(item => item.ExternalId is not null).Distinct()
+            ? savedMembership.Where(item => item.ExternalId is not null)
+                .Select(item => item with { RemoteItemId = null }).Distinct()
                 .GroupBy(item => item.ExternalId!, StringComparer.Ordinal).Where(group => group.Count() == 1)
                 .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal)
             : null;
@@ -457,7 +458,7 @@ internal static class PlaylistDestinationReadBindings
             if (byId.ContainsKey(choice.DestinationBinding!.EntryId))
                 confirmedEntries?.Add(choice.DestinationBinding.EntryId);
             if (available && sourceReceipts is not null && sourceReceipts.TryGetValue(id, out var receipt)
-                && receipt == choice && receipt.DestinationBinding is { } sourceBinding
+                && receipt == (choice with { RemoteItemId = null }) && receipt.DestinationBinding is { } sourceBinding
                 && receipt is { TrackId: null, ObservationId: { } sourceId, Service: "youtube" }
                 && byId.TryGetValue(sourceBinding.EntryId, out var sourceEntry)
                 && sourceEntry is { TrackId: null, SourceService: "youtube" }
@@ -565,9 +566,22 @@ internal static class PlaylistDestinationReadBindings
     internal static DeferredSpotifyOccurrence? TryDeferSpotify(ServicePlaylistMapping link, PlaylistSyncItem receipt,
         PlaylistEntry entry, TrackObservation observation, ProviderCatalogItem catalog, DateTimeOffset now)
     {
+        if (!CanRefreshExpiredSpotifyReceipt(link, receipt, entry, observation, catalog, now)) return null;
+        return new(receipt, entry.TrackObservationId, catalog.Id, catalog.Revision, catalog.AssociationRevision,
+            catalog.VerifiedAt!.Value, catalog.RevalidateAfter!.Value);
+    }
+
+    internal static bool CanRefreshExpiredSpotifyReceipt(ServicePlaylistMapping link, PlaylistSyncItem receipt,
+        PlaylistEntry? entry, TrackObservation observation, ProviderCatalogItem catalog, DateTimeOffset now)
+    {
         if (receipt is not { Service: "spotify", ExternalId: { Length: > 0 } id,
-                TrackId: { } trackId }
-            || !MatchesSpotifyEntry(link, receipt, entry)
+                TrackId: { } trackId, DestinationBinding: { } binding }
+            || binding.EntryId == Guid.Empty
+            || binding != new PlaylistDestinationBinding(link.UserId, link.PlaylistId, link.Id,
+                link.ConnectedServiceAccountId, link.ExternalAccountId, link.Service, link.ServicePlaylistId,
+                binding.EntryId, trackId)
+            || entry is not null && (entry.PlaylistId != link.PlaylistId || !MatchesSpotifyEntry(link, receipt, entry))
+            || receipt.ObservationId != observation.Id
             || observation.OwnerUserId != link.UserId || observation.SourceType != "spotify"
             || observation.ExternalId != id || observation.TrackId != trackId
             || observation.InputKind != ObservationInputKind.Public || observation.MatchStatus != TrackMatchingStatuses.Matched
@@ -575,10 +589,8 @@ internal static class PlaylistDestinationReadBindings
             || observation.ProviderCatalogItemId != catalog.Id || catalog.TrackId != trackId
             || catalog.VerifiedAt is not { } verifiedAt || catalog.RevalidateAfter is not { } expires || expires > now
             || !ProviderCatalogPolicy.IsVerified(catalog, verifiedAt)
-            || ProviderCatalogPolicy.ReadFacts(catalog, verifiedAt) is null) return null;
-        if (ProviderRecordingAssociations.ConflictsWithCatalogRevision(observation, catalog)) return null;
-        return new(receipt, entry.TrackObservationId, catalog.Id, catalog.Revision, catalog.AssociationRevision,
-            verifiedAt, expires);
+            || ProviderCatalogPolicy.ReadFacts(catalog, verifiedAt) is null) return false;
+        return !ProviderRecordingAssociations.ConflictsWithCatalogRevision(observation, catalog);
     }
 
     private static bool MatchesSpotifyEntry(ServicePlaylistMapping link, PlaylistSyncItem receipt, PlaylistEntry entry)
@@ -600,9 +612,9 @@ internal static class PlaylistDestinationReadBindings
         if (previous is null) return null;
         var current = incoming.ToLookup(YouTubeMembershipKey);
         return previous.Select(item => YouTubeMembershipKey(item) is { } key
-            && current[key].Distinct().Take(2).ToArray() is [var match]
+            && current[key].Select(candidate => candidate with { RemoteItemId = null }).Distinct().Take(2).ToArray() is [var match]
             && (item.TrackId is null) != (match.TrackId is null)
-            ? match : item).ToList();
+            ? match with { RemoteItemId = item.RemoteItemId } : item).ToList();
     }
 
     private static (string ExternalId, Guid ObservationId, PlaylistDestinationBinding Scope)? YouTubeMembershipKey(PlaylistSyncItem item)

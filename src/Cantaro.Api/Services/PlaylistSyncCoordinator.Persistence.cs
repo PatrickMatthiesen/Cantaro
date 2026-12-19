@@ -243,6 +243,11 @@ public sealed partial class PlaylistSyncCoordinator
 
     private void RecordFailure(ServicePlaylistMapping link, Exception exception)
     {
+        if (exception is Spotify.SpotifyCatalogContinuationRequired continuation && continuation.MappingId == link.Id)
+        {
+            ScheduleSpotifyCatalogContinuation(link);
+            return;
+        }
         if (exception is PlatformReconnectRequiredException)
         {
             link.LastSyncStatus = "reconnect_required";
@@ -283,4 +288,12 @@ public sealed partial class PlaylistSyncCoordinator
     private static bool IsSpotifyQuotaExceeded(PlatformApiException exception)
         => exception.Code == "spotify_quota_exceeded"
             || exception.InnerException is PlatformApiException { Code: "spotify_quota_exceeded" };
+
+    private void ScheduleSpotifyCatalogContinuation(ServicePlaylistMapping link)
+    {
+        link.LastSyncStatus = "pending";
+        link.LastError = null;
+        link.NextAttemptAt = clock.GetUtcNow() + Spotify.SpotifyPlaylistCatalogRefresh.ContinuationDelay;
+        link.AttemptCount = 0;
+    }
 }

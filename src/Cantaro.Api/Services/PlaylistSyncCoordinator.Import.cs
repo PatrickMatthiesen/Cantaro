@@ -54,9 +54,11 @@ public sealed partial class PlaylistSyncCoordinator
             Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = account.UserId,
             ConnectedServiceAccountId = connected.Id, ExternalAccountId = connected.ExternalAccountId,
             Service = service, ServicePlaylistId = remoteId, SyncMode = "bidirectional", State = "active",
-            BaselineName = snapshot.Name, BaselineJson = new PlaylistSyncBaseline(incoming, snapshot.Revision).Serialize(),
+            BaselineName = snapshot.Name,
             LastSyncedAt = now, LastSyncStatus = "success"
         };
+        var acknowledged = DeferUnavailableMembership(mapping, snapshot, null, incoming).Acknowledged;
+        mapping.BaselineJson = new PlaylistSyncBaseline(acknowledged, snapshot.Revision).Serialize();
         await PersistAtomicallyAsync(async () =>
         {
             db.Playlists.Add(playlist);

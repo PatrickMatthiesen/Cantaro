@@ -365,6 +365,9 @@ public sealed partial class YouTubePlaylistWriterTests
 
         public void SetUnavailableAt(int index) => _items[index] = _items[index] with { IsAvailable = false };
 
+        public void SetVideoIdAt(int index, string? videoId)
+            => _items[index] = _items[index] with { VideoId = videoId, IsAvailable = videoId is not null };
+
         public Task ValidatePlaylistCreationAsync(
             PlatformAccountContext account, CancellationToken cancellationToken)
         {

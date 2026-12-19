@@ -22,15 +22,20 @@ namespace Cantaro.Api.Tests;
 public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatchedReviewTestBase
 {
     [Theory]
-    [InlineData(false, "new")]
-    [InlineData(true, "new")]
-    [InlineData(true, "leased")]
-    [InlineData(true, "capped")]
-    public async Task ProductionYouTubeRead_RecoversExactOwnedPublicReference(bool invalidated, string queue)
+    [InlineData(false, "new", false)]
+    [InlineData(true, "new", false)]
+    [InlineData(true, "leased", false)]
+    [InlineData(true, "capped", false)]
+    [InlineData(true, "new", true)]
+    public async Task ProductionYouTubeRead_RecoversExactOwnedPublicReference(bool invalidated, string queue, bool acknowledgedCopies)
     {
         const string videoId = "original-source";
         await using var scope = await Scope.CreateAsync("youtube", relational: true);
         var (observation, receipt) = SeedBoundReference(scope, videoId, invalidated);
+        List<PlaylistSyncItem> baseline = acknowledgedCopies
+            ? [receipt with { RemoteItemId = "item-0" }, receipt with { RemoteItemId = "item-1" }]
+            : [receipt];
+        scope.Link.BaselineJson = new PlaylistSyncBaseline(baseline).Serialize();
         var retryAt = DateTime.UtcNow.AddHours(1);
         var leaseId = Guid.NewGuid();
         if (queue == "capped") observation.MatchAttemptCount = new TrackMatchingOptions().MaximumAutomaticAttempts;
@@ -78,12 +83,12 @@ public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatched
         Assert.Equal(1, await db.Tracks.CountAsync());
 
         var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount).SingleAsync();
-        Assert.Equal(receipt, Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items));
+        Assert.Equal(baseline, PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items);
         Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));
         Assert.Single(await db.PlaylistExportAttempts.ToListAsync());
         var rebound = await PlaylistDestinationReadBindings.BindAsync(db, link, account,
             [PlaylistSyncItem.From(readable, "youtube")], default);
-        Assert.Equal(receipt, Assert.Single(rebound));
+        Assert.Equal(receipt, Assert.Single(rebound) with { RemoteItemId = null });
 
         var jobs = await db.TrackMatchQueueItems.AsNoTracking().ToListAsync();
         if (queue == "capped") Assert.Empty(jobs);
@@ -248,7 +253,8 @@ public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatched
             Assert.Null(link.LastError);
             var entry = await db.PlaylistEntries.AsNoTracking().SingleAsync();
             Assert.Equal((scope.Entry.Id, trackId, (Guid?)observation.Id), (entry.Id, entry.TrackId, entry.TrackObservationId));
-            Assert.Equal(receipt with { TrackId = trackId, DestinationBinding = receipt.DestinationBinding! with { ObservationTrackId = trackId } },
+            Assert.Equal(receipt with { TrackId = trackId, RemoteItemId = "item-0",
+                DestinationBinding = receipt.DestinationBinding! with { ObservationTrackId = trackId } },
                 Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items));
             Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));
         }
@@ -601,7 +607,8 @@ public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatched
         var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount).SingleAsync();
         var acknowledged = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
         Assert.Equal([neighborId, videoId], acknowledged.Select(item => item.ExternalId));
-        Assert.Equal(receipt with { TrackId = currentTrackId, DestinationBinding = PlaylistDestinationBinding.From(link, retained) },
+        Assert.Equal(receipt with { TrackId = currentTrackId, RemoteItemId = "item-1",
+            DestinationBinding = PlaylistDestinationBinding.From(link, retained) },
             acknowledged[1]);
         Assert.Null(await PlaylistDestinationIdentityEvidence.FindAsync(db, account, "youtube", retained, default, link));
         Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));

@@ -115,6 +115,7 @@ public sealed partial class YouTubePlaylistWriterTests
         : IPlaylistSyncProvider
     {
         public string PlatformId => "youtube";
+        public Func<PlaylistRemoteTrack, PlaylistRemoteTrack>? ChangeReadItem { get; set; }
 
         public Task<PlaylistRemoteSnapshot> ReadAsync(
             PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
@@ -125,7 +126,7 @@ public sealed partial class YouTubePlaylistWriterTests
                 Tracks = snapshot.Tracks.Select(item => item with
                 {
                     TrackId = item.IsAvailable || unavailableHasTrack ? tracks[item.ExternalId] : null
-                }).ToArray()
+                }).Select(item => ChangeReadItem?.Invoke(item) ?? item).ToArray()
             });
         }
 

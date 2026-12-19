@@ -122,6 +122,55 @@ public sealed class SpotifyPlaylistWriterTests
     }
 
     [Fact]
+    public async Task ReconcileBatchesAsync_CheckpointsResponseSnapshotsAndAppendsOnlyTheSuffix()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        var writer = (ISpotifyPlaylistBatchWriter)scope.Writer;
+        var desired = Enumerable.Range(0, 250).Select(index => $"track{index % 97}").ToArray();
+        var checkpoints = new List<(int Offset, string Revision)>();
+        scope.Handler.FailNextAppendBeforeApplying = true;
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => ReconcileAsync(null));
+        Assert.Equal([(100, "replace")], checkpoints);
+        Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
+        await ReconcileAsync(checkpoints[0].Offset);
+
+        Assert.Equal([(100, "replace"), (200, "append200"), (250, "append250")], checkpoints);
+        Assert.Equal(desired, scope.Handler.TrackIds);
+        Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Put);
+        Assert.Equal(3, scope.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+        Assert.Equal(["/v1/me", "/v1/playlists/playlist1", "/v1/me", "/v1/playlists/playlist1"],
+            scope.Handler.Requests.Where(request => request.Method == HttpMethod.Get).Select(request => request.Path));
+
+        Task ReconcileAsync(int? offset) => writer.ReconcileBatchesAsync(scope.Account, "playlist1",
+            desired, CurrentSnapshot(scope.Handler), offset, (count, revision) =>
+            {
+                checkpoints.Add((count, revision));
+                return Task.CompletedTask;
+            }, default);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"snapshot_id\":\" \"}")]
+    [InlineData("invalid JSON")]
+    public async Task ReconcileBatchesAsync_StopsBeforeNextBatchWhenSnapshotResponseIsUnusable(string response)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.ReplaceResponse = response;
+        var writer = (ISpotifyPlaylistBatchWriter)scope.Writer;
+        var desired = Enumerable.Range(0, 250).Select(index => $"track{index}").ToArray();
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => writer.ReconcileBatchesAsync(
+            scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), null,
+            (_, _) => throw new InvalidOperationException("An unusable snapshot cannot advance the checkpoint."), default));
+
+        Assert.Equal("spotify_playlist_write_unknown", failure.Code);
+        Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
+        Assert.DoesNotContain(scope.Handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Fact]
     public async Task ReconcileAsync_RereadsAfterAppliedAppendHasAmbiguousFailure()
     {
         await using var scope = await TestScope.CreateAsync();
@@ -509,6 +558,8 @@ public sealed class SpotifyPlaylistWriterTests
         public bool IsPublic { get; set; }
         public bool IncludeLocalItem { get; set; }
         public bool FailFirstAppendAfterApplying { get; set; }
+        public bool FailNextAppendBeforeApplying { get; set; }
+        public string? ReplaceResponse { get; set; }
         public bool RejectFirstAppendAfterApplying { get; set; }
         public bool RejectFirstMetadata { get; set; }
         public Action? OnRefresh { get; set; }
@@ -630,12 +681,19 @@ public sealed class SpotifyPlaylistWriterTests
                 TrackIds.Clear();
                 TrackIds.AddRange(writeIds);
                 IncludeLocalItem = false;
-                Revision = "new";
-                return Json(HttpStatusCode.OK, new { snapshot_id = "new" });
+                Revision = "replace";
+                return ReplaceResponse is { } response
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response) }
+                    : Json(HttpStatusCode.OK, new { snapshot_id = Revision });
             }
 
             if (request.Method == HttpMethod.Post && path == "/v1/playlists/playlist1/items")
             {
+                if (FailNextAppendBeforeApplying)
+                {
+                    FailNextAppendBeforeApplying = false;
+                    throw new HttpRequestException("Append did not reach Spotify.");
+                }
                 if (IgnoreFirstAppend && !_ignoredAppend)
                 {
                     _ignoredAppend = true;
@@ -643,6 +701,7 @@ public sealed class SpotifyPlaylistWriterTests
                 }
 
                 TrackIds.AddRange(writeIds);
+                Revision = $"append{TrackIds.Count}";
                 if (RejectFirstAppendAfterApplying && !_failedAppend)
                 {
                     _failedAppend = true;
@@ -654,7 +713,7 @@ public sealed class SpotifyPlaylistWriterTests
                     return Json(HttpStatusCode.TooManyRequests, new { error = new { status = 429, message = "Slow down" } });
                 }
 
-                return Json(HttpStatusCode.Created, new { snapshot_id = "new" });
+                return Json(HttpStatusCode.Created, new { snapshot_id = Revision });
             }
 
             throw new InvalidOperationException($"Unexpected Spotify request: {request.Method} {request.RequestUri}");

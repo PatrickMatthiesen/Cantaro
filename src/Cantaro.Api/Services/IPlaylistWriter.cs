@@ -27,6 +27,18 @@ public interface IPlaylistWriter
         CancellationToken cancellationToken);
 }
 
+internal interface ISpotifyPlaylistBatchWriter : IPlaylistWriter
+{
+    Task ReconcileBatchesAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> trackIds,
+        PlaylistRemoteSnapshot expected,
+        int? resumeOffset,
+        Func<int, string, Task> checkpoint,
+        CancellationToken cancellationToken);
+}
+
 internal static class PlaylistWritePreflight
 {
     internal static PlatformApiException RemoteChanged() => new(

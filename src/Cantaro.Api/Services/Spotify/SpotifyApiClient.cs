@@ -327,14 +327,14 @@ public sealed class SpotifyApiClient
         }
     }
 
-    internal Task ReplacePlaylistItemsAsync(
+    internal Task<string> ReplacePlaylistItemsAsync(
         string accessToken,
         string playlistId,
         IReadOnlyList<string> trackIds,
         CancellationToken cancellationToken)
         => SendPlaylistMutationAsync(HttpMethod.Put, accessToken, playlistId, trackIds, cancellationToken);
 
-    internal Task AddPlaylistItemsAsync(
+    internal Task<string> AddPlaylistItemsAsync(
         string accessToken,
         string playlistId,
         IReadOnlyList<string> trackIds,
@@ -355,7 +355,7 @@ public sealed class SpotifyApiClient
         if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
     }
 
-    private async Task SendPlaylistMutationAsync(
+    private async Task<string> SendPlaylistMutationAsync(
         HttpMethod method,
         string accessToken,
         string playlistId,
@@ -383,6 +383,11 @@ public sealed class SpotifyApiClient
             throw await CreateApiExceptionAsync(response, cancellationToken);
         }
         if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
+        var mutation = await DeserializeAsync<SpotifyPlaylistResponse>(response, cancellationToken);
+        if (string.IsNullOrWhiteSpace(mutation?.SnapshotId))
+            throw new PlatformApiException("spotify_playlist_write_unknown",
+                "Spotify returned no snapshot for the playlist write. Cantaro could not verify the outcome.", 409);
+        return mutation.SnapshotId;
     }
 
     private static SpotifyTrackSnapshot? ToTrackSnapshot(SpotifyItemResponse? item, DateTimeOffset? addedAt, int position)

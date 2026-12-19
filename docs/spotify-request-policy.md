@@ -89,10 +89,17 @@ headers. A Web API cooldown does not prevent reconnecting an account.
   are shared through the database across processes; simultaneous first requests from
   separate processes can still both reach Spotify. The global request gate still applies.
 - Each linked Spotify playlist can refresh up to eight expired recording matches
-  per sync. Repeated playlist reads share the same limit. The first failed check
-  stops further catalog lookups for that link. Cantaro can still import unrelated
-  tracks. It skips writes to that Spotify playlist while verification is pending
-  because a replacement could change the unverified entries.
+  per sync lease. Repeated playlist reads share the same limit. A receipt for an
+  entry deleted in Cantaro can trigger independent catalog verification when the
+  same Spotify occurrence is still present. The receipt grants no permission to
+  retain that deleted entry or export it.
+- If eight checks succeed and eligible work remains, Cantaro schedules another
+  pass in five minutes. When the read can acknowledge the remaining entries,
+  this continues on the Spotify link. When deleted entries prevent the read from
+  completing, the scheduled run finishes its selected reads before merging or
+  writing. A failed check stops further catalog lookups for the link and does
+  not schedule this continuation. Cantaro skips Spotify writes while verification
+  is pending because a replacement could change the unverified entries.
 - Unchanged playlists reuse their final freshness read. A write or rename still requires
   a separate verification read.
 
