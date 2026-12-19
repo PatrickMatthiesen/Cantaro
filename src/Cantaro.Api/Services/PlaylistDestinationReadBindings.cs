@@ -43,7 +43,7 @@ internal static class PlaylistDestinationReadBindings
             for (var index = 0; index < candidate.Count; index++)
             {
                 var item = candidate[index];
-                if (item.DestinationBinding is null) continue;
+                if (item.DestinationBinding is null && item.ReadScope is null) continue;
                 if (bound[index] is { } previous)
                 {
                     // More than one mapping can retain membership for a remote slot.
@@ -59,7 +59,9 @@ internal static class PlaylistDestinationReadBindings
                     }
                     // Source observations for the same recording can differ.
                     // Choose consistently without depending on mapping GUIDs.
-                    if (Nullable.Compare(previous.ObservationId, item.ObservationId) <= 0) continue;
+                    if (previous.DestinationBinding is not null && item.DestinationBinding is null
+                        || (previous.DestinationBinding is null) == (item.DestinationBinding is null)
+                        && Nullable.Compare(previous.ObservationId, item.ObservationId) <= 0) continue;
                 }
                 else if (sourceSlots?.Contains(index) == true)
                     ownedYouTubeReferenceSlots!.Add(index);
@@ -74,7 +76,7 @@ internal static class PlaylistDestinationReadBindings
                     return item with { TrackId = null, ObservationId = null, DestinationBinding = null,
                         ReadScope = source.ReadScope };
                 return item with { TrackId = source.TrackId, ObservationId = source.ObservationId,
-                    DestinationBinding = null, ReadScope = new(account.UserId, account.ConnectedServiceAccountId,
+                    DestinationBinding = null, ReadScope = source.ReadScope ?? new(account.UserId, account.ConnectedServiceAccountId,
                         source.DestinationBinding!.ExternalAccountId, service, playlistId,
                         source.DestinationBinding.ObservationTrackId) };
             }
@@ -368,10 +370,24 @@ internal static class PlaylistDestinationReadBindings
             choices.Add(added);
             choiceIdentities.Add((added.ExternalId!, added.TrackId, added.ObservationId));
         }
-        var exactYouTube = link.Service == "youtube"
-            ? BindExactYouTubeSlots(link, rawRead, youtubeRead, choices, rebound) : [];
+        var youtubeSlots = link.Service == "youtube"
+            ? rawRead ?? (youtubeRead is { IsComplete: true } && youtubeRead.Id == link.ServicePlaylistId ? youtubeRead.Tracks : null)
+            : null;
+        var previousYouTube = youtubeSlots is null ? [] : PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items ?? [];
+        var previousSlotIds = previousYouTube.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var currentSlotIds = youtubeSlots?.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        // After the merge, a retained readable slot can acknowledge its new local
+        // entry. Only upgrade the same unbound ID and recording from the baseline.
+        var verifiedSlots = acknowledged?.Where(item => item.RemoteItemId is { } id && item.DestinationBinding is not null
+                && previousSlotIds[id].Take(2).ToArray() is [var prior] && prior.DestinationBinding is null
+                && prior.ExternalId == item.ExternalId && prior.TrackId == item.TrackId && prior.ObservationId == item.ObservationId)
+            .ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var exactYouTube = youtubeSlots is null ? [] : BindExactYouTubeSlots(youtubeSlots, previousYouTube.Select(item =>
+            verifiedSlots?[item.RemoteItemId].Take(2).ToArray() is [var occurrence] ? occurrence : item).ToList(), choices, rebound);
         var opaqueEntries = exactYouTube.Values.Where(slot => !slot.Available)
             .Select(slot => (slot.Receipt.ExternalId, slot.Receipt.DestinationBinding!.EntryId)).ToHashSet();
+        var opaqueRecordings = exactYouTube.Values.Where(slot => !slot.Available)
+            .Select(slot => slot.Receipt).ToLookup(item => item.ExternalId!, StringComparer.Ordinal);
         var readableEntries = exactYouTube.Values.Where(slot => slot.Available)
             .Select(slot => (slot.Receipt.ExternalId, slot.Receipt.DestinationBinding!.EntryId)).ToHashSet();
         var grouped = choices.Where(item => !opaqueEntries.Contains((item.ExternalId, item.DestinationBinding!.EntryId)))
@@ -418,6 +434,7 @@ internal static class PlaylistDestinationReadBindings
             }
             var exact = item.RemoteItemId is { } slotId && exactYouTube.TryGetValue(slotId, out var slot)
                 ? slot.Receipt : null;
+            if (exact is null && ReadYouTubeCopy(item) is { } scopedCopy) return scopedCopy;
             if (exact is null && (item.ExternalId is null || !grouped.ContainsKey(item.ExternalId)))
             {
                 if (item.DestinationBinding is not null) throw ChangedBinding();
@@ -483,6 +500,38 @@ internal static class PlaylistDestinationReadBindings
             return link.Service == "youtube" ? choice with { RemoteItemId = item.RemoteItemId } : choice;
         }).ToList();
 
+        PlaylistSyncItem? ReadYouTubeCopy(PlaylistSyncItem item)
+        {
+            if (item.ExternalId is not { } videoId || item.DestinationBinding is not null || currentSlotIds is null
+                || !PlaylistSyncCoordinator.IsStableYouTubeItemId(item.RemoteItemId)
+                || currentSlotIds[item.RemoteItemId].Take(2).ToArray() is not [{ IsAvailable: true } slot]
+                || slot.ExternalId != videoId) return null;
+            var prior = previousSlotIds[item.RemoteItemId].Take(2).ToArray();
+            if (prior.Length > 1 || prior is [var previous] && (previous.ExternalId != videoId || previous.DestinationBinding is not null))
+                return null;
+
+            if (catalogConflicts.Contains(videoId) || assignments.ContainsKey(videoId)
+                || unreserved.TryGetValue(videoId, out var members) && members.Length > 0
+                || opaqueRecordings[videoId].Take(2).ToArray() is not [var recording]
+                || recording.TrackId is null || rebound.Contains(recording)) return null;
+
+            var binding = recording.DestinationBinding!;
+            if (!byId.TryGetValue(binding.EntryId, out var entry) || entry.OwnerUserId != account.UserId
+                || entry.TrackId != recording.TrackId || entry.TrackObservationId != recording.ObservationId
+                || entry.TrackObservation?.MatchStatus == TrackMatchingStatuses.NotMusic
+                || binding != PlaylistDestinationBinding.From(link, entry)) return null;
+
+            // The exact receipt reserves the opaque slot. This slot can use the
+            // recording while remaining unbound to a local entry.
+            var scope = new PlaylistReadScope(account.UserId, account.ConnectedServiceAccountId,
+                link.ExternalAccountId, link.Service, link.ServicePlaylistId, binding.ObservationTrackId);
+            if (item.TrackId is { } observedTrack && observedTrack != recording.TrackId
+                || item.ObservationId is { } observedSource && observedSource != recording.ObservationId
+                || !retainedRead && (item.TrackId != recording.TrackId || item.ObservationId != recording.ObservationId
+                    || item.ReadScope != scope)) throw ChangedBinding();
+            return item with { TrackId = recording.TrackId, ObservationId = recording.ObservationId, ReadScope = scope };
+        }
+
         PlaylistSyncItem NextChoice(string id)
         {
             var candidates = unreserved[id].Length > 0 ? unreserved[id] : grouped[id];
@@ -493,14 +542,9 @@ internal static class PlaylistDestinationReadBindings
     }
 
     private static Dictionary<string, (PlaylistSyncItem Receipt, bool Available)> BindExactYouTubeSlots(
-        ServicePlaylistMapping link, IReadOnlyList<PlaylistRemoteTrack>? rawRead, PlaylistRemoteSnapshot? youtubeRead,
+        IReadOnlyList<PlaylistRemoteTrack> slots, IReadOnlyList<PlaylistSyncItem> previous,
         List<PlaylistSyncItem> validatedChoices, HashSet<PlaylistSyncItem> rebound)
     {
-        var slots = rawRead ?? (youtubeRead is { IsComplete: true } && youtubeRead.Id == link.ServicePlaylistId
-            ? youtubeRead.Tracks : null);
-        if (slots is null) return [];
-        var previous = PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items;
-        if (previous is null) return [];
         var choices = validatedChoices.ToLookup(item => (item.ExternalId, item.DestinationBinding!.EntryId));
         var previousBindings = previous.ToLookup(item => item.DestinationBinding?.EntryId);
         var exact = new Dictionary<string, (PlaylistSyncItem Receipt, bool Available)>(StringComparer.Ordinal);

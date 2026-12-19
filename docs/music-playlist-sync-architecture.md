@@ -15,6 +15,8 @@ The implementation below supersedes the historical audit in this document.
 9. A rename first refreshes linked copies into Cantaro. Confirmation is bound to the resulting revision, account identities and names. Confirmed names become durable per-link work. Remote name changes require a decision before propagation. Rejected names are remembered. External applications can still rename their own copies; Cantaro cannot lock their interfaces.
 10. Disconnect clears credentials and pauses links while retaining canonical playlists by default. Reconnecting the same account resumes its links. Unlink and disconnect reviews offer remote deletion where supported and canonical deletion when no other retained platform remains. Cantaro does not offer remote deletion for Spotify playlists.
 
+Two copies of the same YouTube video share a video ID. Each has its own playlist item ID. If the original copy becomes unavailable and someone adds a readable copy, Cantaro keeps the original playlist item ID and its link to the local entry. A verified receipt for that account and playlist can identify the video in the new copy. That receipt alone cannot transfer the original entry's membership or authorize a future export.
+
 Attach, create, and rename confirmations reject stale or expired previews. Refresh the preview and review the current state before confirming again. If link initialization needs review after a failed attempt, retry with a fresh preview and the original direction and initial contents.
 
 - `MusicPlaylistSync:Enabled=false` pauses the playlist scheduler and music sync job worker. It also rejects manual requests to run playlist sync.

@@ -84,6 +84,115 @@ public sealed partial class YouTubePlaylistWriterTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Coordinator_SyncsNewReadableCopyBesideAnOpaqueExportOnRepeatedReads(bool allowDuplicates)
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (tracks, client, provider, coordinator) = await SeedOpaqueMembershipAsync(db, "a");
+        var ct = CancellationToken.None;
+        var playlistId = await coordinator.ImportAsync(Account, "youtube", "owned", ct);
+        var playlist = await db.Playlists.SingleAsync(ct);
+        playlist.AllowDuplicateTracks = allowDuplicates;
+        var exportedEntry = new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = Account.UserId, PlaylistId = playlistId,
+            TrackId = tracks["b"], Position = 1
+        };
+        db.PlaylistEntries.Add(exportedEntry);
+        await db.SaveChangesAsync(ct);
+        await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+        var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
+        Assert.Equal("success", link.LastSyncStatus);
+        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var receipt = Assert.Single(baseline, item => item.ExternalId == "b");
+        Assert.Equal("item-1", receipt.RemoteItemId);
+        Assert.Equal(PlaylistDestinationBinding.From(link, exportedEntry), receipt.DestinationBinding);
+        Assert.Equal(["b"], client.InsertedVideoIds);
+        var exportIds = await ReadOpaqueExportIdsAsync(db);
+        Assert.Contains("b", exportIds);
+        Assert.Empty(await db.TrackObservations.Where(item => item.SourceType == "youtube").ToListAsync(ct));
+        Assert.Empty(await db.ProviderCatalogItems.Where(item => item.SourceType == "youtube").ToListAsync(ct));
+
+        provider.ReadBindingDb = db;
+        provider.UseExportReadGuard = true;
+        var acknowledged = await provider.ReadAsync(Account, "owned", ct);
+        Assert.NotNull(acknowledged.Tracks.Single(item => item.RemoteItemId == "item-1").ReadScope);
+
+        // The original slot retains its playlist-item ID but loses its video ID.
+        // Model the user's addition separately from the earlier Cantaro export.
+        client.SetVideoIdAt(1, null);
+        var newItemId = await client.InsertPlaylistItemAsync(Account, "owned", "b", 2, ct);
+        Assert.Equal("item-2", newItemId);
+        var writesBeforeSync = client.WriteCount;
+        var originalEntries = await ReadOpaqueEntryIdsAsync(db);
+        var raw = client.Snapshot("owned").Tracks;
+        var duplicateSlot = raw[^1] with { Position = raw.Count };
+        var ambiguous = await Assert.ThrowsAsync<PlatformApiException>(() => PlaylistDestinationReadBindings.BindReadAsync(
+            db, Account, "youtube", "owned", [.. raw, duplicateSlot], ct));
+        Assert.Equal("remote_changed", ambiguous.Code);
+        var copyBeforeSync = Assert.Single((await provider.ReadAsync(Account, "owned", ct)).Tracks,
+            item => item.RemoteItemId == newItemId);
+        Assert.NotNull(copyBeforeSync.ReadScope);
+        Assert.Null(copyBeforeSync.DestinationBinding);
+        Assert.Equal(exportedEntry.TrackId, copyBeforeSync.TrackId);
+        provider.ResolvedEntryIds.Clear();
+
+        var firstCopy = await SyncAsync();
+        var secondCopy = await SyncAsync();
+        Assert.Equal(firstCopy, secondCopy);
+
+        await client.DeletePlaylistItemAsync(Account, newItemId, ct);
+        var writesAfterRemoval = client.WriteCount;
+        await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+        await AssertOriginalAsync();
+        client.SetVideoIdAt(1, "b");
+        await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+        await AssertOriginalAsync();
+
+        async Task<PlaylistSyncItem> SyncAsync()
+        {
+            await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
+            var savedLink = await AssertPreservedAsync(writesBeforeSync, ["item-0", "item-1", newItemId]);
+            var entries = await ReadOpaqueEntryIdsAsync(db);
+            Assert.Equal(originalEntries, entries.Take(originalEntries.Count));
+            Assert.Equal(allowDuplicates ? [tracks["a"], tracks["b"], tracks["b"]] : [tracks["a"], tracks["b"]],
+                await ReadOpaqueMembershipAsync(db));
+            var copy = Assert.Single(PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items,
+                item => item.RemoteItemId == newItemId);
+            Assert.Equal(exportedEntry.TrackId, copy.TrackId);
+            Assert.Equal(allowDuplicates ? entries[2] : (Guid?)null, copy.DestinationBinding?.EntryId);
+            if (allowDuplicates)
+                Assert.DoesNotContain(entries[2], PlaylistMatchingProgress.Read(savedLink.MatchingProgressJson).Keys);
+            return copy;
+        }
+
+        async Task AssertOriginalAsync()
+        {
+            var savedLink = await AssertPreservedAsync(writesAfterRemoval, ["item-0", "item-1"]);
+            Assert.DoesNotContain(PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items, item => item.RemoteItemId == newItemId);
+            Assert.Equal(originalEntries, await ReadOpaqueEntryIdsAsync(db));
+        }
+
+        async Task<ServicePlaylistMapping> AssertPreservedAsync(int writeCount, string[] itemIds)
+        {
+            var savedLink = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
+            Assert.True(savedLink.LastSyncStatus == "success", savedLink.LastError ?? savedLink.LastSyncStatus);
+            Assert.Null(savedLink.PendingWriteJson);
+            var savedReceipt = Assert.Single(PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items,
+                item => item.RemoteItemId == receipt.RemoteItemId);
+            Assert.Equal(receipt, savedReceipt);
+            Assert.Equal(exportIds, await ReadOpaqueExportIdsAsync(db));
+            Assert.Equal(writeCount, client.WriteCount);
+            Assert.Equal(itemIds, client.ItemIds);
+            Assert.Empty(provider.ResolvedEntryIds);
+            Assert.Empty(await db.TrackObservations.Where(item => item.SourceType == "youtube").ToListAsync(ct));
+            Assert.Empty(await db.ProviderCatalogItems.Where(item => item.SourceType == "youtube").ToListAsync(ct));
+            return savedLink;
+        }
+    }
+
     [Fact]
     public async Task Coordinator_KeepsExactOpaqueDuplicateAfterUnchangedSpotifyMerge()
     {

@@ -117,16 +117,24 @@ public sealed partial class YouTubePlaylistWriterTests
         public string PlatformId => "youtube";
         public Func<PlaylistRemoteTrack, PlaylistRemoteTrack>? ChangeReadItem { get; set; }
         public ApplicationDbContext? ReadBindingDb { get; set; }
+        public bool UseExportReadGuard { get; set; }
         public List<Guid> ResolvedEntryIds { get; } = [];
 
         public async Task<PlaylistRemoteSnapshot> ReadAsync(
             PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
         {
             var snapshot = client.Snapshot(playlistId);
-            var raw = ReadBindingDb is { } db
-                ? await PlaylistDestinationReadBindings.BindReadAsync(db, account, PlatformId, playlistId,
-                    snapshot.Tracks, cancellationToken)
-                : snapshot.Tracks;
+            var raw = snapshot.Tracks;
+            if (ReadBindingDb is { } db)
+            {
+                raw = await PlaylistDestinationReadBindings.BindReadAsync(db, account, PlatformId, playlistId,
+                    raw, cancellationToken, UseExportReadGuard ? new HashSet<int>() : null);
+                if (UseExportReadGuard)
+                {
+                    var readAccount = await PlaylistReadAccount.CaptureAsync(db, account, PlatformId, cancellationToken);
+                    await PlaylistExportAttemptStore.GuardReadAsync(db, readAccount, playlistId, raw, cancellationToken);
+                }
+            }
             return snapshot with
             {
                 Tracks = raw.Select(item => item.ReadScope is not null ? item : item with

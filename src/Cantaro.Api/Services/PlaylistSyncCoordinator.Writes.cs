@@ -186,6 +186,7 @@ public sealed partial class PlaylistSyncCoordinator
         var searched = 0;
         var remainingEntries = entriesById.Keys.ToHashSet();
         var retainedAcknowledgements = new HashSet<Guid>();
+        var retainedScopedYouTube = new Dictionary<Guid, PlaylistSyncItem>();
         var deferredEntries = new HashSet<Guid>();
         var excludedEntries = new HashSet<Guid>();
         var retainedExcluded = new Dictionary<Guid, PlaylistSyncItem>();
@@ -208,7 +209,10 @@ public sealed partial class PlaylistSyncCoordinator
                     {
                         // A confirmed unavailable entry already has its own slot.
                         // Leave readable siblings for their separate entries.
-                        var readable = exactUnavailableEntries.Contains(entry.Id) ? null : TakeOccurrence();
+                        var readable = exactUnavailableEntries.Contains(entry.Id)
+                            ? (playlist.AllowDuplicateTracks ? null : TakeOccurrence(scopedYouTubeOnly: true))
+                            : TakeOccurrence();
+                        if (IsScopedYouTube(readable)) retainedScopedYouTube.Add(entry.Id, readable!);
                         if (readable is not null) retainedExcluded.Add(entry.Id, readable);
                         deferredEntries.Add(entry.Id);
                         resolutions[entry.Id] = readable?.ExternalId;
@@ -227,7 +231,9 @@ public sealed partial class PlaylistSyncCoordinator
                         manualChoice = false;
                     }
                     var occurrence = TakeOccurrence(manualChoice, confirmedId);
-                    if (occurrence?.ExternalId is { } readableId && unavailable.Contains(readableId))
+                    var scopedYouTube = IsScopedYouTube(occurrence);
+                    if (scopedYouTube) retainedScopedYouTube.Add(entry.Id, occurrence!);
+                    if (!scopedYouTube && occurrence?.ExternalId is { } readableId && unavailable.Contains(readableId))
                     {
                         retainedExcluded.Add(entry.Id, occurrence);
                         deferredEntries.Add(entry.Id);
@@ -249,8 +255,10 @@ public sealed partial class PlaylistSyncCoordinator
                         continue;
                     }
                     // A revalidated manual choice needs durable provenance even when the occurrence is already present.
-                    acknowledgedOnly = occurrence?.DestinationBinding is not null && !manualChoice;
-                    if (acknowledgedOnly) retainedAcknowledgements.Add(entry.Id);
+                    acknowledgedOnly = !manualChoice && occurrence is not null
+                        && (occurrence.DestinationBinding is not null || occurrence.ReadScope is not null);
+                    if (acknowledgedOnly && (occurrence?.DestinationBinding is not null || scopedYouTube))
+                        retainedAcknowledgements.Add(entry.Id);
                     if (manualChoice) id = confirmedId;
                     else if (occurrence is not null) id = occurrence.ExternalId;
                     else if (attachedId is not null && CanSelect(entry, attachedId)
@@ -278,10 +286,11 @@ public sealed partial class PlaylistSyncCoordinator
                         id = await ResolveDestinationAsync(entry);
                     }
 
-                    PlaylistSyncItem? TakeOccurrence(bool requireId = false, string? requiredId = null)
+                    PlaylistSyncItem? TakeOccurrence(bool requireId = false, string? requiredId = null, bool scopedYouTubeOnly = false)
                     {
                         var candidates = available[identity].Where(item => !consumed.Contains(item.Index)
-                            && (!requireId || item.Item.ExternalId == requiredId));
+                            && (!requireId || item.Item.ExternalId == requiredId)
+                            && (!scopedYouTubeOnly || IsScopedYouTube(item.Item)));
                         bool CanConsume(PlaylistSyncItem item) => item.DestinationBinding is not { } binding
                             || binding.EntryId == entry.Id || !remainingEntries.Contains(binding.EntryId);
                         var match = candidates.FirstOrDefault(item => item.Item.DestinationBinding?.EntryId == entry.Id);
@@ -293,7 +302,7 @@ public sealed partial class PlaylistSyncCoordinator
                     }
                 }
                 catch (PlatformApiException ex) when (ex.Code is "no_match" or "ambiguous_match") { id = null; }
-                if (id is not null && unavailable.Contains(id))
+                if (id is not null && unavailable.Contains(id) && !retainedScopedYouTube.ContainsKey(entry.Id))
                 {
                     deferredEntries.Add(entry.Id);
                     resolutions[entry.Id] = null;
@@ -412,6 +421,9 @@ public sealed partial class PlaylistSyncCoordinator
             }
             var item = PlaylistSyncItem.From(entry) with { ExternalId = id, Service = link.Service,
                 DestinationBinding = PlaylistDestinationBinding.From(link, entry) };
+            if (retainedScopedYouTube.TryGetValue(entry.Id, out var occurrence))
+                item = occurrence.TrackId == item.TrackId && occurrence.ObservationId == item.ObservationId
+                    ? item with { RemoteItemId = occurrence.RemoteItemId } : occurrence;
             desiredMembers.Add(item);
         }
 
@@ -473,6 +485,7 @@ public sealed partial class PlaylistSyncCoordinator
         // Search and metadata resolution can take time. Refuse to overwrite an edit made since the read phase.
         var fresh = await provider.ReadAsync(read.Account, link.ServicePlaylistId, ct);
         RequireComplete(fresh);
+        VerifyScopedYouTube(fresh);
         if (!fresh.Tracks.Select(item => (item.ExternalId, item.IsAvailable)).SequenceEqual(read.Snapshot.Tracks.Select(item => (item.ExternalId, item.IsAvailable)))
             || fresh.Name != read.Snapshot.Name)
             throw new PlatformApiException("remote_changed", "The platform playlist changed during sync. Cantaro will read it again before writing.", 409);
@@ -671,7 +684,7 @@ public sealed partial class PlaylistSyncCoordinator
         if (link.PendingName is null) link.BaselineName = verified.Name;
         var verifiedItems = await BindDestinationChoicesAsync(link, read.Account,
             await ReadKnownTracksAsync(verified, link.Service, ct), ct,
-            acknowledged: desiredMembers,
+            acknowledged: retainedScopedYouTube.Count == 0 ? desiredMembers : desiredMembers.Concat(read.Deferred).ToList(),
             spotifyAliasRead: playlist.AllowDuplicateTracks && link.Service == "spotify" ? verified : null,
             youtubeRead: verified);
         var acknowledged = DeferUnavailableMembership(link, verified, read.Acknowledged, verifiedItems).Acknowledged;
@@ -691,10 +704,26 @@ public sealed partial class PlaylistSyncCoordinator
         void VerifyTracks(PlaylistRemoteSnapshot snapshot)
         {
             RequireComplete(snapshot);
+            VerifyScopedYouTube(snapshot);
             if (!writableIds.SequenceEqual(ReadableTrackIds(snapshot))
                 || !unavailableIds.SequenceEqual(UnavailableTrackIds(snapshot)))
                 throw new PlatformApiException("playlist_verification_failed",
                     "The platform did not retain the requested tracks. Cantaro will retry from fresh state.", 502);
+        }
+
+        static bool IsScopedYouTube(PlaylistSyncItem? item) => item is { Service: "youtube", DestinationBinding: null, ReadScope: not null }
+            && IsStableYouTubeItemId(item.RemoteItemId);
+
+        void VerifyScopedYouTube(PlaylistRemoteSnapshot snapshot)
+        {
+            if (retainedScopedYouTube.Count == 0) return;
+            var slots = snapshot.Tracks.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+            foreach (var item in retainedScopedYouTube.Values)
+                if (snapshot.Id != link.ServicePlaylistId
+                    || slots[item.RemoteItemId].Take(2).ToArray() is not [var slot] || !slot.IsAvailable
+                    || slot.ExternalId != item.ExternalId || slot.TrackId != item.TrackId
+                    || slot.ObservationId != item.ObservationId || slot.ReadScope != item.ReadScope)
+                    throw PlaylistWritePreflight.RemoteChanged();
         }
 
         Task LoadReuseEvidenceAsync(IEnumerable<PlaylistEntry> batch)
