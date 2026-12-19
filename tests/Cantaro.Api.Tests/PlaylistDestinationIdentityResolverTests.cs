@@ -214,6 +214,8 @@ public sealed class PlaylistDestinationIdentityResolverTests
     [InlineData("expired")]
     [InlineData("withdrawn")]
     [InlineData("conflicted")]
+    [InlineData("selected-conflict")]
+    [InlineData("selected-elsewhere")]
     public async Task ResolveAsync_SearchesWhenPublicAssociationIsNotUsable(string invalidation)
     {
         await using var db = CreateDb();
@@ -234,12 +236,19 @@ public sealed class PlaylistDestinationIdentityResolverTests
             VisibilityState = invalidation == "withdrawn" ? CatalogVisibility.Withdrawn : CatalogVisibility.Public,
             Revision = 1
         };
-        var mapping = CatalogFixture.Associate(catalogItem, entry.TrackId!.Value, invalidation == "conflicted"
-                ? RecordingAssociationState.Conflicted : RecordingAssociationState.Verified, catalogItem.Revision);
+        var assignment = entry.TrackId!.Value;
+        if (invalidation == "selected-elsewhere")
+        {
+            assignment = Guid.NewGuid();
+            db.Tracks.Add(new Track { Id = assignment });
+        }
+        var mapping = CatalogFixture.Associate(catalogItem, assignment, invalidation is "conflicted" or "selected-conflict"
+            ? RecordingAssociationState.Conflicted : RecordingAssociationState.Verified, catalogItem.Revision);
         db.AddRange(catalogItem, mapping);
         await db.SaveChangesAsync();
         var searches = 0;
 
+        var selectsRestrictedId = invalidation is "selected-conflict" or "selected-elsewhere";
         var result = await PlaylistDestinationIdentityResolver.ResolveAsync(db, new TrackMatchingOptions(),
             (_, _, _) => throw new InvalidOperationException("Known track should not be recreated."),
             (_, _, _) => throw new InvalidOperationException("The entry is already attached."),
@@ -247,16 +256,19 @@ public sealed class PlaylistDestinationIdentityResolverTests
             (_, _) =>
             {
                 searches++;
-                return Task.FromResult<IReadOnlyList<TrackMatchSearchCandidate>>([Candidate("fresh-search-id", "spotify")]);
+                return Task.FromResult<IReadOnlyList<TrackMatchSearchCandidate>>(
+                    [Candidate(selectsRestrictedId ? catalogItem.ExternalId : "fresh-search-id", "spotify")]);
             }, CancellationToken.None);
 
-        Assert.Equal("fresh-search-id", result);
+        Assert.Equal(selectsRestrictedId ? null : "fresh-search-id", result);
         Assert.Equal(1, searches);
         Assert.Equal("stale-spotify-recording", (await db.ProviderCatalogItems.SingleAsync()).ExternalId);
     }
 
-    [Fact]
-    public async Task ResolveAsync_DoesNotExportMappingClaimedByAnotherTrackDuringMaterialization()
+    [Theory]
+    [InlineData(RecordingAssociationState.Verified)]
+    [InlineData(RecordingAssociationState.Conflicted)]
+    public async Task ResolveAsync_DoesNotExportMappingRestrictedDuringMaterialization(RecordingAssociationState state)
     {
         await using var db = CreateDb();
         var entry = await SeedUnresolvedAsync(db);
@@ -273,7 +285,7 @@ public sealed class PlaylistDestinationIdentityResolverTests
                     VerificationMethod = CatalogVerificationMethods.SpotifyApplication,
                     VisibilityState = CatalogVisibility.Public, Revision = 1, VerifiedAt = now.AddMinutes(-1),
                     RevalidateAfter = now.AddDays(1) };
-                db.ProviderCatalogItems.Add(CatalogFixture.Associate(catalog, otherTrackId, RecordingAssociationState.Verified, catalog.Revision));
+                db.ProviderCatalogItems.Add(CatalogFixture.Associate(catalog, otherTrackId, state, catalog.Revision));
                 await db.SaveChangesAsync(ct);
                 return resolvedTrackId;
             },
@@ -501,6 +513,77 @@ public sealed class PlaylistDestinationIdentityResolverTests
 
         Assert.Equal("correct-recording", id);
         Assert.Equal(sourceMetadata, (await db.TrackObservations.AsNoTracking().SingleAsync()).PrivateInputJson);
+    }
+
+    [Theory]
+    [InlineData("verified", "correct-recording")]
+    [InlineData("expired", null)]
+    [InlineData("ambiguous", null)]
+    [InlineData("disagrees-with-owned", null)]
+    [InlineData("different-version", null)]
+    [InlineData("different-artist", null)]
+    [InlineData("withdrawn-during-search", null)]
+    public async Task ResolveAsync_BorrowsOnlyUnambiguousCurrentCanonicalIsrc(string evidenceState, string? expected)
+    {
+        await using var db = CreateDb();
+        var entry = await SeedCanonicalAsync(db);
+        const string isrc = "USABC2400002";
+        const string differentIsrc = "USABC2400001";
+        var source = entry.TrackObservation!;
+        source.PrivateInputJson = JsonSerializer.Serialize(new TrackObservationMetadata
+        {
+            OriginalTitle = "Artist - Song",
+            Isrc = evidenceState == "disagrees-with-owned" ? differentIsrc : null
+        });
+        var originalInput = source.PrivateInputJson;
+        var now = DateTimeOffset.UtcNow;
+        ProviderCatalogItem AddCanonicalEvidence(string externalId, string code, DateTimeOffset expiry)
+        {
+            var item = new ProviderCatalogItem
+            {
+                Id = Guid.NewGuid(), SourceType = "musicbrainz", ExternalId = externalId,
+                FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts
+                    { Title = "Catalog title", Artist = "Catalog artist", Isrc = code }),
+                VerificationMethod = CatalogVerificationMethods.MusicBrainz, VisibilityState = CatalogVisibility.Public,
+                VerifiedAt = now.AddHours(-2), RevalidateAfter = expiry, Revision = 1
+            };
+            db.ProviderCatalogItems.Add(CatalogFixture.Associate(item, entry.TrackId,
+                RecordingAssociationState.Verified, item.Revision));
+            return item;
+        }
+        var catalog = AddCanonicalEvidence("recording", "us-abc-24-00002",
+            evidenceState == "expired" ? now.AddMinutes(-1) : now.AddHours(1));
+        if (evidenceState == "ambiguous") AddCanonicalEvidence("other-recording", differentIsrc, now.AddHours(1));
+        await db.SaveChangesAsync();
+
+        var searches = 0;
+        var result = await ResolveCanonicalAsync(db, entry, "spotify", async (evidence, ct) =>
+        {
+            searches++;
+            Assert.Equal(evidenceState == "expired" ? null : isrc, evidence.Metadata.Isrc);
+            Assert.Equal("Song", evidence.Title);
+            Assert.Equal("Artist", evidence.Artist);
+            Assert.Equal("Artist - Song", evidence.Metadata.OriginalTitle);
+            Assert.Equal(180, evidence.DurationSeconds);
+            if (evidenceState == "withdrawn-during-search")
+            {
+                catalog.VisibilityState = CatalogVisibility.Withdrawn;
+                await db.SaveChangesAsync(ct);
+            }
+            if (evidenceState == "different-version")
+                return [Candidate("different-version", "spotify", isrc, "Song (Live)")];
+            if (evidenceState == "different-artist")
+                return [new TrackMatchSearchCandidate
+                {
+                    CandidateSource = "spotify", ExternalId = "different-artist", Title = "Song", Isrc = isrc,
+                    Artist = "Other artist", ArtistCredits = ["Other artist"], DurationSeconds = 180
+                }];
+            return [Candidate("other-recording", "spotify", differentIsrc), Candidate("correct-recording", "spotify", isrc)];
+        });
+
+        Assert.Equal(expected, result);
+        Assert.Equal(evidenceState is "ambiguous" or "disagrees-with-owned" ? 0 : 1, searches);
+        Assert.Equal(originalInput, (await db.TrackObservations.AsNoTracking().SingleAsync()).PrivateInputJson);
     }
 
     [Theory]

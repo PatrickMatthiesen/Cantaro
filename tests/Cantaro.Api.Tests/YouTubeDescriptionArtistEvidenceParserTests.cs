@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Cantaro.Api.Configuration;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Xunit;
@@ -34,6 +35,53 @@ public class YouTubeDescriptionArtistEvidenceParserTests
 
         var credit = Assert.Single(evidence.Credits);
         Assert.Equal("LXNGVX, Warriyo", credit.Artist);
+    }
+
+    [Theory]
+    [InlineData("Artist - Song")]
+    [InlineData("Artist - I")]
+    [InlineData("Audien feat. Ruby Prophet - Circles")]
+    public void Extract_TreatsExactTitleEchoAsRedundant(string title)
+    {
+        var evidence = YouTubeDescriptionArtistEvidenceParser.Extract(title, title);
+
+        Assert.Empty(evidence.Credits);
+        Assert.False(evidence.HasConflictingAttributions);
+    }
+
+    [Theory]
+    [InlineData("Artist - Song (Official Audio)")]
+    [InlineData("Artist - Song (Live)")]
+    [InlineData("Artist - Song (Slowed)")]
+    [InlineData("Song - Artist")]
+    public void Extract_DoesNotInferAnOrientationWhenBothDashHalvesMatch(string description)
+    {
+        var evidence = YouTubeDescriptionArtistEvidenceParser.Extract("Artist - Song", description);
+
+        Assert.Empty(evidence.Credits);
+        Assert.False(evidence.HasConflictingAttributions);
+    }
+
+    [Fact]
+    public void Extract_OmitsInlineCreditsWhenDashAndByAttributionsDisagree()
+    {
+        var evidence = YouTubeDescriptionArtistEvidenceParser.Extract("Song", "Song by Some Performer - Song");
+
+        Assert.Empty(evidence.Credits);
+        Assert.False(evidence.HasConflictingAttributions);
+    }
+
+    [Fact]
+    public void Extract_KeepsReverseAttributionWhenOnlyTheFirstHalfMatchesTheTitle()
+    {
+        var evidence = YouTubeDescriptionArtistEvidenceParser.Extract(
+            "Everything Goes On (Official Music Video) | Star Guardian 2022",
+            "Everything Goes On - Porter Robinson");
+
+        var credit = Assert.Single(evidence.Credits);
+        Assert.Equal("Everything Goes On", credit.Title);
+        Assert.Equal("Porter Robinson", credit.Artist);
+        Assert.False(evidence.HasConflictingAttributions);
     }
 
     [Fact]
@@ -122,6 +170,62 @@ public class YouTubeDescriptionArtistEvidenceParserTests
         Assert.Empty(evidence.Credits);
     }
 
+    [Theory]
+    [InlineData("Cash Cash & ROZES - Up So High (Lyrics)", "Up So High", "⏬ Download Cash Cash & ROZES - Up So High")]
+    [InlineData("Cash Cash & ROZES - Up So High (Lyrics)", "Up So High", "👩‍💻 Share Cash Cash & ROZES - Up So High")]
+    [InlineData("Cash Cash & ROZES - Up So High (Lyrics)", "Up So High", "👩‍💻 Share Cash Cash & ROZES - Up So High with your friends!")]
+    [InlineData("Cash Cash & ROZES - Up So High (Lyrics)", "Up So High", "🎤 Lyrics: Cash Cash & ROZES - Up So High")]
+    [InlineData("Vice Ft. Jon Bellion - Obsession [Official Audio]", "Obsession", "Vice - Obsession Ft Jon Bellion OUT NOW!")]
+    public void ParseSearchHypotheses_IgnoresPromotionalLinesForExplicitTitles(string title, string track, string description)
+    {
+        var observation = YouTubeObservation(title, track, "Uploader", description);
+        var hypotheses = TrackObservationParser.ParseSearchHypotheses(ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow)!);
+
+        Assert.NotEmpty(hypotheses);
+        Assert.DoesNotContain(hypotheses, hypothesis => hypothesis.IsDescriptionArtistEvidence || hypothesis.HasConflictingArtistEvidence);
+    }
+
+    [Theory]
+    [InlineData("Download Festival", "Up So High")]
+    [InlineData("Share", "Up So High")]
+    [InlineData("Other Artist", "Lights Out Now!")]
+    public void Extract_PreservesArtistsAndExactTitlesWithPromotionalWords(string artist, string title)
+    {
+        var evidence = YouTubeDescriptionArtistEvidenceParser.Extract(
+            $"Explicit Artist - {title} (Lyrics)",
+            $"{artist} - {title}");
+
+        var credit = Assert.Single(evidence.Credits);
+        Assert.Equal(artist, credit.Artist);
+        Assert.Equal(title, credit.Title);
+    }
+
+    [Fact]
+    public void Extract_PreservesFeaturedArtistCreditsWithoutAPromotionalEnding()
+    {
+        var evidence = YouTubeDescriptionArtistEvidenceParser.Extract(
+            "Vice Ft. Jon Bellion - Obsession [Official Audio]",
+            "Vice - Obsession Ft Jon Bellion");
+
+        var credit = Assert.Single(evidence.Credits);
+        Assert.Equal("Vice", credit.Artist);
+        Assert.Equal("Obsession Ft Jon Bellion", credit.Title);
+    }
+
+    [Fact]
+    public void ParseSearchHypotheses_PromotionalLinesDoNotHideAContradictoryPerformerCredit()
+    {
+        const string title = "Cash Cash & ROZES - Up So High (Lyrics)";
+        const string description = "⏬ Download Cash Cash & ROZES - Up So High\nOther Artist - Up So High";
+        var observation = YouTubeObservation(title, "Up So High", "Uploader", description);
+
+        var hypotheses = TrackObservationParser.ParseSearchHypotheses(ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow)!);
+
+        var credit = Assert.Single(hypotheses, hypothesis => hypothesis.IsDescriptionArtistEvidence);
+        Assert.Equal("Other Artist", credit.SearchArtist);
+        Assert.All(hypotheses, hypothesis => Assert.True(hypothesis.HasConflictingArtistEvidence));
+    }
+
     [Fact]
     public void Extract_FlagsDistinctArtistFamiliesAsConflictingEvidence()
     {
@@ -153,19 +257,44 @@ public class YouTubeDescriptionArtistEvidenceParserTests
         Assert.Contains(hypotheses, hypothesis => hypothesis.SearchArtist == "MrMoMMusic");
     }
 
-    [Fact]
-    public void ParseSearchHypotheses_FlagsDescriptionConflictWithArtistNamedInTitleOnAllHypotheses()
+    [Theory]
+    [InlineData("Other Artist - Mortals Funk Remix")]
+    [InlineData("Explicit Artist - Mortals Funk Remix\nOther Artist - Mortals Funk Remix")]
+    public void ParseSearchHypotheses_FlagsDescriptionConflictWithArtistNamedInTitleOnAllHypotheses(string description)
     {
         var observation = YouTubeObservation(
             "Explicit Artist - Mortals Funk Remix",
             "Mortals Funk Remix",
             "Uploader",
-            "Other Artist - Mortals Funk Remix");
+            description);
 
         var hypotheses = TrackObservationParser.ParseSearchHypotheses(ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow)!);
 
-        Assert.NotEmpty(hypotheses);
+        var credit = Assert.Single(hypotheses, hypothesis => hypothesis.IsDescriptionArtistEvidence);
+        Assert.Equal("Other Artist", credit.SearchArtist);
         Assert.All(hypotheses, hypothesis => Assert.True(hypothesis.HasConflictingArtistEvidence));
+    }
+
+    [Fact]
+    public void ParseSearchHypotheses_EchoPreservesFeaturedCreditsAndAutomaticMatchEligibility()
+    {
+        const string title = "Audien feat. Ruby Prophet - Circles";
+        var observation = YouTubeObservation(title, "Circles", "Uploader", title);
+        var input = ObservationInput.Read(observation, observation.OwnerUserId, DateTimeOffset.UtcNow)!;
+
+        var hypotheses = TrackObservationParser.ParseSearchHypotheses(input);
+        Assert.DoesNotContain(hypotheses, hypothesis => hypothesis.IsDescriptionArtistEvidence || hypothesis.HasConflictingArtistEvidence);
+        Assert.Equal(["audien", "ruby prophet"], hypotheses[0].ArtistCredits);
+
+        var candidate = new TrackMatchSearchCandidate
+        {
+            CandidateSource = "spotify",
+            ExternalId = "circles",
+            Title = "Circles",
+            Artist = "Audien feat. Ruby Prophet",
+            ArtistCredits = ["Audien", "Ruby Prophet"]
+        };
+        Assert.True(TrackMatchScorer.Score(input, candidate, new TrackMatchingOptions()).IsAutoMatchEligible);
     }
 
     [Fact]

@@ -7,7 +7,15 @@ namespace Cantaro.Api.Services;
 // Transient evidence that a provider read has already excluded our own export
 // from ingestion. It grants no entry membership or permission for another write.
 public sealed record PlaylistReadScope(int UserId, int ConnectedServiceAccountId,
-    string ExternalAccountId, string Service, string ServicePlaylistId, Guid? ObservationTrackId);
+    string ExternalAccountId, string Service, string ServicePlaylistId, Guid? ObservationTrackId)
+{
+    [JsonIgnore]
+    internal DeferredSpotifyOccurrence? DeferredSpotify { get; init; }
+}
+
+internal sealed record DeferredSpotifyOccurrence(PlaylistSyncItem Receipt, Guid? EntryObservationId,
+    Guid CatalogItemId, long CatalogRevision, long AssociationRevision,
+    DateTimeOffset VerifiedAt, DateTimeOffset RevalidateAfter);
 
 // A verified occurrence is membership evidence on this account/link, independent
 // of the mutable metadata used to authorize a new destination match.
@@ -24,6 +32,13 @@ public sealed record PlaylistSyncItem(Guid? TrackId, Guid? ObservationId, string
     PlaylistDestinationBinding? DestinationBinding = null,
     [property: JsonIgnore] PlaylistReadScope? ReadScope = null)
 {
+    [JsonIgnore]
+    internal Guid? LocalEntryId { get; init; }
+    [JsonIgnore]
+    internal bool PreserveLocalEntry { get; init; }
+    [JsonIgnore]
+    internal bool IsSpotifyAlias { get; init; }
+
     public string Identity => TrackId is { } track ? $"track:{track}" : ObservationId is { } observation
         ? $"observation:{observation}" : $"{Service}:{ExternalId}";
     public static PlaylistSyncItem From(PlaylistEntry entry) => new(
@@ -60,10 +75,27 @@ public static class PlaylistSyncMerge
         IReadOnlyList<PlaylistSyncItem> current, IReadOnlyList<PlaylistSyncItem>? baseline,
         IReadOnlyList<PlaylistSyncItem> remote, bool allowDuplicates,
         IReadOnlyList<PlaylistSyncItem>? acknowledged = null, bool orderConflict = false,
-        IReadOnlyList<PlaylistSyncItem>? positioned = null)
+        IReadOnlyList<PlaylistSyncItem>? positioned = null, bool deferOrder = false)
     {
-        var local = Tokens(Normalize(current, allowDuplicates));
-        var incoming = Tokens(Normalize(remote, allowDuplicates));
+        var receipts = EntryReceipts(allowDuplicates, acknowledged ?? remote);
+        if (receipts.Count == 0)
+            return MergeCore(current, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder);
+
+        var retained = RetainedEntries(receipts);
+        var local = ReserveEntries(current, retained);
+        return MergeCore(local, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder,
+            item => LocalIdentity(item, retained), item => ReceiptIdentity(item, receipts));
+    }
+
+    private static PlaylistMergeResult MergeCore(
+        IReadOnlyList<PlaylistSyncItem> current, IReadOnlyList<PlaylistSyncItem>? baseline,
+        IReadOnlyList<PlaylistSyncItem> remote, bool allowDuplicates,
+        IReadOnlyList<PlaylistSyncItem>? acknowledged, bool orderConflict,
+        IReadOnlyList<PlaylistSyncItem>? positioned, bool deferOrder,
+        Func<PlaylistSyncItem, string>? localIdentity = null, Func<PlaylistSyncItem, string>? receiptIdentity = null)
+    {
+        var local = Tokens(Normalize(current, allowDuplicates), localIdentity);
+        var incoming = Tokens(Normalize(remote, allowDuplicates), receiptIdentity);
         if (baseline is null)
         {
             // Preserve existing local order, but place new remote occurrences alongside
@@ -89,40 +121,127 @@ public static class PlaylistSyncMerge
             var readableItems = remote.ToHashSet(ReferenceEqualityComparer.Instance);
             var readableIdentities = remote.Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
             placement = Tokens(Normalize(positioned.Where(item => allowDuplicates
-                || readableItems.Contains(item) || !readableIdentities.Contains(item.Identity)), allowDuplicates));
+                || readableItems.Contains(item) || !readableIdentities.Contains(item.Identity)), allowDuplicates), receiptIdentity);
             incoming = placement.Where(item => readableItems.Contains(item.Item)).ToList();
         }
-        var previous = Tokens(Normalize(baseline, allowDuplicates));
+        var previous = Tokens(Normalize(baseline, allowDuplicates), receiptIdentity);
         var oldKeys = previous.Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
         var remoteKeys = incoming.Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
         var membership = acknowledged is null ? remoteKeys
-            : Tokens(Normalize(acknowledged, allowDuplicates)).Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
+            : Tokens(Normalize(acknowledged, allowDuplicates), receiptIdentity).Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
         var removed = oldKeys.Except(membership).ToHashSet(StringComparer.Ordinal);
         local.RemoveAll(item => removed.Contains(item.Key));
         var common = oldKeys.Intersect(remoteKeys).Intersect(local.Select(item => item.Key)).ToHashSet();
         var previousOrder = previous.Where(item => common.Contains(item.Key)).Select(item => item.Key).ToList();
         var remoteOrder = incoming.Where(item => common.Contains(item.Key)).Select(item => item.Key).ToList();
         var localOrder = local.Where(item => common.Contains(item.Key)).Select(item => item.Key).ToList();
-        var remoteReordered = !previousOrder.SequenceEqual(remoteOrder);
+        var remoteReordered = !deferOrder && !previousOrder.SequenceEqual(remoteOrder);
         var conflict = orderConflict
             || remoteReordered && !previousOrder.SequenceEqual(localOrder) && !remoteOrder.SequenceEqual(localOrder);
         if (remoteReordered && !conflict)
         {
             var ordered = incoming.Where(item => common.Contains(item.Key)).GetEnumerator();
+            var localByKey = local.ToDictionary(item => item.Key, item => item.Item);
             for (var index = 0; index < local.Count; index++)
-                if (common.Contains(local[index].Key) && ordered.MoveNext()) local[index] = ordered.Current;
+                if (common.Contains(local[index].Key) && ordered.MoveNext())
+                    local[index] = (ordered.Current.Key, localByKey[ordered.Current.Key]);
         }
 
+        InsertAdditions(local, placement, remoteKeys.Except(oldKeys).ToHashSet(StringComparer.Ordinal));
+        var observed = incoming.ToDictionary(item => item.Key, item => item.Item);
+        return new(local.Select(item => item.Item.PreserveLocalEntry ? item.Item
+            : observed.GetValueOrDefault(item.Key, item.Item)).ToList(), conflict);
+    }
+
+    internal static List<PlaylistSyncItem> PreserveAcknowledgedOrder(
+        IReadOnlyList<PlaylistSyncItem> previous, IReadOnlyList<PlaylistSyncItem> readable,
+        IReadOnlyList<PlaylistSyncItem> acknowledged, bool allowDuplicates)
+    {
+        // Use the same placement rules as the local merge so an imported addition
+        // does not look like a local reorder when all occurrences become readable.
+        var entries = EntryReceipts(allowDuplicates, acknowledged);
+        string Identity(PlaylistSyncItem item) => ReceiptIdentity(item, entries);
+        var ordered = MergeCore(previous, previous, readable, allowDuplicates, acknowledged, orderConflict: false,
+            positioned: acknowledged, deferOrder: true, localIdentity: Identity, receiptIdentity: Identity).Items;
+        if (!allowDuplicates)
+        {
+            var receipts = acknowledged.ToLookup(item => item.Identity, StringComparer.Ordinal);
+            return ordered.SelectMany(item => receipts[item.Identity]).ToList();
+        }
+
+        // The merge describes canonical order. Persist the exact occurrence
+        // receipts from the read, including distinct bindings for repeated IDs.
+        var incoming = Tokens(acknowledged, Identity);
+        var byKey = incoming.ToDictionary(item => item.Key, item => item.Item, StringComparer.Ordinal);
+        var retained = Tokens(ordered, Identity).Where(item => byKey.ContainsKey(item.Key))
+            .Select(item => (item.Key, Item: byKey[item.Key])).ToList();
+        InsertAdditions(retained, incoming, byKey.Keys.Except(retained.Select(item => item.Key)).ToHashSet(StringComparer.Ordinal));
+        return retained.Select(item => item.Item).ToList();
+    }
+
+    // Reserve entry keys only for receipts revalidated on this link. Other
+    // occurrences keep their canonical keys and their usual ordinal matching.
+    private static Dictionary<PlaylistSyncItem, Guid> EntryReceipts(bool allowDuplicates,
+        IReadOnlyList<PlaylistSyncItem> acknowledged)
+        => allowDuplicates
+            ? acknowledged.Where(item => item.IsSpotifyAlias || item.ReadScope?.DeferredSpotify is not null)
+                .Select(Receipt).ToDictionary(item => item, item => item.DestinationBinding!.EntryId) : [];
+
+    private static PlaylistSyncItem Receipt(PlaylistSyncItem item)
+        => item.ReadScope?.DeferredSpotify?.Receipt ?? (item.IsSpotifyAlias ? item with { IsSpotifyAlias = false } : item);
+
+    private static string ReceiptIdentity(PlaylistSyncItem item, Dictionary<PlaylistSyncItem, Guid> receipts)
+        => receipts.TryGetValue(Receipt(item), out var id) ? EntryIdentity(id) : item.Identity;
+
+    private static HashSet<(Guid EntryId, Guid? TrackId)> RetainedEntries(Dictionary<PlaylistSyncItem, Guid> receipts)
+        => receipts.Select(pair => (pair.Value, pair.Key.TrackId)).ToHashSet();
+
+    private static string LocalIdentity(PlaylistSyncItem item, HashSet<(Guid EntryId, Guid? TrackId)> retained)
+        => item.LocalEntryId is { } id && retained.Contains((id, item.TrackId)) ? EntryIdentity(id) : item.Identity;
+
+    private static List<PlaylistSyncItem> ReserveEntries(IReadOnlyList<PlaylistSyncItem> current,
+        HashSet<(Guid EntryId, Guid? TrackId)> retained)
+        => current.Select(item => item.LocalEntryId is { } id && retained.Contains((id, item.TrackId))
+            ? item with { PreserveLocalEntry = true } : item).ToList();
+
+    private static string EntryIdentity(Guid id) => $"entry:{id}";
+
+    internal static List<PlaylistSyncItem> UseRemoteOrder(List<PlaylistSyncItem> current, List<PlaylistSyncItem> incoming,
+        bool allowDuplicates)
+    {
+        var receipts = EntryReceipts(allowDuplicates, incoming);
+        var retained = RetainedEntries(receipts);
+        if (retained.Count > 0) current = ReserveEntries(current, retained);
+        string Identity(PlaylistSyncItem item) => LocalIdentity(item, retained);
+        var available = current.GroupBy(Identity).ToDictionary(group => group.Key, group => new Queue<PlaylistSyncItem>(group));
+        var ordered = new Queue<PlaylistSyncItem>();
+        foreach (var item in incoming)
+            if (available.TryGetValue(ReceiptIdentity(item, receipts), out var occurrences) && occurrences.TryDequeue(out var occurrence))
+                ordered.Enqueue(occurrence);
+        var counts = ordered.GroupBy(Identity).ToDictionary(group => group.Key, group => group.Count());
+        return current.Select(item =>
+        {
+            var identity = Identity(item);
+            if (counts.GetValueOrDefault(identity) == 0) return item;
+            counts[identity]--;
+            return ordered.Dequeue();
+        }).ToList();
+    }
+
+    private static void InsertAdditions(
+        List<(string Key, PlaylistSyncItem Item)> current, List<(string Key, PlaylistSyncItem Item)> placement,
+        HashSet<string> additionKeys)
+    {
+        if (additionKeys.Count == 0) return;
+        var present = current.Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
         for (var index = 0; index < placement.Count; index++)
         {
             var addition = placement[index];
-            if (!remoteKeys.Contains(addition.Key) || oldKeys.Contains(addition.Key) || local.Any(item => item.Key == addition.Key)) continue;
+            if (!additionKeys.Contains(addition.Key) || !present.Add(addition.Key)) continue;
             var predecessor = placement.Take(index).Reverse()
-                .Select(item => local.FindIndex(candidate => candidate.Key == item.Key)).FirstOrDefault(position => position >= 0, -1);
-            local.Insert(predecessor < 0 ? 0 : predecessor + 1, addition);
+                .Select(item => current.FindIndex(candidate => candidate.Key == item.Key)).FirstOrDefault(position => position >= 0, -1);
+            current.Insert(predecessor + 1, addition);
         }
-        var observed = incoming.ToDictionary(item => item.Key, item => item.Item);
-        return new(local.Select(item => observed.GetValueOrDefault(item.Key, item.Item)).ToList(), conflict);
     }
 
     internal static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred) DeferMissing(

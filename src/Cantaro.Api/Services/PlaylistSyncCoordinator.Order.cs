@@ -19,11 +19,14 @@ public sealed partial class PlaylistSyncCoordinator
             if (read.AmbiguousWrite)
                 throw new PlatformApiException("interrupted_playlist_write",
                     InterruptedWriteMessage, 409);
+            if (read.DeferSpotifyOrder)
+                throw new PlatformApiException("spotify_order_verification_pending",
+                    "Some Spotify tracks still need verification. Wait for verification to finish, then try again.", 409);
             var current = await ReadItemsAsync(playlistId, token);
             var merged = link.SyncMode == "from_cantaro" ? current
                 : PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
                     read.Acknowledged, orderConflict: true, positioned: read.Positioned).Items;
-            if (use == "platform") merged = UseRemoteOrder(merged, read.Items);
+            if (use == "platform") merged = PlaylistSyncMerge.UseRemoteOrder(merged, read.Items, playlist.AllowDuplicateTracks);
             await PersistAtomicallyAsync(async () =>
             {
                 await SaveItemsAsync(playlist, merged, token, confirmedEntries);
@@ -37,20 +40,4 @@ public sealed partial class PlaylistSyncCoordinator
                 await db.SaveChangesAsync(token);
             }, token);
         }, ct);
-
-    private static List<PlaylistSyncItem> UseRemoteOrder(List<PlaylistSyncItem> current, List<PlaylistSyncItem> incoming)
-    {
-        var available = current.GroupBy(item => item.Identity).ToDictionary(group => group.Key, group => new Queue<PlaylistSyncItem>(group));
-        var ordered = new Queue<PlaylistSyncItem>();
-        foreach (var item in incoming)
-            if (available.TryGetValue(item.Identity, out var occurrences) && occurrences.TryDequeue(out var occurrence))
-                ordered.Enqueue(occurrence);
-        var counts = ordered.GroupBy(item => item.Identity).ToDictionary(group => group.Key, group => group.Count());
-        return current.Select(item =>
-        {
-            if (counts.GetValueOrDefault(item.Identity) == 0) return item;
-            counts[item.Identity]--;
-            return ordered.Dequeue();
-        }).ToList();
-    }
 }

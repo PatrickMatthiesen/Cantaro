@@ -29,6 +29,7 @@ public sealed record SpotifyTrackSnapshot(
     public IReadOnlyList<ArtistCreditMetadata> ArtistIdentities { get; init; } = [];
     public Guid? ProviderCatalogItemId { get; init; }
     public long? ProviderCatalogRevision { get; init; }
+    internal DateTimeOffset? AlbumReleaseDate { get; init; }
 }
 
 public sealed class SpotifyTokenResponse
@@ -207,6 +208,10 @@ internal sealed class SpotifyAlbumResponse
 {
     [JsonPropertyName("name")]
     public string? Name { get; init; }
+    [JsonPropertyName("release_date")]
+    public string? ReleaseDate { get; init; }
+    [JsonPropertyName("release_date_precision")]
+    public string? ReleaseDatePrecision { get; init; }
 
     [JsonPropertyName("images")]
     public List<SpotifyImageResponse> Images { get; init; } = [];

@@ -4,7 +4,15 @@ public static class TrackObservationDisplayFormatter
 {
     private static readonly string[] ArtistTitleSeparators = [" - ", " \u2013 ", " \u2014 "];
 
-    public static string GetQueueTitle(ObservationInput observation, TrackObservationMetadata? metadata)
+    public static string GetQueueTitle(ObservationInput observation, TrackObservationMetadata? metadata) =>
+        TrackObservationParser.ParseExplicitYouTubeAttribution(observation, metadata)?.DisplayTitle
+        ?? GetStoredQueueTitle(observation, metadata);
+
+    public static string? GetQueueArtist(ObservationInput observation, TrackObservationMetadata? metadata) =>
+        TrackObservationParser.ParseExplicitYouTubeAttribution(observation, metadata)?.DisplayArtist
+        ?? GetStoredQueueArtist(observation, metadata);
+
+    internal static string GetStoredQueueTitle(ObservationInput observation, TrackObservationMetadata? metadata)
     {
         var preferredTitle = metadata?.OriginalTitle;
         if (string.IsNullOrWhiteSpace(preferredTitle))
@@ -46,7 +54,7 @@ public static class TrackObservationDisplayFormatter
         return TrackMetadataParser.StripTrailingSoundtrackContext(trimmedTitle);
     }
 
-    public static string? GetQueueArtist(ObservationInput observation, TrackObservationMetadata? metadata)
+    internal static string? GetStoredQueueArtist(ObservationInput observation, TrackObservationMetadata? metadata)
     {
         return !string.IsNullOrWhiteSpace(metadata?.SearchArtist)
             ? metadata.SearchArtist

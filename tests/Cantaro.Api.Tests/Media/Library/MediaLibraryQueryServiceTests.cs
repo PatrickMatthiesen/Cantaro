@@ -1,8 +1,10 @@
+using System.Data.Common;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -124,6 +126,68 @@ public class MediaLibraryQueryServiceTests
         Assert.Equal(alpha.Id, item.MediaTitleId);
         Assert.Equal(2, item.ProgressEpisodes);
         Assert.Equal("Alpha", item.CanonicalTitle);
+    }
+
+    [PostgresTheory]
+    [InlineData("status")]
+    [InlineData("progress")]
+    public async Task GetLibraryAsync_OrdersAscendingTiesByEntryIdAcrossPages(string sortBy)
+    {
+        var commands = new PaginatedQueryRecorder();
+        await using var schema = await PostgresTestSchema.CreateAsync(interceptor: commands);
+        var db = schema.Db;
+        var user = TestUserFactory.Create(320, "library-pagination@example.test");
+        var updatedAt = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var fixtures = new[]
+        {
+            (Id: new Guid("00000000-0000-0000-0000-000000000003"), UpdatedAt: updatedAt, Name: "Second"),
+            (Id: new Guid("00000000-0000-0000-0000-000000000002"), UpdatedAt: updatedAt, Name: "First"),
+            (Id: new Guid("00000000-0000-0000-0000-000000000001"), UpdatedAt: updatedAt.AddDays(-1), Name: "Third")
+        };
+
+        db.Add(user);
+        foreach (var (id, updated, name) in fixtures)
+        {
+            var title = MakeTitle(name);
+            var link = MakeLink(title, "anilist", name);
+            var entry = MakeEntry(user.Id, title, progress: 5);
+            entry.Id = id;
+            entry.UpdatedAt = updated;
+            entry.ProviderBindings.Add(new MediaLibraryProviderBinding
+            {
+                Id = Guid.NewGuid(),
+                MediaProviderLinkId = link.Id,
+                ProviderAccountId = "pagination-viewer",
+                CreatedAt = updated,
+                UpdatedAt = updated,
+                ProviderListMemberships = [new() { Name = name }]
+            });
+            db.AddRange(title, link, entry);
+        }
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var service = new MediaLibraryQueryService(db);
+        var expectedOrder = new[] { fixtures[1], fixtures[0], fixtures[2] };
+        for (var index = 0; index < expectedOrder.Length; index++)
+        {
+            commands.PaginatedQueries.Clear();
+            var page = await service.GetLibraryAsync(user.Id, new()
+            {
+                SortBy = sortBy,
+                SortDir = "asc",
+                Page = index + 1,
+                PageSize = 1
+            }, CancellationToken.None);
+
+            Assert.Equal(expectedOrder.Length, page.TotalPages);
+            var item = Assert.Single(page.Items);
+            Assert.Equal(expectedOrder[index].Id, item.Id);
+            Assert.Equal(expectedOrder[index].Name, Assert.Single(item.ProviderListNames));
+            Assert.True(commands.PaginatedQueries.Count > 1);
+            Assert.All(commands.PaginatedQueries, sql =>
+                Assert.Matches("""ORDER BY [^\r\n]+\."UpdatedAt" DESC, \w+\."Id"\s+LIMIT\b""", sql));
+        }
     }
 
     [PostgresFact]
@@ -336,6 +400,26 @@ public class MediaLibraryQueryServiceTests
         Assert.Equal(2, emptyPage.TotalCount);
         Assert.Empty(emptyPage.Items);
         Assert.Empty(db.ChangeTracker.Entries());
+    }
+
+    private sealed class PaginatedQueryRecorder : DbCommandInterceptor
+    {
+        public List<string> PaginatedQueries { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("LIMIT ", StringComparison.Ordinal)
+                && command.CommandText.Contains("\"MediaLibraryEntries\"", StringComparison.Ordinal))
+            {
+                PaginatedQueries.Add(command.CommandText);
+            }
+
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 
     private static async Task<(ApplicationDbContext Db, SqliteConnection Connection)> CreateDbAsync()

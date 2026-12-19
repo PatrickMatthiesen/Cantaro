@@ -90,10 +90,14 @@ public sealed class SpotifyApiClient
     }
 
     public Task<SpotifyTokenResponse> GetClientCredentialsTokenAsync(CancellationToken cancellationToken)
+        => GetClientCredentialsTokenAsync(cancellationToken, retryRateLimit: true);
+
+    internal Task<SpotifyTokenResponse> GetClientCredentialsTokenAsync(CancellationToken cancellationToken,
+        bool retryRateLimit)
     {
         return SendTokenRequestAsync(
             new Dictionary<string, string> { ["grant_type"] = "client_credentials" },
-            cancellationToken);
+            cancellationToken, retryRateLimit);
     }
 
     public Task<SpotifyProfileResponse> GetProfileAsync(string accessToken, CancellationToken cancellationToken)
@@ -403,6 +407,8 @@ public sealed class SpotifyApiClient
             item.Album?.ExternalUrls?.Spotify, item.ExternalIds?.Isrc,
             Math.Max(0, item.DurationMs / 1000), addedAt, position)
         {
+            AlbumReleaseDate = item.Album is { ReleaseDatePrecision: "day" or null } album
+                ? ProviderCatalogFreshness.ParseReleaseDate(album.ReleaseDate) : null,
             ArtistIdentities = item.Artists.Where(a => !string.IsNullOrWhiteSpace(a.Name))
                 .Select(a => new ArtistCreditMetadata
                 {
@@ -517,7 +523,7 @@ public sealed class SpotifyApiClient
 
     private async Task<SpotifyTokenResponse> SendTokenRequestAsync(
         IReadOnlyDictionary<string, string> values,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool retryRateLimit = true)
     {
         if (string.IsNullOrWhiteSpace(_options.ClientId) || string.IsNullOrWhiteSpace(_options.ClientSecret))
         {
@@ -535,7 +541,7 @@ public sealed class SpotifyApiClient
             request.Content = new FormUrlEncodedContent(values);
 
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < MaxRateLimitRetries)
+            if (response.StatusCode == HttpStatusCode.TooManyRequests && retryRateLimit && attempt < MaxRateLimitRetries)
             {
                 await _retryDelay.DelayAsync(GetRetryAfter(response, attempt), cancellationToken);
                 continue;

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Cantaro.Api.Services;
@@ -32,13 +33,31 @@ public static partial class TrackMetadataParser
     public static ParsedTrackMetadata Parse(
         string? rawTitle,
         string? rawArtist,
-        bool parseArtistFromTitle = true)
+        bool parseArtistFromTitle = true) =>
+        Parse(rawTitle, rawArtist, parseArtistFromTitle, rawArtist, out _);
+
+    internal static ParsedTrackMetadata Parse(
+        string? rawTitle,
+        string? rawArtist,
+        bool parseArtistFromTitle,
+        string? uploader,
+        out bool hasExplicitArtistFirstEvidence)
     {
-        var titleSemantics = ExtractTitleSemantics(rawTitle);
-        var embeddedContextTitle = StripEmbeddedWorkContext(rawTitle);
+        var title = rawTitle ?? string.Empty;
+        var hasYouTubeAttributionFormat = false;
+        if (parseArtistFromTitle)
+        {
+            var normalizedTitle = NormalizeYouTubeArtistTitle(title, uploader);
+            hasYouTubeAttributionFormat = !string.Equals(title, normalizedTitle, StringComparison.Ordinal);
+            title = normalizedTitle;
+        }
+
+        string? titleWithoutAttribution = null;
+        title = StripTrailingYouTubePromotion(title);
+        var embeddedContextTitle = StripEmbeddedWorkContext(title);
         var cleanedTitle = StripTrailingSoundtrackContext(
-            StripTrailingContextSegments(CleanupTitle(embeddedContextTitle ?? rawTitle)));
-        cleanedTitle = StripTrailingDashVersionContext(cleanedTitle, rawArtist);
+            StripTrailingContextSegments(CleanupTitle(embeddedContextTitle ?? title)));
+        cleanedTitle = StripTrailingDashVersionContext(cleanedTitle, rawArtist, parseArtistFromTitle, out var trailingRemixMarker);
         var isTopicChannel = IsTopicChannel(rawArtist);
         var cleanedArtist = CleanupArtist(rawArtist);
         var decoratedAttribution = parseArtistFromTitle
@@ -48,7 +67,9 @@ public static partial class TrackMetadataParser
 
         var displayTitle = cleanedTitle;
         string? parsedArtist = decoratedAttribution.Artist;
-        var featuredArtists = ExtractFeaturedArtistNames(rawTitle);
+        var featuredArtists = ExtractFeaturedArtistNames(title);
+        IReadOnlyList<string> bracketedCollaborators = [];
+        hasExplicitArtistFirstEvidence = false;
 
         foreach (var separator in parseArtistFromTitle ? ArtistTitleSeparators : [])
         {
@@ -60,13 +81,26 @@ public static partial class TrackMetadataParser
 
             var candidateArtist = CleanupArtist(cleanedTitle[..separatorIndex]);
             var candidateTitle = CleanupTitle(cleanedTitle[(separatorIndex + separator.Length)..]);
-            if (!IsLikelyArtistSegment(candidateArtist) || string.IsNullOrWhiteSpace(candidateTitle))
+            if (!IsLikelyArtistAttribution(candidateArtist) || string.IsNullOrWhiteSpace(candidateTitle))
             {
                 continue;
             }
 
             parsedArtist = candidateArtist;
             displayTitle = StripTrailingContextSegments(candidateTitle);
+            var normalizedTitle = NormalizeDashes(title);
+            var attributionIndex = normalizedTitle.IndexOf(separator, StringComparison.Ordinal);
+            if (attributionIndex > 0
+                && string.Equals(CleanupArtist(normalizedTitle[..attributionIndex]), candidateArtist, StringComparison.Ordinal))
+            {
+                titleWithoutAttribution = normalizedTitle[(attributionIndex + separator.Length)..];
+            }
+            bracketedCollaborators = ExtractBracketedCollaborators(
+                displayTitle, candidateArtist!, uploader, hasYouTubeAttributionFormat);
+            hasExplicitArtistFirstEvidence = hasYouTubeAttributionFormat || bracketedCollaborators.Count > 0
+                || (!string.Equals(displayTitle, uploader?.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && (ExtractFeaturedArtistNames(candidateArtist).Count > 0
+                        || !IsLikelyArtistSegment(candidateArtist)));
             break;
         }
 
@@ -83,7 +117,8 @@ public static partial class TrackMetadataParser
         }
 
         var baseDisplayArtist = parsedArtist ?? cleanedArtist;
-        var displayArtist = AppendFeaturedArtists(baseDisplayArtist, featuredArtists);
+        var additionalCredits = featuredArtists.Concat(bracketedCollaborators).ToArray();
+        var displayArtist = AppendFeaturedArtists(baseDisplayArtist, additionalCredits);
         var searchTitle = CleanupWhitespace(StripFeaturedArtists(displayTitle) ?? displayTitle);
         if (embeddedContextTitle is not null)
         {
@@ -95,7 +130,9 @@ public static partial class TrackMetadataParser
         }
 
         var searchArtist = CleanupArtist(displayArtist);
-        var artistCredits = BuildObservationArtistCredits(baseDisplayArtist, featuredArtists);
+        var artistCredits = BuildObservationArtistCredits(baseDisplayArtist, additionalCredits);
+        var titleSemantics = ExtractTitleSemantics(title, titleWithoutAttribution,
+            trailingRemixMarker is null ? [] : [trailingRemixMarker]);
 
         return new ParsedTrackMetadata
         {
@@ -111,16 +148,51 @@ public static partial class TrackMetadataParser
         };
     }
 
-    internal static ParsedTitleSemantics ExtractTitleSemantics(string? value)
+    internal static ParsedTitleSemantics ExtractTitleSemantics(
+        string? value, IReadOnlyList<string>? parsedVersionMarkers = null) =>
+        ExtractTitleSemantics(value, null,
+            parsedVersionMarkers?.Where(marker => marker.StartsWith("remix:", StringComparison.Ordinal)) ?? []);
+
+    private static ParsedTitleSemantics ExtractTitleSemantics(
+        string? value, string? titleWithoutAttribution, IEnumerable<string> parsedRemixMarkers)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
             return new ParsedTitleSemantics();
         }
 
-        var normalizedValue = NormalizeDashes(value);
-        var versionMarkers = ExtractMarkers(normalizedValue, VersionMarkerRegex()).ToList();
-        if (LiveVersionContextRegex().IsMatch(normalizedValue))
+        var normalizedValue = NormalizeSemanticsTitle(value);
+        var versionTitle = titleWithoutAttribution is null
+            ? normalizedValue
+            : NormalizeSemanticsTitle(titleWithoutAttribution);
+        var versionMarkers = ExtractMarkers(versionTitle, VersionMarkerRegex()).Concat(parsedRemixMarkers).ToList();
+        foreach (Match segment in BracketedSegmentRegex().Matches(versionTitle))
+        {
+            var context = segment.Groups["text"].Value.Trim();
+            if (string.Equals(context, "vip", StringComparison.OrdinalIgnoreCase))
+            {
+                versionMarkers.Add("vip-mix");
+            }
+            else
+            {
+                AddVersionContext(versionMarkers, context);
+                if (GetNamedRemixMarker(context) is { } remixMarker)
+                {
+                    versionMarkers.Add(remixMarker);
+                }
+            }
+        }
+
+        var unbracketedTitle = BracketedSegmentRegex().Replace(versionTitle, " ");
+        // The text after a quoted title can be promotional copy. End the title's
+        // version context at its closing quote and scan the rest independently.
+        unbracketedTitle = AttributedQuotedTitleRegex().Replace(unbracketedTitle, "${title} | ");
+        foreach (var segment in VersionContextSeparatorRegex().Split(unbracketedTitle).Skip(1))
+        {
+            AddVersionContext(versionMarkers, segment.Trim().TrimEnd('-').TrimEnd());
+        }
+
+        if (LiveVersionContextRegex().IsMatch(versionTitle))
         {
             versionMarkers.Add("live");
         }
@@ -140,6 +212,11 @@ public static partial class TrackMetadataParser
             PresentationMarkers = ExtractMarkers(normalizedValue, PresentationMarkerRegex())
         };
     }
+
+    private static string NormalizeSemanticsTitle(string value) =>
+        NormalizeDashes(StripTrailingYouTubePromotion(value))
+            .Replace('（', '(')
+            .Replace('）', ')');
 
     internal static IReadOnlyList<string> NormalizeArtistCredits(IEnumerable<string?> credits)
     {
@@ -206,6 +283,47 @@ public static partial class TrackMetadataParser
             .ToArray();
     }
 
+    private static IReadOnlyList<string> ExtractBracketedCollaborators(
+        string title,
+        string artist,
+        string? uploader,
+        bool hasYouTubeAttributionFormat)
+    {
+        if (string.IsNullOrWhiteSpace(uploader))
+        {
+            return [];
+        }
+
+        var match = TrailingCollaboratorRegex().Match(title);
+        if (!match.Success || string.IsNullOrWhiteSpace(title[..match.Index]))
+        {
+            return [];
+        }
+
+        var creditedArtists = SplitArtistCollaborators(StripFeaturedArtists(artist));
+        var collaborators = SplitArtistCollaborators(match.Groups["artists"].Value);
+        var allCreditsAlreadyListed = collaborators.All(
+            name => creditedArtists.Contains(name, StringComparer.OrdinalIgnoreCase));
+        // The channel or existing credits must corroborate the artist-first attribution.
+        if (collaborators.Count == 0 || (!allCreditsAlreadyListed && !hasYouTubeAttributionFormat
+            && !creditedArtists.Contains(uploader.Trim(), StringComparer.OrdinalIgnoreCase)))
+        {
+            return [];
+        }
+
+        var allowsSingleName = match.Groups["shorthand"].Success;
+        return collaborators.All(name => creditedArtists.Contains(name, StringComparer.OrdinalIgnoreCase)
+            || (IsLikelyArtistSegment(name)
+                && CollaboratorNameRegex().IsMatch(name)
+                && (allowsSingleName || name.Contains(' '))
+                && !name.StartsWith("or ", StringComparison.OrdinalIgnoreCase)
+                && !HasRecordingDescriptor(name)
+                && !BracketedRecordingContextRegex().IsMatch(name)
+                && !PlaybackModifierRegex().IsMatch(name)))
+            ? collaborators
+            : [];
+    }
+
     internal static IReadOnlyList<string> ExtractFeaturedArtistNames(string? title)
     {
         if (string.IsNullOrWhiteSpace(title))
@@ -233,7 +351,7 @@ public static partial class TrackMetadataParser
         var credits = new List<string>();
         for (var index = 0; index < title.Length; index++)
         {
-            if (title[index] is not ('(' or '['))
+            if (title[index] is not ('(' or '[' or '（'))
             {
                 continue;
             }
@@ -272,7 +390,10 @@ public static partial class TrackMetadataParser
                 case '[':
                     expectedClosers.Push(']');
                     break;
-                case ')' or ']':
+                case '（':
+                    expectedClosers.Push('）');
+                    break;
+                case ')' or ']' or '）':
                     if (expectedClosers.Count == 0 || expectedClosers.Pop() != value[index])
                     {
                         return -1;
@@ -395,16 +516,95 @@ public static partial class TrackMetadataParser
                 || normalizedSuppliedArtist.StartsWith($"{normalizedTag} ", StringComparison.Ordinal));
     }
 
-    private static string NormalizeDashes(string value) => value
+    private static string NormalizeDashes(string value) => SpacedDashRegex().Replace(value, "-")
         .Replace("\u2013", "-", StringComparison.Ordinal)
         .Replace("\u2014", "-", StringComparison.Ordinal);
+
+    private static string NormalizeYouTubeArtistTitle(string title, string? uploader)
+    {
+        if (string.IsNullOrWhiteSpace(uploader))
+        {
+            return title;
+        }
+
+        uploader = uploader.Trim();
+        var genreRelease = YouTubeGenreReleaseRegex().Match(title);
+        if (genreRelease.Success)
+        {
+            var publisher = genreRelease.Groups["publisher"].Value;
+            if (string.Equals(uploader, publisher, StringComparison.OrdinalIgnoreCase)
+                || uploader.StartsWith(publisher + " ", StringComparison.OrdinalIgnoreCase))
+            {
+                var attribution = genreRelease.Groups["attribution"].Value;
+                var separator = attribution.IndexOf(" - ", StringComparison.Ordinal);
+                if (separator > 0 && IsLikelyArtistAttribution(CleanupArtist(attribution[..separator])))
+                {
+                    return attribution;
+                }
+            }
+        }
+
+        // A missing space is ambiguous unless the uploader is one of the credits before the dash.
+        var dash = NormalizeDashes(title).IndexOf("- ", StringComparison.Ordinal);
+        var hasArtistTitleSeparator = false;
+        if (dash > 0 && !string.IsNullOrWhiteSpace(title[(dash + 2)..]))
+        {
+            var artist = CleanupArtist(title[..dash]);
+            if (IsLikelyArtistAttribution(artist))
+            {
+                hasArtistTitleSeparator = char.IsWhiteSpace(title[dash - 1]);
+                if (!hasArtistTitleSeparator && title[dash] == '-' && title[dash - 1] != '-'
+                    && (string.Equals(artist, uploader, StringComparison.OrdinalIgnoreCase)
+                        || SplitArtistCollaborators(StripFeaturedArtists(artist))
+                            .Contains(uploader, StringComparer.OrdinalIgnoreCase)))
+                {
+                    title = title.Insert(dash, " ");
+                    hasArtistTitleSeparator = true;
+                }
+            }
+        }
+
+        var pipe = title.LastIndexOf(" | ", StringComparison.Ordinal);
+        return hasArtistTitleSeparator && pipe > dash + 2
+            && string.Equals(title[(pipe + 3)..].Trim(), uploader, StringComparison.OrdinalIgnoreCase)
+            ? title[..pipe]
+            : title;
+    }
+
+    private static string StripTrailingYouTubePromotion(string value)
+    {
+        while (TrailingYouTubePromotionRegex().Match(value) is { Success: true } match)
+        {
+            var title = value[..match.Index].TrimEnd();
+            if (title.Length == 0
+                || title[^1] is '-' or '|' or '\u2011' or '\u2012' or '\u2013' or '\u2014'
+                || (match.Groups["audio"].Success && TrailingFeaturedPrefixRegex().IsMatch(title)))
+            {
+                break;
+            }
+
+            value = title;
+        }
+
+        return value;
+    }
 
     private static string StripBracketedNoise(string value)
     {
         return BracketedSegmentRegex().Replace(value, match =>
         {
-            var innerText = match.Groups["text"].Value;
-            return NoiseContentRegex().IsMatch(innerText) ? " " : match.Value;
+            var text = match.Groups["text"].Value;
+            if (!NoiseContentRegex().IsMatch(text)
+                || RecordingDescriptorRegex().IsMatch(text)
+                || VersionMarkerRegex().IsMatch(text)
+                || PlaybackModifierRegex().IsMatch(text)
+                || BracketedRecordingContextRegex().IsMatch(text)
+                || FeaturedArtistCaptureRegex().IsMatch(text))
+            {
+                return match.Value;
+            }
+
+            return " ";
         });
     }
 
@@ -515,25 +715,115 @@ public static partial class TrackMetadataParser
 
     private static string StripTrailingDashVersionContext(
         string value,
-        string? suppliedArtist)
+        string? suppliedArtist,
+        bool parseArtistFromTitle,
+        out string? namedRemixMarker)
     {
-        if (string.IsNullOrWhiteSpace(suppliedArtist))
+        namedRemixMarker = null;
+        var separators = DashVersionSeparatorRegex().Matches(value);
+        var separator = separators.LastOrDefault();
+        if (separator is null || separator.Index <= 0)
         {
             return value;
         }
 
-        var separatorIndex = value.LastIndexOf(" - ", StringComparison.Ordinal);
-        if (separatorIndex <= 0)
+        var prefix = value[..separator.Index].Trim();
+        var suffix = value[(separator.Index + separator.Length)..].Trim();
+        var hasSuppliedArtist = !string.IsNullOrWhiteSpace(suppliedArtist);
+        // A single dash after the known performer can introduce a song title such as "TV Size".
+        var introducesTitle = parseArtistFromTitle && separators.Count == 1 && hasSuppliedArtist
+            && IsSuppliedArtist(CleanupArtist(prefix), suppliedArtist!);
+        if (TvSizeVersionRegex().IsMatch(suffix))
+        {
+            return introducesTitle ? value : prefix;
+        }
+
+        if (!hasSuppliedArtist)
         {
             return value;
         }
 
-        var suffix = value[(separatorIndex + 3)..].Trim();
-        var marker = VersionMarkerRegex().Match(suffix);
-        return (marker.Success && marker.Index == 0 && marker.Length == suffix.Length)
-            || LiveVersionSuffixRegex().IsMatch(suffix)
-            ? value[..separatorIndex].Trim()
+        if (!introducesTitle)
+        {
+            namedRemixMarker = GetNamedRemixMarker(StripFeaturedArtists(suffix)?.Trim() ?? suffix);
+        }
+
+        return IsKnownVersionMarker(suffix) || LiveVersionSuffixRegex().IsMatch(suffix)
+            || GetNamedVersionMarker(suffix) is not null || namedRemixMarker is not null
+            ? prefix
             : value;
+    }
+
+    private static string? GetNamedRemixMarker(string context)
+    {
+        var remix = NamedRemixSuffixRegex().Match(context);
+        if (!remix.Success || FeaturedPrefixRegex().IsMatch(context) || NoiseContentRegex().IsMatch(context))
+        {
+            return null;
+        }
+
+        var name = CleanupWhitespace(remix.Groups["name"].Value.Normalize(NormalizationForm.FormKC).ToLowerInvariant());
+        return IsKnownVersionMarker(name) || name is "club" or "dance" or "live" or "original" or "vip"
+            ? null
+            : $"remix:{name}";
+    }
+
+    private static void AddVersionContext(List<string> markers, string context)
+    {
+        if (TvSizeVersionRegex().IsMatch(context))
+        {
+            markers.Add("tv-size");
+            return;
+        }
+
+        var liveVersion = LiveVersionSuffixRegex().Match(context);
+        if (liveVersion.Success)
+        {
+            markers.Add("live");
+            AddLiveLabel("live-venue", liveVersion.Groups["venue"].Value);
+            AddLiveLabel("live-event", liveVersion.Groups["event"].Value);
+            return;
+        }
+
+        var marker = GetNamedVersionMarker(context);
+        if (marker is not null)
+        {
+            markers.Add(marker);
+        }
+
+        void AddLiveLabel(string kind, string label)
+        {
+            var normalized = NonLabelCharacterRegex().Replace(
+                label.Normalize(NormalizationForm.FormKC).ToLowerInvariant(), " ").Trim();
+            if (normalized.Length > 0)
+            {
+                markers.Add($"{kind}:{normalized}");
+            }
+        }
+    }
+
+    private static string? GetNamedVersionMarker(string context)
+    {
+        var namedVersion = NamedVersionSuffixRegex().Match(context);
+        if (!namedVersion.Success || FeaturedPrefixRegex().IsMatch(context) || NoiseContentRegex().IsMatch(context))
+        {
+            return null;
+        }
+
+        var name = namedVersion.Groups["name"].Value;
+        if (string.Equals(name, "vip", StringComparison.OrdinalIgnoreCase))
+        {
+            return "vip-mix";
+        }
+
+        // Existing markers already identify versions such as "Acoustic Version" and "Radio Edit".
+        return IsKnownVersionMarker(name) ? null : $"version:{TrackTextNormalizer.Normalize(name)}";
+    }
+
+    private static bool IsKnownVersionMarker(string value)
+    {
+        var marker = VersionMarkerRegex().Match(value);
+        return marker.Success && marker.Index == 0 && marker.Length == value.Length;
     }
 
     private static string StripPlaybackModifiers(string value)
@@ -546,7 +836,7 @@ public static partial class TrackMetadataParser
         return CleanupWhitespace(PlaybackModifierRegex().Replace(value, " "));
     }
 
-    private static string? StripFeaturedArtists(string? value)
+    internal static string? StripFeaturedArtists(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -564,7 +854,7 @@ public static partial class TrackMetadataParser
         var builder = new System.Text.StringBuilder(value.Length);
         for (var index = 0; index < value.Length; index++)
         {
-            if (value[index] is '(' or '[')
+            if (value[index] is '(' or '[' or '（')
             {
                 var end = FindMatchingBracket(value, index);
                 if (end > index + 1
@@ -580,6 +870,28 @@ public static partial class TrackMetadataParser
         }
 
         return builder.ToString();
+    }
+
+    private static bool IsLikelyArtistAttribution(string? value)
+    {
+        if (value is null || value.Contains('|', StringComparison.Ordinal) || value.Contains(':', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var baseArtist = StripFeaturedArtists(value);
+        if (IsLikelyArtistSegment(baseArtist))
+        {
+            return true;
+        }
+
+        if (baseArtist?.Contains(" & ", StringComparison.Ordinal) != true)
+        {
+            return false;
+        }
+
+        var collaborators = SplitArtistCollaborators(baseArtist);
+        return collaborators.Count > 1 && collaborators.All(IsLikelyArtistSegment);
     }
 
     private static bool IsLikelyArtistSegment(string? value)
@@ -630,7 +942,19 @@ public static partial class TrackMetadataParser
         return marker;
     }
 
-    [GeneratedRegex(@"[\[(](?<text>.*?)[\])]")]
+    [GeneratedRegex(@"(?<=\s)[\u2011\u2012](?=\s)")]
+    private static partial Regex SpacedDashRegex();
+
+    [GeneratedRegex(@"(?:\s*\[\s*(?:premiere|exclusive(?:\s+premiere)?)\s*\]|\s*【\s*official\s+mv\s*】|(?<audio>\s+official\s+audio))\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex TrailingYouTubePromotionRegex();
+
+    [GeneratedRegex(@"^\s*\[(?:trance|drumstep)\] - (?<attribution>.+) \[(?<publisher>[^\[\]\r\n]+?) Release\]\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex YouTubeGenreReleaseRegex();
+
+    [GeneratedRegex(@"\b(?:feat|ft|featuring)\.?$", RegexOptions.IgnoreCase)]
+    private static partial Regex TrailingFeaturedPrefixRegex();
+
+    [GeneratedRegex(@"\((?<text>[^()\r\n]*)\)|\[(?<text>[^\[\]\r\n]*)\]|（(?<text>[^（）\r\n]*)）")]
     private static partial Regex BracketedSegmentRegex();
 
     [GeneratedRegex(@"[\[(](?<context>[^\])]+)[\])]\s*$")]
@@ -642,6 +966,9 @@ public static partial class TrackMetadataParser
     [GeneratedRegex(@"\b(official|video|audio|lyrics|lyric|visualizer|hq|hd|copyright\s*free|future\s*bass|ncs|worlds\s+\d{4})\b", RegexOptions.IgnoreCase)]
     private static partial Regex NoiseContentRegex();
 
+    [GeneratedRegex(@"\blive\b|^\s*from\s+", RegexOptions.IgnoreCase)]
+    private static partial Regex BracketedRecordingContextRegex();
+
     [GeneratedRegex(@"\b(speed\s*up|sped\s*up|nightcore|slowed(?:\s*\+\s*reverb)?)\b", RegexOptions.IgnoreCase)]
     private static partial Regex PlaybackModifierRegex();
 
@@ -651,8 +978,29 @@ public static partial class TrackMetadataParser
     [GeneratedRegex(@"(?:[\[(]\s*live(?:\s+(?:version|recording|at|from|in)\b[^\])]*)?\s*[\])]|(?:^|\s[-|]\s)live(?:\s+(?:version|recording))?\s*$|\blive\s+(?:version|recording)\b)", RegexOptions.IgnoreCase)]
     private static partial Regex LiveVersionContextRegex();
 
-    [GeneratedRegex(@"^live(?:\s+(?:version|recording))?$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex("""^(?:["“](?<event>[^"”]+)["”]\s+)?live(?:\s+(?:version|recording)\.?|\s+(?:at|from|in)\s+(?<venue>\S.*))?$""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex LiveVersionSuffixRegex();
+
+    [GeneratedRegex(@"[^\p{L}\p{M}\p{N}]+")]
+    private static partial Regex NonLabelCharacterRegex();
+
+    [GeneratedRegex(@"^[^「\r\n()\[\]|]+「(?<title>[^」\r\n]+)」")]
+    private static partial Regex AttributedQuotedTitleRegex();
+
+    [GeneratedRegex(@"\s+-\s*(?=[^\s-])")]
+    private static partial Regex DashVersionSeparatorRegex();
+
+    [GeneratedRegex(@"\s+-\s*(?=[^\s-])|\|")]
+    private static partial Regex VersionContextSeparatorRegex();
+
+    [GeneratedRegex(@"^tv(?:\s+|[-\u2010\u2011])size$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TvSizeVersionRegex();
+
+    [GeneratedRegex(@"^(?<name>[\p{L}\p{N}][\p{L}\p{M}\p{N}\s.'’\-]*?)\s+(?:version|ver)\.?$", RegexOptions.IgnoreCase)]
+    private static partial Regex NamedVersionSuffixRegex();
+
+    [GeneratedRegex(@"^(?<name>[\p{L}\p{N}][^()\[\]|/\r\n]*?)\s+remix$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NamedRemixSuffixRegex();
 
     [GeneratedRegex(@"[\[(]\s*from\s+[^\])]+[\])]|(?:\s[-|]\sfrom\s+.+$)|〈[^〉]*(?:アニメMV|主題歌)[^〉]*〉", RegexOptions.IgnoreCase)]
     private static partial Regex SourceVersionContextRegex();
@@ -660,11 +1008,17 @@ public static partial class TrackMetadataParser
     [GeneratedRegex(@"\b(official\s+(?:music\s+)?video|lyric(?:s)?\s+video|visualizer)\b", RegexOptions.IgnoreCase)]
     private static partial Regex PresentationMarkerRegex();
 
-    [GeneratedRegex(@"(?:feat|ft|featuring)\.?\s+(?<artists>.*?)(?=\s+-\s+|[\[\]\(\)\|]|$)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:feat|ft|featuring)\.?\s+(?<artists>.*?)(?=\s+[-\u2011-\u2014]\s+|[\[\]()（）【】|]|$)", RegexOptions.IgnoreCase)]
     private static partial Regex FeaturedArtistCaptureRegex();
 
     [GeneratedRegex(@"\s*(?:,|&|\band\b)\s*|\s+[x×]\s+", RegexOptions.IgnoreCase)]
     private static partial Regex ArtistCollaboratorSeparatorRegex();
+
+    [GeneratedRegex(@"\s*\((?:with|(?<shorthand>w/))\s+(?<artists>[^()\r\n]+)\)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TrailingCollaboratorRegex();
+
+    [GeneratedRegex(@"^\p{Lu}[\p{L}\p{M}\p{Nd}.'’\-]*(?: \p{Lu}[\p{L}\p{M}\p{Nd}.'’\-]*)*$")]
+    private static partial Regex CollaboratorNameRegex();
 
     [GeneratedRegex(@"^(?:feat|ft|featuring)\.?\s+", RegexOptions.IgnoreCase)]
     private static partial Regex FeaturedPrefixRegex();

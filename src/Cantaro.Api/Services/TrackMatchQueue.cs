@@ -52,26 +52,40 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
     }
 
     // The batch caller signals after it commits the ingestion transaction.
-    internal async Task<bool> EnqueueManyAsync(
+    internal Task<bool> EnqueueManyAsync(
         IReadOnlyCollection<Guid> observationIds,
         CancellationToken ct,
         DateTimeOffset? nextAttemptAt = null)
+        => EnqueueEligibleAsync(observationIds, ct, nextAttemptAt, maximumAttempts: null);
+
+    internal Task<bool> EnqueueNewlyUsableAsync(IReadOnlyCollection<Guid> observationIds, int maximumAttempts, CancellationToken ct)
+        => EnqueueEligibleAsync(observationIds, ct, nextAttemptAt: null, maximumAttempts);
+
+    private async Task<bool> EnqueueEligibleAsync(
+        IReadOnlyCollection<Guid> observationIds, CancellationToken ct, DateTimeOffset? nextAttemptAt, int? maximumAttempts)
     {
         if (observationIds.Count == 0) return false;
         var now = timeProvider.GetUtcNow();
-        var eligible = new List<Guid>(observationIds.Count);
+        var eligible = new Dictionary<Guid, int>(observationIds.Count);
         foreach (var chunk in observationIds.Distinct().Chunk(256))
         {
-            eligible.AddRange(await ObservationInput.Eligible(dbContext.TrackObservations.AsNoTracking(), now)
-                .Where(item => chunk.Contains(item.Id))
-                .Select(item => item.Id)
-                .ToListAsync(ct));
+            var rows = ObservationInput.Eligible(dbContext.TrackObservations.AsNoTracking(), now)
+                .Where(item => chunk.Contains(item.Id));
+            if (maximumAttempts is { } limit)
+                rows = rows.Where(item => item.TrackId == null && item.MatchStatus == TrackMatchingStatuses.Pending
+                    && item.MatchAttemptCount < limit);
+            foreach (var row in await rows.Select(item => new { item.Id, item.MatchAttemptCount }).ToListAsync(ct))
+                eligible.Add(row.Id, maximumAttempts is not null ? row.MatchAttemptCount : 0);
         }
-        await UpsertAsync([.. eligible], (nextAttemptAt ?? now).UtcDateTime, recovery: false, ct);
+        // A newly usable observation needs a job only when one does not exist.
+        // An existing job keeps its retry schedule and lease.
+        await UpsertAsync([.. eligible.Keys], (nextAttemptAt ?? now).UtcDateTime, keepExisting: maximumAttempts is not null,
+            ct, initialRetryCounts: maximumAttempts is not null ? eligible : null);
         return eligible.Count > 0;
     }
 
-    private async Task UpsertAsync(Guid[] ids, DateTime requestedAt, bool recovery, CancellationToken ct)
+    private async Task UpsertAsync(Guid[] ids, DateTime requestedAt, bool keepExisting, CancellationToken ct,
+        IReadOnlyDictionary<Guid, int>? initialRetryCounts = null)
     {
         if (ids.Length == 0) return;
         if (dbContext.Database.IsNpgsql())
@@ -79,12 +93,15 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
             // Overlapping transactions must acquire row locks in the same order across batches.
             foreach (var chunk in ids.Order().Chunk(500))
             {
-                if (recovery)
+                if (keepExisting)
+                {
+                    var retryCounts = chunk.Select(id => initialRetryCounts?.GetValueOrDefault(id) ?? 0).ToArray();
                     await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                        INSERT INTO "TrackMatchQueueItems" ("TrackObservationId", "NextAttemptAt")
-                        SELECT id, {requestedAt} FROM unnest({chunk}) AS pending(id) ORDER BY id
+                        INSERT INTO "TrackMatchQueueItems" ("TrackObservationId", "NextAttemptAt", "RetryCount")
+                        SELECT id, {requestedAt}, retries FROM unnest({chunk}, {retryCounts}) AS pending(id, retries) ORDER BY id
                         ON CONFLICT ("TrackObservationId") DO NOTHING;
                         """, ct);
+                }
                 else
                     await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                         INSERT INTO "TrackMatchQueueItems" ("TrackObservationId", "NextAttemptAt")
@@ -108,7 +125,7 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
         foreach (var id in ids)
             if (existing.TryGetValue(id, out var tracked))
             {
-                if (!recovery && requestedAt < tracked.NextAttemptAt)
+                if (!keepExisting && requestedAt < tracked.NextAttemptAt)
                     tracked.NextAttemptAt = requestedAt;
             }
             else
@@ -116,7 +133,8 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
                 dbContext.TrackMatchQueueItems.Add(new TrackMatchQueueItem
                 {
                     TrackObservationId = id,
-                    NextAttemptAt = requestedAt
+                    NextAttemptAt = requestedAt,
+                    RetryCount = initialRetryCounts?.GetValueOrDefault(id) ?? 0
                 });
             }
     }
@@ -238,7 +256,7 @@ public sealed class TrackMatchQueue(ApplicationDbContext dbContext, TimeProvider
                 && !queuedIds.Contains(observation.Id))
             .Select(observation => observation.Id)
             .ToArrayAsync(cancellationToken);
-        await UpsertAsync(missing, now.UtcDateTime, recovery: true, cancellationToken);
+        await UpsertAsync(missing, now.UtcDateTime, keepExisting: true, cancellationToken);
         if (missing.Length > 0)
         {
             await dbContext.SaveChangesAsync(cancellationToken);

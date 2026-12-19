@@ -62,12 +62,25 @@ headers. A Web API cooldown does not prevent reconnecting an account.
 - Catalogue search evaluates candidates after each query and stops once the shared
   matching engine accepts a recording and the source interpretation is unambiguous.
   Conflicting artist/title interpretations still require their alternative searches.
+- If no eligible result reaches the automatic match threshold, Cantaro can try
+  the title alone, then one shorter title with the primary artist. The shorter
+  query omits a trailing credit, live venue, remix label or theme description.
+  Cantaro still scores the results against the original credits and version.
+  It keeps earlier candidates and skips duplicate queries.
+- If Spotify previously reported a track as unavailable, a search result alone
+  cannot restore it. Cantaro can verify the track again by its Spotify ID.
+- Playlist matching checks the winning Spotify ID against entries already on the
+  linked playlist and choices saved during earlier batches. If a different
+  recording already uses the ID, Cantaro leaves the new entry unresolved. It
+  does not assign that ID to a new recording or promote a weaker candidate.
 - Successful application-token catalogue queries are stored in the database by exact
   query and result limit. Workers and playlists reuse those results for seven days,
   or one day for an empty result. Known accepted track identities remain durable and
   are checked before searching. User-token searches are excluded because their results
   can depend on the user's market.
-- Cached track-search results need neither a token request nor a Spotify search request.
+- Cantaro checks cached search results against the current catalog. If a positive
+  result needs fresh verification, Cantaro repeats the search once under the
+  query lock. A cached empty response stays valid until its own expiry.
   Optional artist enrichment follows the policy below. Failed track-search requests
   and quota responses are never stored as empty results. Each successful query
   is saved separately, including when a later query fails or the job is cancelled after
@@ -75,6 +88,11 @@ headers. A Web API cooldown does not prevent reconnecting an account.
 - Concurrent identical queries are coalesced within an API process. Completed results
   are shared through the database across processes; simultaneous first requests from
   separate processes can still both reach Spotify. The global request gate still applies.
+- Each linked Spotify playlist can refresh up to eight expired recording matches
+  per sync. Repeated playlist reads share the same limit. The first failed check
+  stops further catalog lookups for that link. Cantaro can still import unrelated
+  tracks. It skips writes to that Spotify playlist while verification is pending
+  because a replacement could change the unverified entries.
 - Unchanged playlists reuse their final freshness read. A write or rename still requires
   a separate verification read.
 
@@ -94,7 +112,8 @@ The settings bind from `Spotify:RequestGate`. The defaults are:
 
 Track and playlist responses contain
 [SimplifiedArtistObject credits](https://developer.spotify.com/documentation/web-api/reference/get-playlists-items),
-which omit artist images. Search and playlist reads enrich those credits using
+which omit artist images. Playlist matching uses the supplied credits directly.
+Search and playlist display can enrich those credits using
 [Get Artist](https://developer.spotify.com/documentation/web-api/reference/get-an-artist)
 (`GET /v1/artists/{id}`). Spotify's
 [February 2026 changes](https://developer.spotify.com/documentation/web-api/references/changes/february-2026)

@@ -14,6 +14,8 @@ public class TrackMetadataParserTests
     [InlineData("Superfruit - Guy.exe speed up", "Iztuwa", "Guy.exe", "Superfruit", "Guy.exe", "Superfruit")]
     [InlineData("Riptide | South Arcade - Topic", "South Arcade - Topic", "Riptide", "South Arcade", "Riptide", "South Arcade")]
     [InlineData("Maybe IDK (Audio)", "Jon Bellion", "Maybe IDK", "Jon Bellion", "Maybe IDK", "Jon Bellion")]
+    [InlineData("Taska Black \u2012 Losing Our Minds", "Channel", "Losing Our Minds", "Taska Black", "Losing Our Minds", "Taska Black")]
+    [InlineData("Taska Black \u2011 Losing Our Minds", "Channel", "Losing Our Minds", "Taska Black", "Losing Our Minds", "Taska Black")]
     public void Parse_UsesRepresentativeQueueExamples(
         string rawTitle,
         string rawArtist,
@@ -73,7 +75,7 @@ public class TrackMetadataParserTests
     {
         var parsed = TrackMetadataParser.Parse("Crop Circles (Acoustic Vertical Video)", "Jon Bellion");
 
-        Assert.Equal("Crop Circles", parsed.DisplayTitle);
+        Assert.Equal("Crop Circles (Acoustic Vertical Video)", parsed.DisplayTitle);
         Assert.Contains("acoustic", parsed.VersionMarkers);
         Assert.Empty(parsed.PlaybackModifiers);
     }
@@ -131,6 +133,117 @@ public class TrackMetadataParserTests
 
         Assert.Equal(expectedSearchTitle, parsed.SearchTitle);
         Assert.Contains("live", parsed.VersionMarkers);
+    }
+
+    [Theory]
+    [InlineData("Signal （Official Audio）")]
+    [InlineData("Signal （Official Video）")]
+    [InlineData("Signal [Premiere]")]
+    [InlineData("Signal [Exclusive Premiere]")]
+    [InlineData("Signal 【Official MV】")]
+    [InlineData("Signal Official Audio")]
+    [InlineData("Signal Official Audio [Exclusive Premiere]")]
+    public void Parse_StripsYouTubePresentationText(string rawTitle)
+    {
+        var parsed = TrackMetadataParser.Parse(rawTitle, "Artist");
+
+        Assert.Equal("Signal", parsed.DisplayTitle);
+        Assert.Equal("Signal", parsed.SearchTitle);
+        Assert.Empty(parsed.VersionMarkers);
+    }
+
+    [Theory]
+    [InlineData("Signal\u2011Fire")]
+    [InlineData("Signal\u2012Fire")]
+    [InlineData("Signal [Premiere Remix]")]
+    [InlineData("Signal [Exclusive Premiere] Again")]
+    [InlineData("Signal 【Official MV】 Again")]
+    [InlineData("Signal Official Audio Version")]
+    [InlineData("Official Audio")]
+    [InlineData("[Premiere]")]
+    [InlineData("【Official MV】")]
+    public void Parse_PreservesTitleTextOutsideRecognizedPromotion(string title)
+    {
+        var parsed = TrackMetadataParser.Parse(title, "Artist");
+
+        Assert.Equal(title, parsed.DisplayTitle);
+        Assert.Equal(title, parsed.SearchTitle);
+        Assert.False(parsed.ParsedArtistFromTitle);
+    }
+
+    [Theory]
+    [InlineData("Signal （Club Remix Official Video）", "Signal （Club Remix Official Video）", "remix")]
+    [InlineData("Signal （Cover Audio）", "Signal （Cover Audio）", "cover")]
+    [InlineData("Signal （Live at Wembley） 【Official MV】", "Signal （Live at Wembley）", "live")]
+    [InlineData("Signal （Live Audio）", "Signal （Live Audio）", null)]
+    [InlineData("Signal （Alternate Version） Official Audio", "Signal （Alternate Version）", null)]
+    [InlineData("Signal （Anniversary Version Video）", "Signal （Anniversary Version Video）", null)]
+    public void Parse_PreservesRecordingDetails(string rawTitle, string expectedTitle, string? marker)
+    {
+        var parsed = TrackMetadataParser.Parse(rawTitle, "Artist");
+
+        Assert.Equal(expectedTitle, parsed.DisplayTitle);
+        Assert.Equal(expectedTitle, parsed.SearchTitle);
+        if (marker is not null)
+        {
+            Assert.Contains(marker, parsed.VersionMarkers);
+        }
+    }
+
+    [Fact]
+    public void Parse_RetainsPlaybackEvidenceFromJapaneseParentheses()
+    {
+        var parsed = TrackMetadataParser.Parse("Signal （Official Audio Slowed）", "Artist");
+
+        Assert.Contains("slowed", parsed.PlaybackModifiers);
+    }
+
+    [Theory]
+    [InlineData("Signal （feat. Guest） Official Audio", "Signal （feat. Guest）")]
+    [InlineData("Signal feat. Guest Official Audio", "Signal feat. Guest")]
+    [InlineData("Signal feat. Guest 【Official MV】", "Signal feat. Guest")]
+    public void Parse_RetainsFeaturedCreditsBeforeYouTubePresentationText(string rawTitle, string expectedTitle)
+    {
+        var parsed = TrackMetadataParser.Parse(rawTitle, "Artist");
+
+        Assert.Equal(expectedTitle, parsed.DisplayTitle);
+        Assert.Equal("Signal", parsed.SearchTitle);
+        Assert.Equal(["artist", "guest"], parsed.ArtistCredits);
+    }
+
+    [Fact]
+    public void Parse_PreservesOfficialAudioAsSongTitleAfterArtistSeparator()
+    {
+        var parsed = TrackMetadataParser.Parse("Artist - Official Audio", "Channel");
+
+        Assert.Equal("Official Audio", parsed.DisplayTitle);
+        Assert.Equal("Artist", parsed.DisplayArtist);
+    }
+
+    [Theory]
+    [InlineData("Call and Response- Part Two", "Unrelated Channel", "Call and Response- Part Two")]
+    [InlineData("MitiS - Bloom | Ophelia Records", "Ophelia Records Archive", "Bloom | Ophelia Records")]
+    [InlineData("MitiS - Bloom | Ophelia Records (Remix)", "Ophelia Records", "Bloom | Ophelia Records (Remix)")]
+    [InlineData("Bloom | Ophelia Records", "Ophelia Records", "Bloom | Ophelia Records")]
+    [InlineData("[Trance] - Au5 - Crossroad [Monstercat Release]", "Unrelated Channel", "Au5 - Crossroad [Monstercat Release]")]
+    [InlineData("[Trance] - Au5 - Crossroad [Monstercat Remix]", "Monstercat Uncaged", "Au5 - Crossroad [Monstercat Remix]")]
+    public void Parse_RequiresEvidenceForYouTubeAttributionCleanup(string title, string uploader, string expectedTitle)
+    {
+        var parsed = TrackMetadataParser.Parse(title, uploader);
+
+        Assert.Equal(expectedTitle, parsed.SearchTitle);
+    }
+
+    [Fact]
+    public void Parse_RetainsSongPunctuationAndRecordingSemanticsBeforeUploaderLabel()
+    {
+        var parsed = TrackMetadataParser.Parse(
+            "Artist - Signal - Part Two | Reprise (Club Remix) speed up | Label", "Label");
+
+        Assert.Equal("Signal - Part Two | Reprise (Club Remix)", parsed.SearchTitle);
+        Assert.Equal("Artist", parsed.SearchArtist);
+        Assert.Equal(["remix"], parsed.VersionMarkers);
+        Assert.Equal(["speed up"], parsed.PlaybackModifiers);
     }
 
     [Fact]

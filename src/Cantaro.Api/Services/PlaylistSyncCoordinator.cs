@@ -179,7 +179,7 @@ public sealed partial class PlaylistSyncCoordinator(
             if (!read.AmbiguousWrite && link.SyncMode != "from_cantaro")
             {
                 var merged = PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
-                    read.Acknowledged, read.OrderConflict, read.Positioned);
+                    read.Acknowledged, read.OrderConflict, read.Positioned, deferOrder: read.DeferSpotifyOrder);
                 current = merged.Items;
                 read.OrderConflict = merged.OrderConflict;
             }
@@ -193,7 +193,17 @@ public sealed partial class PlaylistSyncCoordinator(
                 // Persist accepted reads with canonical changes. An interrupted write restarts from this exact observed subset.
                 if (!read.AmbiguousWrite)
                 {
-                    read.Link.BaselineJson = read.CreateBaseline().Serialize();
+                    var baseline = read.CreateBaseline();
+                    if (read.DeferSpotifyOrder && read.Previous is { } previous)
+                    {
+                        // Keep the relative order of retained receipts until Spotify can verify every occurrence.
+                        baseline = baseline with
+                        {
+                            Items = PlaylistSyncMerge.PreserveAcknowledgedOrder(
+                                previous, read.Items, baseline.Items, playlist.AllowDuplicateTracks)
+                        };
+                    }
+                    read.Link.BaselineJson = baseline.Serialize();
                     read.Link.PendingWriteJson = null;
                 }
                 if (read.AmbiguousWrite)
@@ -222,7 +232,17 @@ public sealed partial class PlaylistSyncCoordinator(
             try
             {
                 if (read.OrderConflict || read.AmbiguousWrite) continue;
-                if (read.Link.SyncMode != "import_only") await WriteLinkAsync(playlist, read, ct);
+                if (read.Link.Service == "spotify" && read.Deferred.Count > 0)
+                {
+                    // Spotify reconciliation replaces the track list. An expired
+                    // occurrence can keep its membership but cannot join a write.
+                    read.Link.UnresolvedCount = Math.Max(read.Link.UnresolvedCount, read.Deferred.Count);
+                    read.Link.LastSyncStatus = "partial";
+                    read.Link.LastError = "Cantaro could not refresh verification for existing Spotify tracks.";
+                    read.Link.NextAttemptAt = null;
+                    read.Link.AttemptCount = 0;
+                }
+                else if (read.Link.SyncMode != "import_only") await WriteLinkAsync(playlist, read, ct);
                 else
                 {
                     read.Link.UnresolvedCount = 0;
@@ -272,13 +292,16 @@ public sealed partial class PlaylistSyncCoordinator(
 
     private Task<List<PlaylistSyncItem>> ReadKnownTracksAsync(PlaylistRemoteSnapshot snapshot, string service, CancellationToken ct)
     {
-        var items = KnownTracks(snapshot, service).Select(item => PlaylistSyncItem.From(item, service));
+        var known = service == "spotify" ? snapshot.Tracks.Where(item => item.ReadScope?.DeferredSpotify is not null
+            || item.TrackId is not null || item.ObservationId is not null) : KnownTracks(snapshot, service);
+        var items = known.Select(item => PlaylistSyncItem.From(item, service));
         return service == "youtube" ? Task.FromResult(items.ToList()) : NormalizeIdentitiesAsync(items, ct);
     }
 
-    private static void RequireComplete(PlaylistRemoteSnapshot snapshot)
+    private static void RequireComplete(PlaylistRemoteSnapshot snapshot, bool allowDeferredSpotify = false)
     {
-        if (!snapshot.IsComplete || snapshot.Tracks.Any(item => item.IsAvailable && item.TrackId is null && item.ObservationId is null))
+        if (!snapshot.IsComplete || snapshot.Tracks.Any(item => item.IsAvailable && item.TrackId is null && item.ObservationId is null
+            && !(allowDeferredSpotify && item.ReadScope?.DeferredSpotify is not null)))
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
     }
 
@@ -287,9 +310,10 @@ public sealed partial class PlaylistSyncCoordinator(
     {
         var account = await RequireAccountAsync(playlist, link, ct);
         var snapshot = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, ct);
-        RequireComplete(snapshot);
+        RequireComplete(snapshot, allowDeferredSpotify: link.Service == "spotify" && snapshot.Id == link.ServicePlaylistId);
         var incoming = await ReadKnownTracksAsync(snapshot, link.Service, ct);
-        incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries);
+        incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries,
+            spotifyAliasRead: playlist.AllowDuplicateTracks && link.Service == "spotify" ? snapshot : null);
         var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
         var previous = baseline?.Items;
         if (previous is not null && link.Service != "youtube")
@@ -328,7 +352,11 @@ public sealed partial class PlaylistSyncCoordinator(
         }
         if (link.Service == "youtube")
             previous = PlaylistDestinationReadBindings.RebaseYouTubeMembership(previous, incoming)?.ToList();
-        var (acknowledged, deferred, positioned) = DeferUnavailableMembership(link, snapshot, previous, incoming);
+        var (acknowledged, deferred, positioned) = link.Service == "spotify"
+            ? DeferExpiredSpotifyMembership(incoming)
+            : DeferUnavailableMembership(link, snapshot, previous, incoming);
+        if (deferred.Count > 0 && link.Service == "spotify")
+            incoming = incoming.Where(item => item.ReadScope?.DeferredSpotify is null).ToList();
         return new(link, account, snapshot, incoming, previous, previousStatus)
         {
             Acknowledged = acknowledged,
@@ -337,6 +365,16 @@ public sealed partial class PlaylistSyncCoordinator(
             AmbiguousWrite = ambiguousWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
         };
+    }
+
+    private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred, List<PlaylistSyncItem>? Positioned)
+        DeferExpiredSpotifyMembership(List<PlaylistSyncItem> incoming)
+    {
+        var deferred = incoming.Select(item => item.ReadScope?.DeferredSpotify?.Receipt).OfType<PlaylistSyncItem>().ToList();
+        if (deferred.Count == 0) return (incoming, deferred, null);
+        var acknowledged = incoming.Select(item => item.ReadScope?.DeferredSpotify is { } occurrence
+            ? occurrence.Receipt with { ReadScope = item.ReadScope } : item).ToList();
+        return (acknowledged, deferred, acknowledged);
     }
 
     private static List<PlaylistSyncItem> RecoverCompletedYouTubeWrite(
@@ -499,6 +537,7 @@ public sealed partial class PlaylistSyncCoordinator(
         public List<PlaylistSyncItem>? Acknowledged { get; init; }
         public List<PlaylistSyncItem> Deferred { get; init; } = [];
         public List<PlaylistSyncItem>? Positioned { get; init; }
+        public bool DeferSpotifyOrder => Link.Service == "spotify" && Deferred.Count > 0;
 
         public PlaylistSyncBaseline CreateBaseline()
             => new(Acknowledged ?? Items, Snapshot.Revision) { OrderConflict = OrderConflict };

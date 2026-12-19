@@ -225,12 +225,12 @@ public class MediaLibraryQueryService(ApplicationDbContext dbContext)
                 : entries.OrderBy(entry => entry.MediaTitle!.CanonicalTitle).ThenBy(entry => entry.Id),
             "status" => descending
                 ? entries.OrderByDescending(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
-                : entries.OrderBy(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt),
+                : entries.OrderBy(entry => entry.Status).ThenByDescending(entry => entry.UpdatedAt).ThenBy(entry => entry.Id),
             "progress" => descending
                 ? entries.OrderByDescending(entry => entry.ProgressEpisodes ?? entry.ProgressChapters ?? entry.ProgressVolumes ?? -1)
                     .ThenByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
                 : entries.OrderBy(entry => entry.ProgressEpisodes ?? entry.ProgressChapters ?? entry.ProgressVolumes ?? -1)
-                    .ThenByDescending(entry => entry.UpdatedAt),
+                    .ThenByDescending(entry => entry.UpdatedAt).ThenBy(entry => entry.Id),
             _ => descending
                 ? entries.OrderByDescending(entry => entry.UpdatedAt).ThenByDescending(entry => entry.Id)
                 : entries.OrderBy(entry => entry.UpdatedAt).ThenBy(entry => entry.Id)

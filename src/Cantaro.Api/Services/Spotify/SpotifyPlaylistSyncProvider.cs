@@ -18,6 +18,8 @@ public sealed class SpotifyPlaylistSyncProvider(
     ProviderCatalogAcquisition? publicCatalog = null) : IPlaylistSyncProvider
 {
     private ValidatedAccount? _validatedAccount;
+    private readonly SpotifyPlaylistCatalogRefresh? _catalogRefresh =
+        publicCatalog is null ? null : new(publicCatalog);
 
     public string PlatformId => SpotifyService.ServiceName;
 
@@ -36,7 +38,10 @@ public sealed class SpotifyPlaylistSyncProvider(
         var raw = await apiClient.GetPlaylistSyncReadSnapshotAsync(validated.AccessToken, playlistId, cancellationToken);
         if (!raw.IsComplete)
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
+        account = account with { ExpectedExternalAccountId = validated.ExternalAccountId };
         var readAccount = new PlaylistReadAccount(account, PlatformId, validated.ExternalAccountId, validated.TokenVersion);
+        if (_catalogRefresh is not null)
+            await _catalogRefresh.RefreshAsync(dbContext, readAccount, raw, cancellationToken);
         Func<Task>? validateProvenance = null;
         return await PlaylistReadIngestion.RunAsync(dbContext, readAccount, async readDb =>
         {
@@ -133,12 +138,17 @@ public sealed class SpotifyPlaylistSyncProvider(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
         => ResolveCoreAsync(account, entry, allowSearch: true, cancellationToken);
 
+    public Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry,
+        Func<string, bool> canSelect, CancellationToken cancellationToken)
+        => ResolveCoreAsync(account, entry, allowSearch: true, cancellationToken, canSelect);
+
     public Task<string?> ResolveConfirmedAsync(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
         => ResolveCoreAsync(account, entry, allowSearch: false, cancellationToken);
 
     private async Task<string?> ResolveCoreAsync(
-        PlatformAccountContext account, PlaylistEntry entry, bool allowSearch, CancellationToken cancellationToken)
+        PlatformAccountContext account, PlaylistEntry entry, bool allowSearch, CancellationToken cancellationToken,
+        Func<string, bool>? canSelect = null)
     {
         _ = await RequireAccountAsync(account, cancellationToken);
         var searchProvider = searchProviders.OfType<SpotifySearchProvider>().Single();
@@ -150,7 +160,7 @@ public sealed class SpotifyPlaylistSyncProvider(
             {
                 _ = await RequireAccountAsync(account, ct);
                 return await searchProvider.SearchForPlaylistAsync(observation, ct);
-            }, cancellationToken, allowSearch);
+            }, cancellationToken, allowSearch, canSelect);
     }
 
     public Task RenameAsync(

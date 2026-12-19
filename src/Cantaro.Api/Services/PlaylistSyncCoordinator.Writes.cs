@@ -142,23 +142,40 @@ public sealed partial class PlaylistSyncCoordinator
             && saved.Scope == PlaylistMatchingProgress.ScopeFor(link, entry)
             && saved.ExternalId is { } id && unavailable.Contains(id)).Select(entry => entry.Id));
         foreach (var obsolete in progress.Keys.Where(id => !entriesById.ContainsKey(id)).ToList()) progress.Remove(obsolete);
-        var savedIds = progress.Values.Select(saved => saved.ExternalId).OfType<string>().Distinct().ToArray();
-        var rejectedIds = await FindRejectedDestinationIdsAsync(
-            savedIds.Concat(read.Items.Select(item => item.ExternalId).OfType<string>()));
-        // An owner rejection or a verified assignment to another track invalidates the scoped choice.
-        if (savedIds.Length > 0)
+        var attachedIds = entries.ToDictionary(entry => entry.Id, entry => AttachedDestinationId(entry, link.Service, playlist.UserId));
+        var restrictions = await PlaylistDestinationIdentityEvidence.LoadRestrictionsAsync(db, playlist.UserId, link.Service,
+            progress.Values.Select(saved => saved.ExternalId).Concat(read.Items.Select(item => item.ExternalId))
+                .Concat(attachedIds.Values).OfType<string>(), clock.GetUtcNow(), ct);
+        foreach (var (entryId, saved) in progress.ToArray())
+            if (saved.ExternalId is { } id
+                && PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, id, entriesById[entryId].TrackId))
+                progress.Remove(entryId);
+        var claims = link.Service == "spotify" ? ReadSpotifyDestinationClaims(read, entries) : null;
+        if (claims is not null)
         {
-            var assigned = await db.ProviderCatalogItems.AsNoTracking()
-                .Where(source => source.SourceType == link.Service && savedIds.Contains(source.ExternalId)).ToListAsync(ct);
-            var verifiedAssignments = assigned.Where(source => ProviderCatalogPolicy.IsVerified(source, clock.GetUtcNow()))
-                .ToDictionary(source => source.ExternalId);
-            foreach (var (entryId, saved) in progress.ToArray())
-                if (saved.ExternalId is { } id && (rejectedIds.Contains(id)
-                    || verifiedAssignments.TryGetValue(id, out var source) && source.TrackId != entriesById[entryId].TrackId))
-                    progress.Remove(entryId);
+            // Reserve manual choices and exact provider sources before automatic
+            // checkpoints so the result does not depend on lookup order.
+            foreach (var entry in entries)
+                if (progress.TryGetValue(entry.Id, out var manual) && manual.ManualConfirmation
+                    && manual.ExternalId is { } id && PlaylistMatchingProgress.CanReuse(manual, entry, link))
+                    RecordClaim(id, entry);
+            foreach (var entry in entries)
+                if (attachedIds[entry.Id] is { } id && CanSelect(entry, id)
+                    && !PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, id, entry.TrackId))
+                    RecordClaim(id, entry);
+            foreach (var entry in entries)
+            {
+                if (!progress.TryGetValue(entry.Id, out var saved) || saved.ManualConfirmation
+                    || saved.ExternalId is not { } id || !PlaylistMatchingProgress.CanReuse(saved, entry, link))
+                    continue;
+                if (CanSelect(entry, id)) RecordClaim(id, entry);
+                else progress.Remove(entry.Id);
+            }
         }
         link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(progress);
-        var completed = entries.Where(entry => AttachedDestinationId(entry, link.Service, playlist.UserId) is not null
+        var completed = entries.Where(entry => attachedIds[entry.Id] is { } id
+                && CanSelect(entry, id)
+                && !PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, id, entry.TrackId)
             || progress.TryGetValue(entry.Id, out var saved)
                 && PlaylistMatchingProgress.CanReuse(saved, entry, link))
             .Select(entry => entry.Id).ToHashSet();
@@ -219,7 +236,8 @@ public sealed partial class PlaylistSyncCoordinator
                         link.MatchingProcessedCount = completed.Count;
                         continue;
                     }
-                    if (!exportEligible || occurrence?.ExternalId is { } occurrenceId && rejectedIds.Contains(occurrenceId))
+                    if (!exportEligible || occurrence?.ExternalId is { } occurrenceId
+                        && PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, occurrenceId, entry.TrackId))
                     {
                         // Keep an observed occurrence, but do not derive fresh
                         // matching permission or export provenance from it.
@@ -230,14 +248,16 @@ public sealed partial class PlaylistSyncCoordinator
                         link.MatchingProcessedCount = completed.Count;
                         continue;
                     }
-                    acknowledgedOnly = occurrence?.DestinationBinding is not null && !manualChoice
-                        && (!progress.TryGetValue(entry.Id, out var reusable) || !PlaylistMatchingProgress.CanReuse(reusable, entry, link));
+                    // A revalidated manual choice needs durable provenance even when the occurrence is already present.
+                    acknowledgedOnly = occurrence?.DestinationBinding is not null && !manualChoice;
                     if (acknowledgedOnly) retainedAcknowledgements.Add(entry.Id);
                     if (manualChoice) id = confirmedId;
                     else if (occurrence is not null) id = occurrence.ExternalId;
-                    else if (attachedId is not null) id = attachedId;
+                    else if (attachedId is not null && CanSelect(entry, attachedId)
+                        && !PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, attachedId, entry.TrackId)) id = attachedId;
                     else if (progress.TryGetValue(entry.Id, out var saved)
-                        && PlaylistMatchingProgress.CanReuse(saved, entry, link))
+                        && PlaylistMatchingProgress.CanReuse(saved, entry, link)
+                        && (saved.ExternalId is null || CanSelect(entry, saved.ExternalId)))
                         id = saved.ExternalId;
                     else if (entry.TrackId is null && entry.TrackObservation is
                         { TrackId: null, InputKind: ObservationInputKind.Reference, SourceType: "youtube" }
@@ -259,7 +279,9 @@ public sealed partial class PlaylistSyncCoordinator
                         }
                         searched++;
                         searchedEntry = true;
-                        id = await provider.ResolveAsync(read.Account, entry, ct);
+                        id = claims is null
+                            ? await provider.ResolveAsync(read.Account, entry, ct)
+                            : await provider.ResolveAsync(read.Account, entry, candidate => CanSelect(entry, candidate), ct);
                     }
 
                     PlaylistSyncItem? TakeOccurrence(bool requireId = false, string? requiredId = null)
@@ -285,6 +307,7 @@ public sealed partial class PlaylistSyncCoordinator
                     link.MatchingProcessedCount = completed.Count;
                     continue;
                 }
+                if (id is not null) RecordClaim(id, entry);
                 resolutions[entry.Id] = id;
                 // Resolution may have attached a canonical track and enriched its metadata.
                 // Checkpoint that saved state so our own update does not invalidate the result.
@@ -325,12 +348,20 @@ public sealed partial class PlaylistSyncCoordinator
             link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(progress);
             return db.SaveChangesAsync(token);
         }
+
+        bool CanSelect(PlaylistEntry entry, string id)
+            => claims is null || !claims.TryGetValue(id, out var claim) || claim.EntryId == entry.Id
+                || playlist.AllowDuplicateTracks && entry.TrackId is { } trackId && claim.TrackId == trackId;
+
+        void RecordClaim(string id, PlaylistEntry entry)
+        {
+            if (claims is not null) AddSpotifyDestinationClaim(claims, id, new(entry.Id, entry.TrackId));
+        }
         // Matching can unify observations and remove duplicate entries. Export the resulting
         // membership rather than the list that existed before destination lookup.
         entries = await db.PlaylistEntries.AsNoTracking().Where(item => item.PlaylistId == playlist.Id)
             .Include(item => item.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem).OrderBy(item => item.Position).ToListAsync(ct);
         var ids = new List<string>();
-        var exportIds = new List<string>();
         var desiredMembers = new List<PlaylistSyncItem>();
         var unresolved = 0;
         foreach (var entry in entries)
@@ -350,7 +381,6 @@ public sealed partial class PlaylistSyncCoordinator
             }
             var item = PlaylistSyncItem.From(entry) with { ExternalId = id, Service = link.Service,
                 DestinationBinding = PlaylistDestinationBinding.From(link, entry) };
-            exportIds.Add(id);
             desiredMembers.Add(item);
         }
 
@@ -373,17 +403,17 @@ public sealed partial class PlaylistSyncCoordinator
             .ToListAsync(ct);
         associations = new ProviderRecordingAssociations(db);
         await LoadReuseEvidenceAsync(finalEntries);
+        var exports = new List<(PlaylistEntry Entry, string ExternalId)>();
         HashSet<(string ExternalId, Guid? TrackId, Guid? ObservationId)>? scopedFreshTracks = null;
         foreach (var entry in finalEntries)
         {
-            if (resolutions.GetValueOrDefault(entry.Id) is null || excludedEntries.Contains(entry.Id)
-                || deferredEntries.Contains(entry.Id)) continue;
+            if (resolutions.GetValueOrDefault(entry.Id) is not { } id || excludedEntries.Contains(entry.Id)
+                || deferredEntries.Contains(entry.Id) || retainedAcknowledgements.Contains(entry.Id)) continue;
             if (!await CanExportFromObservationAsync(entry))
                 throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
-            if (retainedAcknowledgements.Contains(entry.Id)) continue;
-            if (!progress.TryGetValue(entry.Id, out var proof) || !PlaylistMatchingProgress.CanReuse(proof, entry, link))
+            if (!progress.TryGetValue(entry.Id, out var proof) || proof.ExternalId != id
+                || !PlaylistMatchingProgress.CanReuse(proof, entry, link))
             {
-                var id = resolutions[entry.Id];
                 // Keeping a scoped occurrence that is still present does not
                 // renew permission to recreate it after removal.
                 scopedFreshTracks ??= fresh.Tracks
@@ -393,13 +423,26 @@ public sealed partial class PlaylistSyncCoordinator
                         && scope.ServicePlaylistId == link.ServicePlaylistId)
                     .Select(item => (item.ExternalId, item.TrackId, item.ObservationId))
                     .ToHashSet();
-                if (id is not null && scopedFreshTracks.Contains((id, entry.TrackId, entry.TrackObservationId))) continue;
+                if (scopedFreshTracks.Contains((id, entry.TrackId, entry.TrackObservationId))) continue;
                 throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
             }
+            exports.Add((entry, id));
         }
 
-        if ((await FindRejectedDestinationIdsAsync(exportIds)).Count > 0)
+        var exportIds = exports.Select(export => export.ExternalId).ToArray();
+        var finalRestrictions = await PlaylistDestinationIdentityEvidence.LoadRestrictionsAsync(db, playlist.UserId,
+            link.Service, exportIds.Concat(progress.Values.Select(proof => proof.ExternalId).OfType<string>()),
+            clock.GetUtcNow(), ct);
+        foreach (var entry in finalEntries)
+            if (progress.TryGetValue(entry.Id, out var proof) && proof.ExternalId is { } id
+                && PlaylistDestinationIdentityEvidence.IsRestricted(finalRestrictions, id, entry.TrackId))
+                progress.Remove(entry.Id);
+        if (exports.Any(export => PlaylistDestinationIdentityEvidence.IsRestricted(
+            finalRestrictions, export.ExternalId, export.Entry.TrackId)))
+        {
+            await CheckpointAsync(ct);
             throw new PlatformApiException("remote_changed", "Track evidence changed during sync. Cantaro will refresh before writing.", 409);
+        }
 
         var unavailableIds = UnavailableTrackIds(fresh);
         // The YouTube resolutions already exclude new writes for unavailable IDs and
@@ -460,7 +503,8 @@ public sealed partial class PlaylistSyncCoordinator
         if (link.PendingName is null) link.BaselineName = verified.Name;
         var verifiedItems = await BindDestinationChoicesAsync(link, read.Account,
             await ReadKnownTracksAsync(verified, link.Service, ct), ct,
-            acknowledged: desiredMembers);
+            acknowledged: desiredMembers,
+            spotifyAliasRead: playlist.AllowDuplicateTracks && link.Service == "spotify" ? verified : null);
         var acknowledged = DeferUnavailableMembership(link, verified, read.Acknowledged, verifiedItems).Acknowledged;
         link.BaselineJson = new PlaylistSyncBaseline(acknowledged, verified.Revision).Serialize();
         link.CanonicalRevision = playlist.SyncRevision;
@@ -503,17 +547,59 @@ public sealed partial class PlaylistSyncCoordinator
                 || await associations.CanReuseObservationResultAsync(observation, playlist.UserId, ct);
         }
 
-        async Task<HashSet<string>> FindRejectedDestinationIdsAsync(IEnumerable<string> externalIds)
+    }
+
+    private readonly record struct SpotifyDestinationClaim(Guid? EntryId, Guid? TrackId);
+
+    private static void AddSpotifyDestinationClaim(Dictionary<string, SpotifyDestinationClaim> claims, string id,
+        SpotifyDestinationClaim claim)
+    {
+        if (!claims.TryAdd(id, claim))
         {
-            var rejected = new HashSet<string>(StringComparer.Ordinal);
-            var observations = db.TrackObservations.AsNoTracking().Where(observation =>
-                observation.OwnerUserId == playlist.UserId && observation.SourceType == link.Service
-                && observation.MatchStatus == TrackMatchingStatuses.NotMusic);
-            foreach (var ids in externalIds.Distinct(StringComparer.Ordinal).Chunk(256))
-                rejected.UnionWith(await observations.Where(observation => ids.Contains(observation.ExternalId))
-                    .Select(observation => observation.ExternalId).ToListAsync(ct));
-            return rejected;
+            var existing = claims[id];
+            claims[id] = new(existing.EntryId == claim.EntryId ? claim.EntryId : null,
+                existing.TrackId == claim.TrackId ? claim.TrackId : null);
         }
+    }
+
+    private static Dictionary<string, SpotifyDestinationClaim> ReadSpotifyDestinationClaims(LinkRead read, List<PlaylistEntry> entries)
+    {
+        var claims = new Dictionary<string, SpotifyDestinationClaim>(StringComparer.Ordinal);
+        var scope = PlaylistDestinationBinding.From(read.Link, new PlaylistEntry());
+        var remoteIds = read.Snapshot.Tracks.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
+        var byId = entries.ToDictionary(entry => entry.Id);
+        foreach (var item in (read.Previous ?? []).Concat(read.Acknowledged ?? read.Items))
+        {
+            if (item.ExternalId is not { } id || !remoteIds.Contains(id)
+                || item.DestinationBinding is not { } binding
+                || binding != (scope with { EntryId = binding.EntryId, ObservationTrackId = binding.ObservationTrackId }))
+                continue;
+            var trackId = byId.GetValueOrDefault(binding.EntryId)?.TrackId == item.TrackId ? item.TrackId : null;
+            AddSpotifyDestinationClaim(claims, id, new(binding.EntryId, trackId));
+        }
+
+        var byObservation = entries.ToLookup(entry => entry.TrackObservationId);
+        var byTrack = entries.ToLookup(entry => entry.TrackId);
+        foreach (var group in read.Snapshot.Tracks.GroupBy(item => item.ExternalId, StringComparer.Ordinal))
+        {
+            if (claims.TryGetValue(group.Key, out var bound))
+            {
+                if (bound.TrackId is { } trackId && group.Any(item => item.TrackId is { } observed && observed != trackId))
+                    claims[group.Key] = bound with { TrackId = null };
+                continue;
+            }
+            // Independent provider reads need no destination binding. Reserve
+            // the ID even if the local member cannot be identified uniquely.
+            foreach (var item in group)
+            {
+                var owner = item.ObservationId is { } observationId && byObservation[observationId].Take(2).ToArray() is [var observed]
+                    ? observed
+                    : item.TrackId is { } trackId && byTrack[trackId].Take(2).ToArray() is [var tracked] ? tracked : null;
+                var canonical = owner is null || owner.TrackId == item.TrackId ? item.TrackId : null;
+                AddSpotifyDestinationClaim(claims, group.Key, new(owner?.Id, canonical));
+            }
+        }
+        return claims;
     }
 
     private static HashSet<Guid> UnavailableEntries(LinkRead read, List<PlaylistEntry> entries, HashSet<string> unavailable)

@@ -17,6 +17,31 @@ namespace Cantaro.Api.Tests;
 public sealed partial class ProviderCatalogAcquisitionTests
 {
     [Theory]
+    [InlineData("2007-03-20T14:00:00Z", 30)]
+    [InlineData("2007", 7)]
+    [InlineData(null, 7)]
+    public async Task YouTubePlaylistVerificationUsesVideoPublicationRatherThanPlaylistAddition(
+        string? publishedAt, int intervalDays)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var account = await fixture.AddYouTubeAccountAsync();
+        using var scope = fixture.OpenScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        using var handler = new YouTubeCatalogHandler
+        {
+            VideoPublishedAt = publishedAt,
+            PlaylistAddedAt = DateTimeOffset.UtcNow.AddDays(-2).ToString("O")
+        };
+
+        await fixture.YouTubeService(db, handler).GetSyncReadSnapshotAsync(account, "playlist", default);
+
+        var item = await fixture.Store.FindAsync("youtube", "video", default);
+        Assert.NotNull(item);
+        Assert.Equal(TimeSpan.FromDays(intervalDays), item.RevalidateAfter - item.VerifiedAt);
+        Assert.DoesNotContain("PublishedAt", item.FactsJson);
+    }
+
+    [Theory]
     [InlineData("spotify", "current")]
     [InlineData("musicbrainz", "current")]
     [InlineData("spotify", "source-changed")]
@@ -364,6 +389,8 @@ public sealed partial class ProviderCatalogAcquisitionTests
         public string? Description { get; set; }
         public string? Artwork { get; set; }
         public string Duration { get; set; } = "PT2M";
+        public string? VideoPublishedAt { get; init; }
+        public string? PlaylistAddedAt { get; init; }
         public ConfigurableHttpClient CreateHttpClient(CreateHttpClientArgs args) => new(new ConfigurableMessageHandler(this));
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -375,13 +402,13 @@ public sealed partial class ProviderCatalogAcquisitionTests
                     contentDetails = new { itemCount = 1 } } } };
             else if (path.EndsWith("/playlistItems", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = "playlist-item", snippet = new { title = Title, position = 0,
-                    videoOwnerChannelTitle = Channel, resourceId = new { videoId = "video" } },
+                    publishedAt = PlaylistAddedAt, videoOwnerChannelTitle = Channel, resourceId = new { videoId = "video" } },
                     contentDetails = new { videoId = "video" }, status = new { privacyStatus = "public" } } } };
             else if (path.EndsWith("/search", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = new { videoId = "video" } } } };
             else if (path.EndsWith("/videos", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = "video", snippet = new { title = Title, channelTitle = Channel,
-                    description = Description, thumbnails = new { high = new { url = Artwork } } },
+                    publishedAt = VideoPublishedAt, description = Description, thumbnails = new { high = new { url = Artwork } } },
                     contentDetails = new { duration = Duration }, status = new { privacyStatus = "public" } } } };
             else throw new InvalidOperationException($"Unexpected YouTube request: {request.RequestUri}");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)

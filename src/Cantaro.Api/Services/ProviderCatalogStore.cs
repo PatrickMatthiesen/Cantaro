@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
+using Cantaro.Api.Services.Spotify;
 using Microsoft.EntityFrameworkCore;
 
 namespace Cantaro.Api.Services;
@@ -8,24 +9,26 @@ namespace Cantaro.Api.Services;
 /// <summary>Persists provider facts independently of the caller's playlist transaction.</summary>
 public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvider clock)
 {
-    // Public availability changes are detected on the next provider verification.
-    // These leases bound exposure when a later verification cannot reach the provider.
-    private static readonly IReadOnlyDictionary<string, TimeSpan> Freshness = new Dictionary<string, TimeSpan>(StringComparer.Ordinal)
-    {
-        ["spotify"] = TimeSpan.FromDays(30),
-        ["youtube"] = TimeSpan.FromDays(7),
-        ["musicbrainz"] = TimeSpan.FromDays(90)
-    };
-
     internal async Task<ProviderCatalogItem> RecordVerifiedAsync(
         string sourceType, string externalId, string verificationMethod,
         ProviderCatalogFacts facts, CancellationToken ct)
         => (await RecordVerifiedBatchAsync(sourceType, verificationMethod, [(externalId, facts)], [], ct)).Single();
 
-    internal async Task<IReadOnlyList<ProviderCatalogItem>> RecordVerifiedBatchAsync(
+    internal Task<IReadOnlyList<ProviderCatalogItem>> RecordSpotifySearchBatchAsync(
+        IReadOnlyCollection<(string ExternalId, ProviderCatalogFacts Facts)> verified, CancellationToken ct)
+        => RecordVerifiedBatchAsync(SpotifyService.ServiceName, CatalogVerificationMethods.SpotifyApplication,
+            verified, [], ct, preserveWithdrawal: true);
+
+    internal Task<IReadOnlyList<ProviderCatalogItem>> RecordVerifiedBatchAsync(
         string sourceType, string verificationMethod,
         IReadOnlyCollection<(string ExternalId, ProviderCatalogFacts Facts)> verified,
         IReadOnlyCollection<string> withdrawn, CancellationToken ct)
+        => RecordVerifiedBatchAsync(sourceType, verificationMethod, verified, withdrawn, ct, preserveWithdrawal: false);
+
+    private async Task<IReadOnlyList<ProviderCatalogItem>> RecordVerifiedBatchAsync(
+        string sourceType, string verificationMethod,
+        IReadOnlyCollection<(string ExternalId, ProviderCatalogFacts Facts)> verified,
+        IReadOnlyCollection<string> withdrawn, CancellationToken ct, bool preserveWithdrawal)
     {
         if (!CatalogVerificationMethods.Matches(sourceType, verificationMethod))
             throw new ArgumentException("The verification method does not match the provider.", nameof(verificationMethod));
@@ -36,35 +39,103 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var sqlite = db.Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite";
         var now = clock.GetUtcNow();
-        var expires = now + Freshness[sourceType];
-        object verifiedAt = sqlite ? now.UtcTicks : now;
-        object revalidateAfter = sqlite ? expires.UtcTicks : expires;
         var results = new List<ProviderCatalogItem>(verified.Count);
         foreach (var batch in verified.OrderBy(item => item.ExternalId, StringComparer.Ordinal).Chunk(50))
         {
-            var args = new List<object?> { sourceType, verificationMethod, verifiedAt, revalidateAfter };
-            var values = new List<string>(batch.Length);
-            foreach (var (externalId, facts) in batch)
+            var pending = batch.Select(item =>
             {
-                var sanitized = Sanitize(facts);
-                var normalized = ProviderCatalogNormalizedFacts.FromFacts(sanitized);
-                var offset = args.Count;
-                args.AddRange([Guid.NewGuid(), externalId, JsonSerializer.Serialize(sanitized), normalized.Title,
-                    normalized.Artist, normalized.Isrc, normalized.MusicBrainzRecordingId]);
-                // FromSqlRaw binds each placeholder as a parameter. Only the placeholder indexes are generated.
-                values.Add($"({{{offset}}}, {{0}}, {{{offset + 1}}}, {{{offset + 2}}}, {{{offset + 3}}}, {{{offset + 4}}}, {{{offset + 5}}}, {{{offset + 6}}}, {{1}}, {{2}}, {{3}}, {(int)CatalogVisibility.Public}, 1, {(int)RecordingAssociationState.Unknown}, 0, {(int)TrackSourcePresentationKind.Unknown})");
+                var sanitized = Sanitize(item.Facts);
+                return new CatalogWrite(item.ExternalId, JsonSerializer.Serialize(sanitized),
+                    ProviderCatalogNormalizedFacts.FromFacts(sanitized),
+                    now.AddDays(ProviderCatalogFreshness.MaximumDays(sourceType, now, item.Facts.ProviderDate)));
+            }).ToArray();
+            while (pending.Length > 0)
+            {
+                var updated = await UpsertAsync(db, sourceType, verificationMethod, pending, now, sqlite,
+                    preserveWithdrawal, ct);
+                results.AddRange(updated);
+                if (updated.Count == pending.Length) break;
+
+                // A differing payload needs a semantic comparison against the row used by the upsert.
+                // Re-read and compare again if another writer changed that payload in the meantime.
+                var remaining = pending.Select(item => item.ExternalId)
+                    .Except(updated.Select(item => item.ExternalId), StringComparer.Ordinal).ToArray();
+                var existing = await db.ProviderCatalogItems.AsNoTracking()
+                    .Where(item => item.SourceType == sourceType && remaining.Contains(item.ExternalId))
+                    .Select(item => new { item.ExternalId, item.FactsJson, item.VisibilityState })
+                    .ToDictionaryAsync(item => item.ExternalId, StringComparer.Ordinal, ct);
+                var remainingIds = remaining.ToHashSet(StringComparer.Ordinal);
+                pending = pending.Where(item => remainingIds.Contains(item.ExternalId))
+                    .Where(item => !preserveWithdrawal || existing.GetValueOrDefault(item.ExternalId)?.VisibilityState
+                        != CatalogVisibility.Withdrawn)
+                    .Select(item => item with { PreviousFactsJson = existing.GetValueOrDefault(item.ExternalId)?.FactsJson })
+                    .ToArray();
             }
-            var sql = """
-                INSERT INTO "ProviderCatalogItems"
+        }
+        await WithdrawAsync(db, sourceType, withdrawn, now, ct);
+        return results.OrderBy(item => item.ExternalId, StringComparer.Ordinal).ToArray();
+    }
+
+    private sealed record CatalogWrite(string ExternalId, string FactsJson, ProviderCatalogNormalizedFacts Normalized,
+        DateTimeOffset MaximumDeadline, string? PreviousFactsJson = null);
+
+    private static Task<List<ProviderCatalogItem>> UpsertAsync(ApplicationDbContext db, string sourceType,
+        string verificationMethod, CatalogWrite[] batch, DateTimeOffset now, bool sqlite, bool preserveWithdrawal,
+        CancellationToken ct)
+    {
+        var args = new List<object?> { sourceType, verificationMethod, TimestampParameter(now, sqlite) };
+        var revalidationSql = RevalidationSql(args, now, sqlite);
+        var values = new List<string>(batch.Length);
+        var comparisons = new List<string>(batch.Length);
+        foreach (var item in batch)
+        {
+            var offset = args.Count;
+            args.AddRange([Guid.NewGuid(), item.ExternalId, item.FactsJson, item.Normalized.Title,
+                item.Normalized.Artist, item.Normalized.Isrc, item.Normalized.MusicBrainzRecordingId,
+                TimestampParameter(item.MaximumDeadline, sqlite)]);
+            // FromSqlRaw binds each placeholder as a parameter. Only the placeholder indexes are generated.
+            values.Add($"({{{offset}}}, {{0}}, {{{offset + 1}}}, {{{offset + 2}}}, {{{offset + 3}}}, {{{offset + 4}}}, {{{offset + 5}}}, {{{offset + 6}}}, {{1}}, {{2}}, {{{offset + 7}}}, {(int)CatalogVisibility.Public}, 1, {(int)RecordingAssociationState.Unknown}, 0, {(int)TrackSourcePresentationKind.Unknown})");
+            if (item.PreviousFactsJson is not { } previous) continue;
+
+            var comparisonOffset = args.Count;
+            args.Add(previous);
+            args.Add(ProviderCatalogFacts.HaveSameSpotifyRecordingEvidence(previous, item.FactsJson));
+            comparisons.Add($"({{{offset + 1}}}, {{{offset + 2}}}, {{{comparisonOffset}}}, {{{comparisonOffset + 1}}})");
+        }
+
+        const string provenanceChanged = """
+            (existing."VisibilityState" <> EXCLUDED."VisibilityState"
+                OR existing."VerificationMethod" IS NULL
+                OR existing."VerificationMethod" <> EXCLUDED."VerificationMethod")
+            """;
+        const string matchingComparison = """
+            SELECT 1 FROM compared
+            WHERE compared.external_id = EXCLUDED."ExternalId"
+                AND compared.current_facts = EXCLUDED."FactsJson"
+                AND compared.previous_facts = existing."FactsJson"
+            """;
+        var comparisonCte = comparisons.Count == 0 ? "" : """
+            WITH compared(external_id, current_facts, previous_facts, unchanged) AS (VALUES
+            """ + " " + string.Join(", ", comparisons) + ")\n";
+        var compared = comparisons.Count == 0 ? "FALSE" : $"EXISTS ({matchingComparison})";
+        var sameEvidence = comparisons.Count == 0 ? "FALSE" : $"EXISTS ({matchingComparison} AND compared.unchanged)";
+        // Other providers keep their existing facts revision and association revalidation flow.
+        var comparisonGuard = sourceType == SpotifyService.ServiceName
+            ? $"""({provenanceChanged} OR existing."FactsJson" = EXCLUDED."FactsJson" OR {compared})"""
+            : "TRUE";
+        // Search results cannot restore a withdrawal, even if it raced with this refresh.
+        var searchGuard = preserveWithdrawal ? $"""AND existing."VisibilityState" <> {(int)CatalogVisibility.Withdrawn}""" : "";
+        var sql = comparisonCte + """
+                INSERT INTO "ProviderCatalogItems" AS existing
                     ("Id", "SourceType", "ExternalId", "FactsJson", "NormalizedTitle", "NormalizedArtist", "NormalizedIsrc", "NormalizedMusicBrainzRecordingId", "VerificationMethod", "VerifiedAt", "RevalidateAfter", "VisibilityState", "Revision", "AssociationState", "AssociationRevision", "PresentationKind")
                 VALUES
-                """ + " " + string.Join(", ", values) + "\n" + """
+                """ + " " + string.Join(", ", values) + "\n" + $$"""
                 ON CONFLICT ("SourceType", "ExternalId") DO UPDATE SET
                     "Revision" = CASE
-                        WHEN "ProviderCatalogItems"."FactsJson" <> EXCLUDED."FactsJson"
-                          OR "ProviderCatalogItems"."VisibilityState" <> EXCLUDED."VisibilityState"
-                        THEN "ProviderCatalogItems"."Revision" + 1
-                        ELSE "ProviderCatalogItems"."Revision"
+                        WHEN {{provenanceChanged}}
+                            OR (existing."FactsJson" <> EXCLUDED."FactsJson" AND NOT {{sameEvidence}})
+                        THEN existing."Revision" + 1
+                        ELSE existing."Revision"
                     END,
                     "FactsJson" = EXCLUDED."FactsJson",
                     "NormalizedTitle" = EXCLUDED."NormalizedTitle",
@@ -73,15 +144,57 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
                     "NormalizedMusicBrainzRecordingId" = EXCLUDED."NormalizedMusicBrainzRecordingId",
                     "VerificationMethod" = EXCLUDED."VerificationMethod",
                     "VerifiedAt" = EXCLUDED."VerifiedAt",
-                    "RevalidateAfter" = EXCLUDED."RevalidateAfter",
+                    "RevalidateAfter" =
+                """ + " " + revalidationSql + "," + "\n" + $$"""
                     "VisibilityState" = EXCLUDED."VisibilityState"
+                WHERE {{comparisonGuard}} {{searchGuard}}
                 RETURNING *
                 """;
-            results.AddRange(await db.ProviderCatalogItems.FromSqlRaw(sql, args.ToArray()!)
-                .AsNoTracking().ToListAsync(ct));
+        return db.ProviderCatalogItems.FromSqlRaw(sql, args.ToArray()!).AsNoTracking().ToListAsync(ct);
+    }
+
+    private static object TimestampParameter(DateTimeOffset value, bool sqlite) => sqlite ? value.UtcTicks : value;
+
+    private static string RevalidationSql(List<object?> parameters, DateTimeOffset now, bool sqlite)
+    {
+        // Compute the next interval from the row being updated, atomically with the facts comparison.
+        // SQLite stores these timestamps as UTC ticks. PostgreSQL stores them as timestamptz.
+        const string previousDuration = """(existing."RevalidateAfter" - existing."VerifiedAt")""";
+        var duration = sqlite ? previousDuration : $"EXTRACT(EPOCH FROM {previousDuration})";
+        var minimum = sqlite ? "min" : "LEAST";
+        var intervals = ProviderCatalogFreshness.IntervalDays;
+        var firstDeadline = $"{{{parameters.Count}}}";
+        var tiers = new List<string>(intervals.Length - 1);
+        // An early verification keeps its tier. A due verification skips the previous tier.
+        foreach (var days in intervals[..^1])
+        {
+            var deadline = $"{{{parameters.Count}}}";
+            parameters.Add(TimestampParameter(now.AddDays(days), sqlite));
+            var threshold = $"{{{parameters.Count}}}";
+            var interval = TimeSpan.FromDays(days);
+            parameters.Add(sqlite ? interval.Ticks : (long)interval.TotalSeconds);
+            tiers.Add($$"""
+                WHEN {{duration}} < {{threshold}}
+                    OR ({{duration}} = {{threshold}} AND existing."RevalidateAfter" > EXCLUDED."VerifiedAt")
+                THEN {{deadline}}
+                """);
         }
-        await WithdrawAsync(db, sourceType, withdrawn, now, ct);
-        return results;
+
+        return $$"""
+            CASE
+                WHEN existing."FactsJson" <> EXCLUDED."FactsJson"
+                    OR existing."VisibilityState" <> EXCLUDED."VisibilityState" THEN {{firstDeadline}}
+                WHEN existing."VerificationMethod" IS NULL
+                    OR existing."VerificationMethod" <> EXCLUDED."VerificationMethod"
+                    OR existing."VerifiedAt" IS NULL
+                    OR existing."RevalidateAfter" IS NULL OR existing."RevalidateAfter" <= existing."VerifiedAt"
+                    THEN EXCLUDED."RevalidateAfter"
+                ELSE {{minimum}}(EXCLUDED."RevalidateAfter", CASE
+                    {{string.Join("\n", tiers)}}
+                    ELSE EXCLUDED."RevalidateAfter"
+                END)
+            END
+            """;
     }
 
     internal async Task<ProviderCatalogItem?> FindAsync(string sourceType, string externalId, CancellationToken ct)

@@ -32,6 +32,12 @@ public interface IPlaylistSyncProvider
         PlatformAccountContext account, string playlistId, CancellationToken cancellationToken);
     Task<string?> ResolveAsync(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken);
+    async Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry,
+        Func<string, bool> canSelect, CancellationToken cancellationToken)
+    {
+        var id = await ResolveAsync(account, entry, cancellationToken);
+        return id is not null && canSelect(id) ? id : null;
+    }
     Task<string?> ResolveConfirmedAsync(
         PlatformAccountContext account, PlaylistEntry entry, CancellationToken cancellationToken)
         => ResolveAsync(account, entry, cancellationToken);

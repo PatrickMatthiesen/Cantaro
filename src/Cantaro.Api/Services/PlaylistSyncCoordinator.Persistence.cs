@@ -113,13 +113,15 @@ public sealed partial class PlaylistSyncCoordinator
     {
         var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
             .Where(item => item.PlaylistId == playlistId).OrderBy(item => item.Position).ToListAsync(ct);
-        return await NormalizeIdentitiesAsync(entries.Select(PlaylistSyncItem.From), ct);
+        return await NormalizeIdentitiesAsync(entries.Select(entry => PlaylistSyncItem.From(entry) with { LocalEntryId = entry.Id }), ct);
     }
 
     private Task<List<PlaylistSyncItem>> BindDestinationChoicesAsync(ServicePlaylistMapping link,
         PlatformAccountContext account, List<PlaylistSyncItem> incoming, CancellationToken ct,
-        HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null)
-        => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged);
+        HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null,
+        PlaylistRemoteSnapshot? spotifyAliasRead = null)
+        => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged,
+            spotifyAliasRead: spotifyAliasRead);
 
     private async Task<List<PlaylistSyncItem>> NormalizeIdentitiesAsync(IEnumerable<PlaylistSyncItem> source, CancellationToken ct)
     {
@@ -151,8 +153,22 @@ public sealed partial class PlaylistSyncCoordinator
             .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
         var consumed = new HashSet<Guid>();
         var retained = new PlaylistEntry?[normalized.Count];
+        if (normalized.Any(item => item.PreserveLocalEntry))
+        {
+            // Reserve the validated row before an earlier canonical sibling can consume it.
+            var byId = entries.ToDictionary(entry => entry.Id);
+            for (var index = 0; index < normalized.Count; index++)
+            {
+                var item = normalized[index];
+                if (item.PreserveLocalEntry && item.LocalEntryId is { } id && confirmedEntries?.Contains(id) == true
+                    && byId.TryGetValue(id, out var entry) && entry.TrackId == item.TrackId
+                    && entry.TrackObservationId == item.ObservationId && consumed.Add(id))
+                    retained[index] = entry;
+            }
+        }
         for (var index = 0; index < normalized.Count; index++)
         {
+            if (retained[index] is not null) continue;
             var item = normalized[index];
             var match = (item.ObservationId is { } observationId
                     ? Consume(byObservation.GetValueOrDefault((item.Identity, observationId))) : null)

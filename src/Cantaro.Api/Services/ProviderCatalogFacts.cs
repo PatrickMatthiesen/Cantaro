@@ -1,5 +1,6 @@
 using Cantaro.Api.Models;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Cantaro.Api.Services;
 
@@ -22,6 +23,58 @@ public sealed class ProviderCatalogFacts
     public string? Description { get; init; }
     public string? CategoryId { get; init; }
     public IReadOnlyList<string> TopicCategories { get; init; } = [];
+
+    // Used only when a provider response is verified. It is not part of FactsJson.
+    internal DateTimeOffset? ProviderDate { get; init; }
+
+    internal static bool HaveSameSpotifyRecordingEvidence(string previousJson, string currentJson)
+    {
+        try
+        {
+            // Validate legacy values using the same types as catalog reads before comparing JSON.
+            if (JsonSerializer.Deserialize<ProviderCatalogFacts>(previousJson) is not { } previous
+                || string.IsNullOrWhiteSpace(previous.Title)
+                || previous.Albums is null || previous.TopicCategories is null
+                || previous.ArtistCredits is null || previous.ArtistCredits.Any(credit => credit is null))
+                return false;
+
+            var oldEvidence = ReadRecordingEvidence(previousJson);
+            var newEvidence = ReadRecordingEvidence(currentJson);
+            // Omitted legacy properties have the same meaning as their declared defaults.
+            foreach (var (name, value) in DefaultFacts)
+                if (!oldEvidence.ContainsKey(name) && newEvidence.ContainsKey(name))
+                    oldEvidence.Add(name, value?.DeepClone());
+            return JsonNode.DeepEquals(oldEvidence, newEvidence);
+        }
+        catch (JsonException) { return false; }
+        catch (ArgumentException) { return false; } // Duplicate JSON property.
+    }
+
+    private static readonly JsonObject DefaultFacts = JsonSerializer.SerializeToNode(new ProviderCatalogFacts
+    {
+        Title = ""
+    })!.AsObject();
+
+    private static JsonObject ReadRecordingEvidence(string json)
+    {
+        var facts = JsonNode.Parse(json)!.AsObject();
+        facts.Remove(nameof(ThumbnailUrl));
+        facts.Remove(nameof(ProviderUrl));
+        facts.Remove(nameof(ProviderDate));
+        foreach (var credit in facts[nameof(ArtistCredits)]?.AsArray() ?? [])
+        {
+            var artist = credit!.AsObject();
+            // Older payloads can omit fields whose effective value is null.
+            foreach (var (name, value) in DefaultCredit)
+                if (!artist.ContainsKey(name)) artist.Add(name, value?.DeepClone());
+            artist.Remove(nameof(ArtistCreditMetadata.ArtworkUrl));
+            artist.Remove(nameof(ArtistCreditMetadata.ProfileUrl));
+        }
+        return facts;
+    }
+
+    private static readonly JsonObject DefaultCredit =
+        JsonSerializer.SerializeToNode(new ArtistCreditMetadata { Name = "" })!.AsObject();
 }
 
 internal static class CatalogVerificationMethods

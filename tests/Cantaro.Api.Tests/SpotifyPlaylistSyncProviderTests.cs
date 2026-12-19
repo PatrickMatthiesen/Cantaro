@@ -10,12 +10,14 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed class SpotifyPlaylistSyncProviderTests
+public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTestBase
 {
     private static readonly DateTimeOffset Now = new(2026, 9, 29, 12, 0, 0, TimeSpan.Zero);
 
@@ -145,6 +147,111 @@ public sealed class SpotifyPlaylistSyncProviderTests
         Assert.Equal([(HttpMethod.Post, "/api/token"), (HttpMethod.Get, "/v1/search")], scope.Handler.Requests);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TracklessSearchMatch_CannotReassignAcknowledgedSpotifySlot(bool resumeFromCheckpoint)
+    {
+        const string acknowledgedId = "acknowledged-track";
+        const string acknowledgedTitle = "Already on the playlist";
+        const string unrelatedId = "new-destination";
+        const string unrelatedTitle = "Different recording";
+        await using var scope = await TestScope.CreateAsync(coordinateSync: true);
+        var db = scope.Db;
+        var pending = await scope.AddUnmatchedEntriesAsync(2);
+        var playlist = await db.Playlists.SingleAsync();
+        playlist.Name = "Playlist";
+        playlist.SyncEnabled = true;
+        var observations = await db.TrackObservations.OrderBy(item => item.ExternalId).ToArrayAsync();
+        observations[0].Title = acknowledgedTitle;
+        observations[1].Title = unrelatedTitle;
+        foreach (var observation in observations) observation.DurationSeconds = 180;
+        pending[0].Position = 1;
+        pending[1].Position = 2;
+
+        var originalTrack = new Track { Id = Guid.NewGuid() };
+        var catalogItem = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "spotify", ExternalId = acknowledgedId,
+            FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts
+            {
+                Title = acknowledgedTitle, Artist = "Artist", DurationSeconds = 180
+            }),
+            VisibilityState = CatalogVisibility.Public, VerificationMethod = CatalogVerificationMethods.SpotifyApplication,
+            VerifiedAt = DateTimeOffset.UtcNow.AddMinutes(-1), RevalidateAfter = DateTimeOffset.UtcNow.AddDays(1), Revision = 1
+        };
+        var originalObservation = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = playlist.UserId, SourceType = "spotify", ExternalId = acknowledgedId,
+            TrackId = originalTrack.Id, MatchStatus = TrackMatchingStatuses.Matched
+        };
+        ObservationInput.SetPublic(originalObservation, catalogItem);
+        ObservationInput.RecordMatch(originalObservation, new(ObservationMatchKind.OwnerSource));
+        var originalEntry = new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = playlist.UserId, PlaylistId = playlist.Id,
+            TrackId = originalTrack.Id, TrackObservationId = originalObservation.Id, TrackObservation = originalObservation
+        };
+        var link = new ServicePlaylistMapping
+        {
+            Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = playlist.UserId, Service = "spotify",
+            ServicePlaylistId = "playlist1", ConnectedServiceAccountId = scope.Account.ConnectedServiceAccountId,
+            ExternalAccountId = "spotify-user", SyncMode = "bidirectional", State = "active", BaselineName = playlist.Name
+        };
+        var receipt = PlaylistSyncItem.From(originalEntry) with
+        {
+            ExternalId = acknowledgedId, Service = link.Service, DestinationBinding = PlaylistDestinationBinding.From(link, originalEntry)
+        };
+        link.BaselineJson = new PlaylistSyncBaseline([receipt]).Serialize();
+        db.AddRange(originalTrack, catalogItem, originalObservation, originalEntry, link);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var tracks = new Dictionary<string, string> { [acknowledgedId] = acknowledgedTitle, [unrelatedId] = unrelatedTitle };
+        scope.Handler.Tracks = [(acknowledgedId, acknowledgedTitle)];
+        scope.Handler.SearchTracks = tracks;
+        var writer = new StubPlaylistWriter(scope.Handler, tracks);
+        var coordinator = new PlaylistSyncCoordinator(db, [scope.Provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+
+        if (resumeFromCheckpoint)
+        {
+            scope.Handler.UnavailableSearchTitle = unrelatedTitle;
+            await coordinator.RunAsync(playlist.UserId, playlist.Id, link.Service, default);
+            var interrupted = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+            Assert.NotNull(interrupted.LastError);
+            var progress = PlaylistMatchingProgress.Read(interrupted.MatchingProgressJson);
+            Assert.True(progress.ContainsKey(pending[0].Id), interrupted.LastError);
+            Assert.Null(progress[pending[0].Id].ExternalId);
+            Assert.DoesNotContain(pending[1].Id, progress.Keys);
+            Assert.Empty(writer.Writes);
+            scope.Handler.UnavailableSearchTitle = null;
+            db.ChangeTracker.Clear();
+        }
+
+        await coordinator.RunAsync(playlist.UserId, playlist.Id, link.Service, default);
+
+        var saved = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.True(saved.LastSyncStatus == "partial", saved.LastError);
+        Assert.Equal(1, saved.UnresolvedCount);
+        var persistedCatalog = await db.ProviderCatalogItems.AsNoTracking().SingleAsync(item => item.Id == catalogItem.Id);
+        Assert.Null(persistedCatalog.TrackId);
+        Assert.Equal([acknowledgedId, unrelatedId], Assert.Single(writer.Writes));
+        Assert.Null((await db.PlaylistEntries.AsNoTracking().SingleAsync(entry => entry.Id == pending[0].Id)).TrackId);
+        Assert.Null((await db.TrackObservations.AsNoTracking().SingleAsync(item => item.Id == observations[0].Id)).TrackId);
+        Assert.Equal(receipt, Assert.Single(PlaylistSyncBaseline.Parse(saved.BaselineJson)!.Items,
+            item => item.ExternalId == acknowledgedId));
+        Assert.DoesNotContain(PlaylistMatchingProgress.Read(saved.MatchingProgressJson),
+            pair => pair.Key != originalEntry.Id && pair.Value.ExternalId == acknowledgedId);
+        Assert.Single(scope.Handler.SearchQueries, query => query.Contains(acknowledgedTitle, StringComparison.OrdinalIgnoreCase));
+
+        db.ChangeTracker.Clear();
+        var snapshot = await scope.Provider.ReadAsync(scope.Account, link.ServicePlaylistId, default);
+        var retained = Assert.Single(snapshot.Tracks, item => item.ExternalId == acknowledgedId);
+        Assert.Equal((originalTrack.Id, originalObservation.Id), (retained.TrackId, retained.ObservationId));
+        Assert.NotNull(Assert.Single(snapshot.Tracks, item => item.ExternalId == unrelatedId).TrackId);
+    }
+
     [Fact]
     public async Task AccountReadsKeepDifferentOwnersSnapshotsSeparate()
     {
@@ -262,6 +369,292 @@ public sealed class SpotifyPlaylistSyncProviderTests
         };
     }
 
+    [Fact]
+    public async Task PlaylistRead_RefreshesOnlyReadableAcknowledgedExpiredRecordsAndDeduplicatesRequests()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        await scope.AddAcknowledgedCatalogAsync("playlist1",
+            [("expired", true), ("fresh", false), ("expired", true), ("absent", true)]);
+        await scope.AddAcknowledgedCatalogAsync("otherplaylist", [("unrelated", true)]);
+        scope.Handler.Tracks =
+        [
+            ("expired", "Private title"), ("fresh", "Private title"), ("expired", "Private title"),
+            ("unrelated", "Private title"), ("newitem", "Private title")
+        ];
+        var before = await scope.Db.ProviderCatalogItems.AsNoTracking().ToDictionaryAsync(item => item.ExternalId);
+
+        var snapshot = await scope.Provider.ReadAsync(scope.Account, "playlist1", default);
+
+        Assert.Equal(["expired"], scope.Handler.CatalogRequests);
+        Assert.Equal(before["expired"].TrackId, snapshot.Tracks[0].TrackId);
+        Assert.Equal(snapshot.Tracks[0].TrackId, snapshot.Tracks[2].TrackId);
+        var after = await scope.Db.ProviderCatalogItems.AsNoTracking().ToDictionaryAsync(item => item.ExternalId);
+        Assert.Equal(before["expired"].Revision, after["expired"].Revision);
+        Assert.True(after["expired"].RevalidateAfter > DateTimeOffset.UtcNow);
+        Assert.Equal("Catalog expired", ProviderCatalogPolicy.ReadFacts(after["expired"], DateTimeOffset.UtcNow)?.Title);
+        Assert.All(new[] { "fresh", "absent", "unrelated" }, id =>
+            Assert.Equal(before[id].RevalidateAfter, after[id].RevalidateAfter));
+        Assert.False(after.ContainsKey("newitem"));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task PlaylistRead_StopsCatalogLookupAcrossReadsOfTheSameSyncOnProviderFailure(HttpStatusCode status)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true), ("later", true)]);
+        scope.Handler.Tracks = [("expired", "Private title"), ("later", "Private title"), ("newitem", "Private title")];
+        scope.Handler.CatalogFailures["expired"] = status;
+        var before = await scope.Db.ProviderCatalogItems.AsNoTracking().ToDictionaryAsync(item => item.ExternalId);
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var read = await scope.Provider.ReadAsync(scope.Account, "playlist1", default);
+            Assert.All(read.Tracks.Take(2), item => Assert.NotNull(item.ReadScope?.DeferredSpotify));
+            Assert.NotNull(read.Tracks[2].TrackId);
+            if (attempt == 0 && status == HttpStatusCode.TooManyRequests)
+            {
+                var rateLimit = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                    scope.Provider.ReadAsync(scope.Account, "playlist1", default));
+                Assert.Equal(429, rateLimit.StatusCode);
+                scope.CatalogClock.Advance(TimeSpan.FromHours(2));
+            }
+        }
+
+        Assert.Equal(["expired"], scope.Handler.CatalogRequests);
+        var after = await scope.Db.ProviderCatalogItems.AsNoTracking().ToDictionaryAsync(item => item.ExternalId);
+        Assert.All(before.Keys, id => Assert.Equal(before[id].RevalidateAfter, after[id].RevalidateAfter));
+
+        scope.Handler.CatalogFailures.Clear();
+        await scope.Db.Playlists.Where(item => item.Id == link.PlaylistId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(playlist => playlist.SyncLeaseId, Guid.NewGuid()));
+        var next = await scope.Provider.ReadAsync(scope.Account, "playlist1", default);
+        Assert.Equal(["expired", "expired", "later"], scope.Handler.CatalogRequests);
+        Assert.All(next.Tracks, item => Assert.Null(item.ReadScope));
+    }
+
+    [Fact]
+    public async Task PlaylistRead_DoesNotRetryRateLimitedCatalogTokenRequest()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true)]);
+        scope.Handler.Tracks = [("expired", "Private title")];
+        scope.CatalogClock.Advance(TimeSpan.FromHours(2));
+        scope.Handler.Requests.Clear();
+        scope.Handler.CatalogTokenStatus = HttpStatusCode.TooManyRequests;
+
+        var snapshot = await scope.Provider.ReadAsync(scope.Account, "playlist1", default);
+
+        Assert.NotNull(Assert.Single(snapshot.Tracks).ReadScope?.DeferredSpotify);
+        Assert.Single(scope.Handler.Requests, request => request.Path == "/api/token");
+        Assert.Empty(scope.Handler.CatalogRequests);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlaylistRead_DoesNotRefreshPendingOrWrongAccountReceipts(bool pending)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true)]);
+        scope.Handler.Tracks = [("expired", "Private title")];
+        if (pending)
+        {
+            link.PendingWriteJson = link.BaselineJson;
+            link.BaselineJson = null;
+        }
+        else
+        {
+            var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+            var receipt = Assert.Single(baseline.Items);
+            baseline.Items[0] = receipt with
+            {
+                DestinationBinding = receipt.DestinationBinding! with { ExternalAccountId = "different-user" }
+            };
+            link.BaselineJson = baseline.Serialize();
+        }
+        await scope.Db.SaveChangesAsync();
+
+        var outcome = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Provider.ReadAsync(scope.Account, "playlist1", default));
+
+        Assert.Equal("remote_changed", outcome.Code);
+        Assert.Empty(scope.Handler.CatalogRequests);
+        var stored = await scope.Db.ProviderCatalogItems.AsNoTracking().SingleAsync();
+        Assert.True(stored.RevalidateAfter < DateTimeOffset.UtcNow);
+    }
+
+    [Fact]
+    public async Task PlaylistRead_RejectsConflictedAcknowledgedCatalogWithoutRefreshingIt()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true)]);
+        scope.Handler.Tracks = [("expired", "Private title")];
+        await scope.Db.ProviderCatalogItems.ExecuteUpdateAsync(setters => setters
+            .SetProperty(item => item.AssociationState, RecordingAssociationState.Conflicted));
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Provider.ReadAsync(scope.Account, "playlist1", default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Empty(scope.Handler.CatalogRequests);
+    }
+
+    [Fact]
+    public async Task PlaylistRead_RejectsMismatchedExactReceiptRevisionWithoutRefreshingIt()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true)]);
+        scope.Handler.Tracks = [("expired", "Private title")];
+        var catalog = await scope.Db.ProviderCatalogItems.AsNoTracking().SingleAsync();
+        var observation = await scope.Db.TrackObservations.SingleAsync(item => item.SourceType == "spotify");
+        ObservationInput.RecordMatch(observation, new(ObservationMatchKind.ExactProvider,
+            catalog.Id, CatalogRevision: catalog.Revision - 1));
+        await scope.Db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Provider.ReadAsync(scope.Account, "playlist1", default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Empty(scope.Handler.CatalogRequests);
+        var stored = await scope.Db.ProviderCatalogItems.AsNoTracking().SingleAsync();
+        Assert.Equal(catalog.RevalidateAfter, stored.RevalidateAfter);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.OK)]
+    public async Task PlaylistRead_RejectsWithdrawalOrChangedCatalogFactsOnFirstAndLaterReads(HttpStatusCode status)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true)]);
+        scope.Handler.Tracks = [("expired", "Private title"), ("newitem", "Private title")];
+        if (status == HttpStatusCode.OK)
+            scope.Handler.CatalogTitles["expired"] = "Different recording";
+        else
+            scope.Handler.CatalogFailures["expired"] = status;
+        var before = await scope.Db.ProviderCatalogItems.AsNoTracking().SingleAsync();
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                scope.Provider.ReadAsync(scope.Account, "playlist1", default));
+            Assert.Equal("remote_changed", error.Code);
+        }
+
+        Assert.Equal(["expired"], scope.Handler.CatalogRequests);
+        var after = await scope.Db.ProviderCatalogItems.AsNoTracking().SingleAsync();
+        Assert.True(after.Revision > before.Revision);
+        Assert.Equal(before.AssociationFactsRevision, after.AssociationFactsRevision);
+        Assert.Equal(before.TrackId, after.TrackId);
+        Assert.Equal(status == HttpStatusCode.NotFound ? CatalogVisibility.Withdrawn : CatalogVisibility.Public,
+            after.VisibilityState);
+        Assert.False(await scope.Db.TrackObservations.AnyAsync(item => item.ExternalId == "newitem"));
+    }
+
+    [Fact]
+    public async Task PlaylistRead_CapsCatalogLookupsAcrossRepeatedReadsOfOneSync()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        var items = Enumerable.Range(0, SpotifyPlaylistCatalogRefresh.MaxLookups + 1)
+            .Select(index => ($"catalog{index}", true)).ToArray();
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", [.. items, items[^1]]);
+        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.TakeLast(2).ToArray();
+        scope.Handler.Tracks = [.. items.Select(item => (item.Item1, "Private title")), ("newitem", "New title"),
+            (items[^1].Item1, "Private title")];
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var snapshot = await scope.Provider.ReadAsync(scope.Account, "playlist1", default);
+            var deferred = new[] { snapshot.Tracks[^3], snapshot.Tracks[^1] };
+            Assert.Equal(receipts, deferred.Select(item => item.ReadScope?.DeferredSpotify?.Receipt));
+            Assert.All(deferred, item =>
+            {
+                Assert.Null(item.TrackId);
+                Assert.Null(item.ObservationId);
+                Assert.Null(item.DestinationBinding);
+            });
+            Assert.NotNull(snapshot.Tracks[^2].TrackId);
+
+            var incoming = snapshot.Tracks.Select(item => PlaylistSyncItem.From(item, "spotify")).ToList();
+            var confirmed = new HashSet<Guid>();
+            await PlaylistDestinationReadBindings.BindAsync(scope.Db, link, scope.Account, incoming, default, confirmed);
+            Assert.All(receipts, receipt => Assert.Contains(receipt.DestinationBinding!.EntryId, confirmed));
+
+            incoming[^1] = incoming[^3];
+            var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                PlaylistDestinationReadBindings.BindAsync(scope.Db, link, scope.Account, incoming, default));
+            Assert.Equal("remote_changed", error.Code);
+        }
+
+        Assert.Equal(items.Take(SpotifyPlaylistCatalogRefresh.MaxLookups).Select(item => item.Item1),
+            scope.Handler.CatalogRequests);
+    }
+
+    [Theory]
+    [InlineData("removed occurrence")]
+    [InlineData("added occurrence")]
+    [InlineData("reused entry")]
+    [InlineData("wrong mapping")]
+    public async Task PlaylistRead_RejectsAmbiguousExpiredDuplicatesWithoutRefreshing(string change)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true), ("expired", true)]);
+        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+        var count = change == "removed occurrence" ? 1 : change == "added occurrence" ? 3 : 2;
+        scope.Handler.Tracks = [.. Enumerable.Repeat(("expired", "Private title"), count), ("newitem", "New title")];
+        if (change == "reused entry") baseline.Items[1] = baseline.Items[0];
+        if (change == "wrong mapping")
+            baseline.Items[1] = baseline.Items[1] with
+            {
+                DestinationBinding = baseline.Items[1].DestinationBinding! with { MappingId = Guid.NewGuid() }
+            };
+        link.BaselineJson = baseline.Serialize();
+        await scope.Db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Provider.ReadAsync(scope.Account, "playlist1", default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Empty(scope.Handler.CatalogRequests);
+        Assert.False(await scope.Db.TrackObservations.AnyAsync(item => item.ExternalId == "newitem"));
+    }
+
+    [Fact]
+    public async Task Sync_PreservesExpiredDuplicateEntriesAndReceiptsWithoutExportingToSpotify()
+    {
+        await using var scope = await TestScope.CreateAsync(coordinateSync: true);
+        var link = await scope.AddAcknowledgedCatalogAsync("playlist1", [("expired", true), ("expired", true)]);
+        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var entries = await scope.Db.PlaylistEntries.AsNoTracking().OrderBy(entry => entry.Position).ToArrayAsync();
+        link.DesiredName = "New name";
+        await scope.Db.SaveChangesAsync();
+        scope.Db.ChangeTracker.Clear();
+        scope.Handler.Tracks = [("expired", "Private title"), ("newitem", "New title"), ("expired", "Private title")];
+        scope.Handler.CatalogFailures["expired"] = HttpStatusCode.ServiceUnavailable;
+        var writer = new StubPlaylistWriter(scope.Handler, new Dictionary<string, string>());
+        var coordinator = new PlaylistSyncCoordinator(scope.Db, [scope.Provider], [writer], TimeProvider.System,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+
+        await coordinator.RunAsync(link.UserId, link.PlaylistId, link.Service, default);
+
+        var saved = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.True(saved.LastSyncStatus == "partial", saved.LastError);
+        var acknowledged = PlaylistSyncBaseline.Parse(saved.BaselineJson)!.Items;
+        Assert.Equal(new[] { "expired", "newitem", "expired" }, acknowledged.Select(item => item.ExternalId));
+        Assert.Equal(receipts, acknowledged.Where(item => item.ExternalId == "expired"));
+        var current = await scope.Db.PlaylistEntries.AsNoTracking().OrderBy(entry => entry.Position).ToArrayAsync();
+        Assert.Equal(3, current.Length);
+        Assert.Equal(entries.Select(entry => (entry.Id, entry.TrackObservationId)),
+            current.Where(entry => entry.TrackId == entries[0].TrackId).Select(entry => (entry.Id, entry.TrackObservationId)));
+        Assert.Empty(writer.Writes);
+        Assert.DoesNotContain(scope.Handler.Requests, request => request.Method == HttpMethod.Put);
+        Assert.Empty(scope.Handler.SearchQueries);
+        Assert.False(await scope.Db.PlaylistExportAttempts.AnyAsync());
+        Assert.Equal(["expired"], scope.Handler.CatalogRequests);
+    }
+
     private sealed class TestScope : IAsyncDisposable
     {
         private readonly SqliteConnection _connection;
@@ -271,7 +664,8 @@ public sealed class SpotifyPlaylistSyncProviderTests
 
         private TestScope(SqliteConnection connection, HttpClient httpClient,
             ApplicationDbContext dbContext, TokenEncryptionService encryption,
-            PlaylistHandler handler, SpotifyPlaylistSyncProvider provider, PlatformAccountContext account)
+            PlaylistHandler handler, SpotifyPlaylistSyncProvider provider, PlatformAccountContext account,
+            ProviderCatalogAcquisition catalog, FakeTimeProvider catalogClock)
         {
             _connection = connection;
             _httpClient = httpClient;
@@ -280,12 +674,89 @@ public sealed class SpotifyPlaylistSyncProviderTests
             Handler = handler;
             Provider = provider;
             Account = account;
+            Catalog = catalog;
+            CatalogClock = catalogClock;
         }
 
         public ApplicationDbContext Db => _dbContext;
         public PlaylistHandler Handler { get; }
         public SpotifyPlaylistSyncProvider Provider { get; }
         public PlatformAccountContext Account { get; }
+        public FakeTimeProvider CatalogClock { get; }
+        private ProviderCatalogAcquisition Catalog { get; }
+
+        public async Task<ServicePlaylistMapping> AddAcknowledgedCatalogAsync(string remoteId,
+            (string Id, bool Expired)[] tracks)
+        {
+            var playlist = new Playlist
+            {
+                Id = Guid.NewGuid(), UserId = Account.UserId, Name = "Source",
+                CreatedAt = Now, UpdatedAt = Now, SyncLeaseId = Guid.NewGuid(),
+                AllowDuplicateTracks = tracks.Select(track => track.Id).Distinct().Count() != tracks.Length
+            };
+            var link = new ServicePlaylistMapping
+            {
+                Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = Account.UserId,
+                ConnectedServiceAccountId = Account.ConnectedServiceAccountId, ExternalAccountId = "spotify-user",
+                Service = "spotify", ServicePlaylistId = remoteId, SyncMode = "bidirectional"
+            };
+            Db.Playlists.Add(playlist);
+            Db.ServicePlaylistMappings.Add(link);
+            var baseline = new List<PlaylistSyncItem>();
+            var identities = new Dictionary<string, (Guid TrackId, Guid ObservationId, Guid LocalObservationId)>(StringComparer.Ordinal);
+            foreach (var (id, expired) in tracks)
+            {
+                if (identities.TryGetValue(id, out var identity))
+                {
+                    AddEntry(id, identity);
+                    continue;
+                }
+                var seeded = (await Catalog.EnsureSpotifyAsync(id, default))!;
+                var item = await Db.ProviderCatalogItems.SingleAsync(row => row.Id == seeded.Id);
+                var track = new Track { Id = Guid.NewGuid(), CreatedAt = Now, UpdatedAt = Now };
+                Db.Tracks.Add(track);
+                Assert.True(await new ProviderRecordingAssociations(Db)
+                    .TryAssociateAsync(track, item, null, providerOrigin: true, default));
+                if (expired)
+                {
+                    item.VerifiedAt = DateTimeOffset.UtcNow.AddDays(-31);
+                    item.RevalidateAfter = DateTimeOffset.UtcNow.AddDays(-1);
+                }
+                var observation = new TrackObservation
+                {
+                    Id = Guid.NewGuid(), OwnerUserId = Account.UserId, SourceType = "spotify", ExternalId = id,
+                    MatchStatus = TrackMatchingStatuses.Pending
+                };
+                ObservationInput.SetPublic(observation, item);
+                ProviderRecordingAssociations.SetExactResult(observation, item);
+                var local = new TrackObservation
+                {
+                    Id = Guid.NewGuid(), OwnerUserId = Account.UserId, SourceType = "youtube", ExternalId = id,
+                    TrackId = track.Id, InputKind = ObservationInputKind.Private, Title = "Local title",
+                    MatchStatus = TrackMatchingStatuses.Matched
+                };
+                Db.TrackObservations.AddRange(observation, local);
+                identity = (track.Id, observation.Id, local.Id);
+                identities.Add(id, identity);
+                AddEntry(id, identity);
+            }
+            link.BaselineJson = new PlaylistSyncBaseline(baseline).Serialize();
+            await Db.SaveChangesAsync();
+            Handler.CatalogRequests.Clear();
+            return link;
+
+            void AddEntry(string id, (Guid TrackId, Guid ObservationId, Guid LocalObservationId) identity)
+            {
+                var entry = new PlaylistEntry
+                {
+                    Id = Guid.NewGuid(), PlaylistId = playlist.Id, OwnerUserId = Account.UserId, TrackId = identity.TrackId,
+                    TrackObservationId = identity.LocalObservationId, Position = baseline.Count, AddedAt = Now
+                };
+                Db.PlaylistEntries.Add(entry);
+                baseline.Add(new(identity.TrackId, identity.ObservationId, id, "spotify",
+                    PlaylistDestinationBinding.From(link, entry) with { ObservationTrackId = identity.TrackId }));
+            }
+        }
 
         public Task ChangeTokenAsync(string token, long version)
         {
@@ -362,14 +833,14 @@ public sealed class SpotifyPlaylistSyncProviderTests
             return entries;
         }
 
-        public static async Task<TestScope> CreateAsync()
+        public static async Task<TestScope> CreateAsync(bool coordinateSync = false)
         {
             var connectionString = $"Data Source=spotify-sync-provider-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
             var connection = new SqliteConnection(connectionString);
             await connection.OpenAsync();
             var dbOptions = new DbContextOptionsBuilder<ApplicationDbContext>()
                 .UseSqlite(connectionString).Options;
-            var dbContext = new ApplicationDbContext(dbOptions);
+            var dbContext = coordinateSync ? new SqliteReviewDbContext(dbOptions) : new ApplicationDbContext(dbOptions);
             await dbContext.Database.EnsureCreatedAsync();
             const int userId = 87;
             dbContext.Users.Add(new User
@@ -398,20 +869,23 @@ public sealed class SpotifyPlaylistSyncProviderTests
             {
                 ClientId = "client", ClientSecret = "secret"
             });
-            var apiClient = new SpotifyApiClient(httpClient, spotifyOptions, new NoDelay());
+            var catalogClock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+            var apiClient = new SpotifyApiClient(httpClient, spotifyOptions, new NoDelay(), new SpotifyCooldown(catalogClock));
             var scopeFactory = new SpotifyTestServiceScopeFactory(dbOptions);
             var tokenManager = new SpotifyTokenManager(dbContext, apiClient, encryption,
                 new FixedTimeProvider(), scopeFactory);
-            var catalogTokens = new SpotifyCatalogTokenProvider(apiClient, spotifyOptions, TimeProvider.System,
+            var catalogTokens = new SpotifyCatalogTokenProvider(apiClient, spotifyOptions, catalogClock,
                 new SpotifyCatalogTokenCache());
-            var searchProvider = new SpotifySearchProvider(apiClient, catalogTokens);
             var publicCatalog = new ProviderCatalogAcquisition(new ProviderCatalogStore(scopeFactory, TimeProvider.System),
                 apiClient, catalogTokens, TimeProvider.System);
+            var searchProvider = new SpotifySearchProvider(apiClient, catalogTokens,
+                catalogAcquisition: coordinateSync ? publicCatalog : null);
             var provider = new SpotifyPlaylistSyncProvider(dbContext, apiClient, tokenManager,
-                [searchProvider], null!, null!,
+                [searchProvider], new TrackMatchingService(dbContext, [], NullLogger<TrackMatchingService>.Instance),
+                new PlaylistCanonicalReconciliationService(dbContext),
                 Options.Create(new TrackMatchingOptions()), publicCatalog);
             return new TestScope(connection, httpClient, dbContext, encryption, handler, provider,
-                new PlatformAccountContext(userId, account.Id));
+                new PlatformAccountContext(userId, account.Id), publicCatalog, catalogClock);
         }
 
         public async ValueTask DisposeAsync()
@@ -422,14 +896,44 @@ public sealed class SpotifyPlaylistSyncProviderTests
         }
     }
 
+    private sealed class StubPlaylistWriter(PlaylistHandler handler, IReadOnlyDictionary<string, string> tracks) : IPlaylistWriter
+    {
+        public string PlatformId => "spotify";
+        public List<string[]> Writes { get; } = [];
+
+        public Task ValidateCreationAsync(PlatformAccountContext account, CancellationToken ct)
+            => throw new InvalidOperationException("The Spotify link is already active.");
+
+        public Task<string> CreatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken ct)
+            => throw new InvalidOperationException("The Spotify link is already active.");
+
+        public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId, CancellationToken ct)
+            => Task.CompletedTask;
+
+        public Task ReconcileAsync(PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
+            PlaylistRemoteSnapshot expected, CancellationToken ct)
+        {
+            Writes.Add(trackIds.ToArray());
+            handler.Tracks = trackIds.Select(id => (id, tracks[id])).ToArray();
+            return Task.CompletedTask;
+        }
+    }
+
     private sealed class PlaylistHandler : HttpMessageHandler
     {
         public string? TrackTitle { get; set; }
         public string? SearchTrackTitle { get; set; }
+        public IReadOnlyDictionary<string, string>? SearchTracks { get; set; }
+        public string? UnavailableSearchTitle { get; set; }
+        public List<string> SearchQueries { get; } = [];
         public IReadOnlyList<(string Id, string Title)>? Tracks { get; set; }
         public string ProfileId { get; set; } = "spotify-user";
         public List<string> ProfileRequests { get; } = [];
         public List<(HttpMethod Method, string Path)> Requests { get; } = [];
+        public List<string> CatalogRequests { get; } = [];
+        public HttpStatusCode CatalogTokenStatus { get; set; } = HttpStatusCode.OK;
+        public Dictionary<string, HttpStatusCode> CatalogFailures { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> CatalogTitles { get; } = new(StringComparer.Ordinal);
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken)
@@ -442,18 +946,36 @@ public sealed class SpotifyPlaylistSyncProviderTests
                 return Task.FromResult(Json(HttpStatusCode.OK, new { id = ProfileId }));
             }
             if (request.Method == HttpMethod.Post && path == "/api/token")
-                return Task.FromResult(Json(HttpStatusCode.OK,
-                    new { access_token = "catalogue-token", expires_in = 3600, token_type = "Bearer" }));
+                return Task.FromResult(CatalogTokenStatus == HttpStatusCode.OK
+                    ? Json(HttpStatusCode.OK, new { access_token = "catalogue-token", expires_in = 3600, token_type = "Bearer" })
+                    : Json(CatalogTokenStatus, new { error = "token_failed" }));
+            if (request.Method == HttpMethod.Get && path.StartsWith("/v1/tracks/", StringComparison.Ordinal))
+            {
+                Assert.Equal("catalogue-token", request.Headers.Authorization?.Parameter);
+                var id = path["/v1/tracks/".Length..];
+                CatalogRequests.Add(id);
+                if (CatalogFailures.TryGetValue(id, out var status))
+                    return Task.FromResult(Json(status, new { error = new { status = (int)status } }));
+                return Task.FromResult(Json(HttpStatusCode.OK, new
+                {
+                    id, name = CatalogTitles.GetValueOrDefault(id, $"Catalog {id}"), type = "track", duration_ms = 180000,
+                    artists = new[] { new { id = "artist", name = "Artist" } },
+                    external_urls = new { spotify = $"https://open.spotify.com/track/{id}" }
+                }));
+            }
             if (request.Method == HttpMethod.Get && path == "/v1/search")
             {
-                object[] items = SearchTrackTitle is null ? [] :
-                [
-                    new
-                    {
-                        id = "destination-track", name = SearchTrackTitle, type = "track", duration_ms = 180000,
-                        artists = new[] { new { id = "artist", name = "Artist" } }
-                    }
-                ];
+                var query = QueryHelpers.ParseQuery(request.RequestUri.Query)["q"].ToString();
+                SearchQueries.Add(query);
+                if (UnavailableSearchTitle is not null && query.Contains(UnavailableSearchTitle, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult(Json(HttpStatusCode.ServiceUnavailable, new { error = new { status = 503 } }));
+                var tracks = SearchTracks?.Where(track => query.Contains(track.Value, StringComparison.OrdinalIgnoreCase))
+                    ?? (SearchTrackTitle is null ? [] : [new KeyValuePair<string, string>("destination-track", SearchTrackTitle)]);
+                var items = tracks.Select(track => new
+                {
+                    id = track.Key, name = track.Value, type = "track", duration_ms = 180000,
+                    artists = new[] { new { id = "artist", name = "Artist" } }
+                });
                 return Task.FromResult(Json(HttpStatusCode.OK,
                     new { tracks = new { items } }));
             }
@@ -492,11 +1014,6 @@ public sealed class SpotifyPlaylistSyncProviderTests
             {
                 Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
             };
-    }
-
-    private sealed class NoDelay : ISpotifyRetryDelay
-    {
-        public Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class FixedTimeProvider : TimeProvider

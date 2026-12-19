@@ -168,6 +168,16 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
         await db.TrackObservations.AnyAsync(row => row.OwnerUserId == ownerUserId && row.SourceType == sourceType
             && row.ExternalId == externalId && row.MatchStatus == TrackMatchingStatuses.NotMusic, ct);
 
+    internal static bool ConflictsWithCatalogRevision(TrackObservation observation, ProviderCatalogItem source)
+    {
+        var match = ObservationInput.ReadMatchProvenance(observation);
+        if (match?.Kind == ObservationMatchKind.Invalidated) return true;
+        if (match?.CatalogItemId != source.Id) return false;
+        // SetExactResult pins the item. The verified association carries its facts revision.
+        if (match.Kind == ObservationMatchKind.ExactProvider && match.CatalogRevision is null) return false;
+        return match.CatalogRevision != source.Revision;
+    }
+
     public static void SetExactResult(TrackObservation observation, ProviderCatalogItem source)
     {
         observation.TrackId = source.TrackId;

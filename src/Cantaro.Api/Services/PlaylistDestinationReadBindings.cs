@@ -10,7 +10,8 @@ internal static class PlaylistDestinationReadBindings
 {
     public static async Task<IReadOnlyList<PlaylistRemoteTrack>> BindReadAsync(ApplicationDbContext db,
         PlatformAccountContext account, string service, string playlistId,
-        IReadOnlyList<PlaylistRemoteTrack> incoming, CancellationToken ct)
+        IReadOnlyList<PlaylistRemoteTrack> incoming, CancellationToken ct,
+        ISet<int>? ownedYouTubeReferenceSlots = null)
     {
         // Inactive links retain export provenance. Losing authority to write
         // must not turn our previous exports into independent catalog evidence.
@@ -33,13 +34,20 @@ internal static class PlaylistDestinationReadBindings
                 unavailableMembership.UnionWith(ReadMembership(link).Select(item => item.ExternalId).OfType<string>());
             // Validate each receipt against the raw read. A previous mapping's
             // entry binding is never input to another mapping's validator.
-            var candidate = await BindAsync(db, link, account, original, ct, rawRead: incoming);
+            var sourceSlots = ownedYouTubeReferenceSlots is null ? null : new HashSet<int>();
+            var candidate = await BindAsync(db, link, account, original, ct, rawRead: incoming,
+                ownedYouTubeReferenceSlots: sourceSlots);
             for (var index = 0; index < candidate.Count; index++)
             {
                 var item = candidate[index];
                 if (item.DestinationBinding is null) continue;
                 if (bound[index] is { } previous)
                 {
+                    // More than one mapping can retain membership for a remote slot.
+                    // Neither mapping then establishes the original source on its own.
+                    ownedYouTubeReferenceSlots?.Remove(index);
+                    if (previous.ReadScope?.DeferredSpotify is not null || item.ReadScope?.DeferredSpotify is not null)
+                        throw ChangedBinding();
                     if (previous.TrackId != item.TrackId)
                     {
                         if (incoming[index].IsAvailable) throw ChangedBinding();
@@ -50,16 +58,23 @@ internal static class PlaylistDestinationReadBindings
                     // Choose consistently without depending on mapping GUIDs.
                     if (Nullable.Compare(previous.ObservationId, item.ObservationId) <= 0) continue;
                 }
+                else if (sourceSlots?.Contains(index) == true)
+                    ownedYouTubeReferenceSlots!.Add(index);
                 bound[index] = item;
             }
         }
         return incoming.Select((item, index) =>
         {
             if (!conflictedSlots.Contains(index) && bound[index] is { } source)
+            {
+                if (source.ReadScope?.DeferredSpotify is not null)
+                    return item with { TrackId = null, ObservationId = null, DestinationBinding = null,
+                        ReadScope = source.ReadScope };
                 return item with { TrackId = source.TrackId, ObservationId = source.ObservationId,
                     DestinationBinding = null, ReadScope = new(account.UserId, account.ConnectedServiceAccountId,
                         source.DestinationBinding!.ExternalAccountId, service, playlistId,
                         source.DestinationBinding.ObservationTrackId) };
+            }
             // A stale local observation must not change the identity acknowledged
             // for an unavailable slot. Leave that slot opaque to reconciliation.
             if (!item.IsAvailable && (conflictedSlots.Contains(index) || unavailableMembership.Contains(item.ExternalId)))
@@ -72,11 +87,16 @@ internal static class PlaylistDestinationReadBindings
     public static async Task<List<PlaylistSyncItem>> BindAsync(ApplicationDbContext db, ServicePlaylistMapping link,
         PlatformAccountContext account, List<PlaylistSyncItem> incoming, CancellationToken ct,
         HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null,
-        IReadOnlyList<PlaylistRemoteTrack>? rawRead = null)
+        IReadOnlyList<PlaylistRemoteTrack>? rawRead = null, ISet<int>? ownedYouTubeReferenceSlots = null,
+        PlaylistRemoteSnapshot? spotifyAliasRead = null)
     {
         var retainedRead = rawRead is not null;
         if (!(retainedRead ? PlaylistDestinationIdentityEvidence.IsReadAccount(link, account, link.Service)
-            : PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, link.Service))) return incoming;
+            : PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, link.Service)))
+        {
+            if (incoming.Any(item => item.ReadScope?.DeferredSpotify is not null)) throw ChangedBinding();
+            return incoming;
+        }
         var protectedIds = retainedRead ? ProtectedIds(link) : [];
         var entries = await db.PlaylistEntries.AsNoTracking().Where(item => item.PlaylistId == link.PlaylistId)
             .Include(item => item.Track).ThenInclude(track => track!.ProviderItems)
@@ -90,7 +110,7 @@ internal static class PlaylistDestinationReadBindings
 
         if (!retainedRead)
         {
-            foreach (var item in incoming.Where(item => item.ReadScope is not null))
+            foreach (var item in incoming.Where(item => item.ReadScope is { DeferredSpotify: null }))
             {
                 var scope = item.ReadScope!;
                 if (scope.UserId != link.UserId || scope.ConnectedServiceAccountId != link.ConnectedServiceAccountId
@@ -111,7 +131,17 @@ internal static class PlaylistDestinationReadBindings
         // They do not authorize exporting an absent destination after a proof expires.
         var savedMembership = ReadMembership(link);
         var membership = acknowledged ?? savedMembership;
-        var scopedReads = incoming.Where(item => item.ReadScope is not null).ToArray();
+        // Recovery requires an unambiguous receipt from the original baseline.
+        var sourceReceipts = ownedYouTubeReferenceSlots is not null && rawRead is not null
+            && link.Service == "youtube" && link.State == "active" && link.PendingWriteJson is null
+            ? savedMembership.Where(item => item.ExternalId is not null).Distinct()
+                .GroupBy(item => item.ExternalId!, StringComparer.Ordinal).Where(group => group.Count() == 1)
+                .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal)
+            : null;
+        var scopedReads = incoming.Where(item => item.ReadScope is { DeferredSpotify: null }).ToArray();
+        var spotifyReceipts = link.Service == "spotify"
+            ? PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items.Where(item => item.ExternalId is not null)
+                .ToLookup(item => item.ExternalId!, StringComparer.Ordinal) : null;
         var legacyIds = (retainedRead ? incoming : scopedReads.AsEnumerable()).Select(item => item.ExternalId)
             .OfType<string>().ToHashSet(StringComparer.Ordinal);
         var legacy = link.Service == "youtube" ? savedMembership.Where(item => item.DestinationBinding is null
@@ -153,7 +183,10 @@ internal static class PlaylistDestinationReadBindings
                 && source.SourceType == link.Service && source.ExternalId == item.ExternalId
                 && source.TrackId == member.TrackId
                 && (member.TrackId is null
-                    ? source is { InputKind: ObservationInputKind.Reference, MatchStatus: TrackMatchingStatuses.Pending }
+                    ? source.MatchStatus == TrackMatchingStatuses.Pending
+                        && (source.InputKind == ObservationInputKind.Reference
+                            || member.SourceService == "youtube" && source.InputKind == ObservationInputKind.Public
+                                && ObservationInput.ReadMatchProvenance(source)?.Kind == ObservationMatchKind.Invalidated)
                     : source.MatchStatus == TrackMatchingStatuses.Matched))
             {
                 // The same owned occurrence survived matching or invalidation.
@@ -179,18 +212,28 @@ internal static class PlaylistDestinationReadBindings
         // Fresh choices can bind an observed occurrence before its first export.
         var existingChoiceEntries = choices.Select(item => (item.DestinationBinding!.EntryId, item.ExternalId!))
             .ToHashSet();
+        var spotifyMembers = link.Service == "spotify"
+            ? choices.ToLookup(item => item.ExternalId!, StringComparer.Ordinal)
+            : null;
+        var allowSpotifyDuplicates = spotifyMembers is { Count: > 0 }
+            && await db.Playlists.AnyAsync(playlist => playlist.Id == link.PlaylistId && playlist.AllowDuplicateTracks, ct);
         foreach (var entry in entries.Where(entry => link.State == "active" && acknowledged is null && entry.TrackId is not null
             && saved.TryGetValue(entry.Id, out var proof) && PlaylistMatchingProgress.CanReuse(proof, entry, link)
             && proof.ExternalId is not null && authorized.GetValueOrDefault(entry.Id) == proof.ExternalId))
         {
-            var id = saved[entry.Id].ExternalId!;
-            if (saved[entry.Id].ManualConfirmation) confirmedEntries?.Add(entry.Id);
+            var proof = saved[entry.Id];
+            var id = proof.ExternalId!;
+            if (proof.ManualConfirmation) confirmedEntries?.Add(entry.Id);
+            else if (spotifyMembers is not null && spotifyMembers[id].Any(item => item.DestinationBinding!.EntryId != entry.Id
+                && (!allowSpotifyDuplicates || item.TrackId != entry.TrackId)))
+                continue;
             if (existingChoiceEntries.Add((entry.Id, id)))
                 choices.Add(PlaylistSyncItem.From(entry) with { ExternalId = id, Service = link.Service,
                     DestinationBinding = PlaylistDestinationBinding.From(link, entry) });
         }
 
         var observationIds = choices.Concat(membership).Concat(scopedReads).Concat(legacy?.SelectMany(group => group) ?? [])
+            .Concat(spotifyReceipts?.SelectMany(group => group) ?? [])
             .Select(item => item.ObservationId).OfType<Guid>().Distinct().ToArray();
         var observations = new Dictionary<Guid, TrackObservation>();
         foreach (var chunk in observationIds.Chunk(256))
@@ -217,24 +260,77 @@ internal static class PlaylistDestinationReadBindings
             .Select(item => item.ExternalId!).ToHashSet(StringComparer.Ordinal);
         var assignments = new Dictionary<string, List<Guid>>(StringComparer.Ordinal);
         var catalogConflicts = new HashSet<string>(StringComparer.Ordinal);
+        var spotifyCatalog = new Dictionary<string, ProviderCatalogItem>(StringComparer.Ordinal);
+        var deferredReads = incoming.Where(item => item.ReadScope?.DeferredSpotify is not null).ToArray();
+        var aliasReadIds = spotifyAliasRead is null || spotifyReceipts is null ? []
+            : spotifyReceipts.SelectMany(group => group).Where(item => item.TrackId is not null)
+                .GroupBy(item => item.TrackId).Where(group => group.Select(item => item.ExternalId).Distinct(StringComparer.Ordinal).Skip(1).Any())
+                .SelectMany(group => group.Select(item => item.ExternalId!));
         foreach (var keys in choices.Select(item => item.ExternalId!).Concat(protectedIds)
             .Concat(scopedReads.Select(item => item.ExternalId).OfType<string>())
-            .Concat(legacy?.Select(group => group.Key) ?? []).Distinct(StringComparer.Ordinal).Chunk(256))
+            .Concat(deferredReads.Select(item => item.ExternalId).OfType<string>())
+            .Concat(aliasReadIds).Concat(legacy?.Select(group => group.Key) ?? []).Distinct(StringComparer.Ordinal).Chunk(256))
         {
             var sources = await db.ProviderCatalogItems.AsNoTracking()
                 .Where(item => item.SourceType == link.Service && keys.Contains(item.ExternalId))
                 .ToListAsync(ct);
             foreach (var source in sources)
             {
+                if (link.Service == "spotify") spotifyCatalog.Add(source.ExternalId, source);
                 if (source.AssociationState == RecordingAssociationState.Conflicted) catalogConflicts.Add(source.ExternalId);
                 if (!ProviderCatalogPolicy.IsVerified(source, DateTimeOffset.UtcNow)) continue;
                 if (!assignments.TryGetValue(source.ExternalId, out var ids)) assignments[source.ExternalId] = ids = [];
                 ids.Add(source.TrackId!.Value);
             }
         }
+        var now = DateTimeOffset.UtcNow;
+        var deferredByPosition = new Dictionary<int, DeferredSpotifyOccurrence>();
+        if (spotifyReceipts is not null && link.State == "active" && link.PendingWriteJson is null
+            && (retainedRead || deferredReads.Length > 0))
+        {
+            var slots = Enumerable.Range(0, incoming.Count).Where(position => incoming[position].ExternalId is not null)
+                .ToLookup(position => incoming[position].ExternalId!, StringComparer.Ordinal);
+            foreach (var group in FindUnambiguousSpotifyReceiptGroups(spotifyReceipts, id => slots[id].Count()))
+            {
+                if (!spotifyCatalog.TryGetValue(group.Key, out var catalog) || assignments.ContainsKey(group.Key)) continue;
+                var deferred = new List<DeferredSpotifyOccurrence>();
+                foreach (var receipt in group)
+                {
+                    if (!byId.TryGetValue(receipt.DestinationBinding!.EntryId, out var entry)
+                        || !observations.TryGetValue(receipt.ObservationId!.Value, out var observation)
+                        || TryDeferSpotify(link, receipt, entry, observation, catalog, now) is not { } occurrence)
+                        break;
+                    deferred.Add(occurrence);
+                }
+                var positions = slots[group.Key];
+                if (deferred.Count != positions.Count()
+                    || (rawRead is not null && positions.Any(position => !rawRead[position].IsAvailable))
+                    || (!retainedRead && positions.All(position => incoming[position].ReadScope?.DeferredSpotify is null)))
+                    continue;
+                // Equal Spotify IDs have no separate occurrence IDs. Pair each slot
+                // with its baseline receipt in order after validating the whole group.
+                foreach (var (position, occurrence) in positions.Zip(deferred))
+                    deferredByPosition.Add(position, occurrence);
+            }
+        }
+        if (deferredReads.Length > 0)
+        {
+            if (deferredReads.Length != deferredByPosition.Count) throw ChangedBinding();
+            foreach (var (position, occurrence) in deferredByPosition)
+            {
+                var item = incoming[position];
+                if (item is not { Service: "spotify", TrackId: null, ObservationId: null, DestinationBinding: null }
+                    || item.ReadScope != ScopeForDeferred(occurrence)) throw ChangedBinding();
+            }
+            confirmedEntries?.UnionWith(deferredByPosition.Values.Select(item => item.Receipt.DestinationBinding!.EntryId));
+        }
         foreach (var item in scopedReads)
             if (item.ExternalId is { } id && assignments.TryGetValue(id, out var assigned)
                 && assigned.Any(trackId => trackId != item.TrackId)) throw ChangedBinding();
+        var spotifyAliases = spotifyReceipts is not null && link.PendingWriteJson is null
+            && spotifyAliasRead is { IsComplete: true } && spotifyAliasRead.Id == link.ServicePlaylistId
+            ? FindSpotifyAliases(link, spotifyAliasRead, incoming, spotifyReceipts, byId, observations, spotifyCatalog, now)
+            : [];
         if (rebound.Count > 0)
         {
             var readableIds = (rawRead is null ? scopedReads.Select(item => item.ExternalId)
@@ -284,6 +380,28 @@ internal static class PlaylistDestinationReadBindings
         return incoming.Select((item, position) =>
         {
             var available = rawRead?[position].IsAvailable ?? true;
+            if (item.ExternalId is { } spotifyId && spotifyReceipts is not null)
+            {
+                if (item.ReadScope?.DeferredSpotify is not null) return item;
+                if (spotifyAliases.TryGetValue(spotifyId, out var alias))
+                {
+                    confirmedEntries?.Add(alias.DestinationBinding!.EntryId);
+                    return alias;
+                }
+                if (retainedRead && deferredByPosition.TryGetValue(position, out var deferred))
+                {
+                    if (item.TrackId is { } observedTrackId && observedTrackId != deferred.Receipt.TrackId
+                        || item.ObservationId is { } observedObservationId && observedObservationId != deferred.Receipt.ObservationId)
+                        throw ChangedBinding();
+                    return deferred.Receipt with { ReadScope = ScopeForDeferred(deferred) };
+                }
+                if (available && retainedRead && spotifyReceipts[spotifyId].Any(receipt => receipt.DestinationBinding is not null
+                    && receipt.ObservationId is { } id && observations.TryGetValue(id, out var observation)
+                    && observation is { InputKind: ObservationInputKind.Public, SourceType: "spotify" }
+                    && observation.ExternalId == spotifyId
+                    && RejectSpotifyReceipt(receipt, observation, spotifyCatalog.GetValueOrDefault(spotifyId), now)))
+                    throw ChangedBinding();
+            }
             if (item.ExternalId is not { } id || !grouped.TryGetValue(id, out var candidates))
             {
                 if (item.DestinationBinding is not null) throw ChangedBinding();
@@ -338,8 +456,142 @@ internal static class PlaylistDestinationReadBindings
                 return item;
             if (byId.ContainsKey(choice.DestinationBinding!.EntryId))
                 confirmedEntries?.Add(choice.DestinationBinding.EntryId);
+            if (available && sourceReceipts is not null && sourceReceipts.TryGetValue(id, out var receipt)
+                && receipt == choice && receipt.DestinationBinding is { } sourceBinding
+                && receipt is { TrackId: null, ObservationId: { } sourceId, Service: "youtube" }
+                && byId.TryGetValue(sourceBinding.EntryId, out var sourceEntry)
+                && sourceEntry is { TrackId: null, SourceService: "youtube" }
+                && sourceEntry.OwnerUserId == account.UserId && sourceEntry.TrackObservationId == sourceId
+                && (!saved.TryGetValue(sourceEntry.Id, out var progress)
+                    || !progress.ManualConfirmation && (progress.ExternalId is null || progress.ExternalId == id)))
+                ownedYouTubeReferenceSlots!.Add(position);
             return choice;
         }).ToList();
+    }
+
+    private static Dictionary<string, PlaylistSyncItem> FindSpotifyAliases(ServicePlaylistMapping link,
+        PlaylistRemoteSnapshot snapshot, List<PlaylistSyncItem> incoming, ILookup<string, PlaylistSyncItem> receipts,
+        Dictionary<Guid, PlaylistEntry> entries, Dictionary<Guid, TrackObservation> observations,
+        Dictionary<string, ProviderCatalogItem> catalog, DateTimeOffset now)
+    {
+        // The exact destination ID must survive on this link. Keep repeated IDs
+        // on ordinal matching because Spotify cannot tell their copies apart.
+        var slots = snapshot.Tracks.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        var readable = incoming.Where(item => item.ExternalId is not null).ToLookup(item => item.ExternalId!, StringComparer.Ordinal);
+        var surviving = incoming.Select(item => item.ReadScope?.DeferredSpotify?.Receipt ?? item)
+            .Where(item => item is { TrackId: not null, ExternalId: not null }
+                && slots[item.ExternalId].Any(slot => slot.IsAvailable)
+                && receipts[item.ExternalId].Any(receipt => receipt.TrackId == item.TrackId))
+            .GroupBy(item => item.TrackId!.Value)
+            .Where(group => group.Select(item => item.ExternalId).Distinct(StringComparer.Ordinal).Skip(1).Any())
+            .Select(group => group.Key).ToHashSet();
+        var aliases = new Dictionary<string, PlaylistSyncItem>(StringComparer.Ordinal);
+        foreach (var group in FindUnambiguousSpotifyReceiptGroups(receipts, id => slots[id].Count()))
+        {
+            if (group.Take(2).ToArray() is not [var receipt] || !surviving.Contains(receipt.TrackId!.Value)
+                || readable[group.Key].Take(2).ToArray() is not [var item]
+                || slots[group.Key].Single() is not { IsAvailable: true } slot
+                || slot.TrackId != item.TrackId || slot.ObservationId != item.ObservationId || slot.ReadScope != item.ReadScope
+                || item.ReadScope?.DeferredSpotify is not null
+                || item.Service != link.Service || item.TrackId != receipt.TrackId || item.ObservationId != receipt.ObservationId
+                || item.DestinationBinding is not null && item.DestinationBinding != receipt.DestinationBinding
+                || receipt.Service != link.Service
+                || !entries.TryGetValue(receipt.DestinationBinding!.EntryId, out var entry)
+                || !MatchesSpotifyEntry(link, receipt, entry)
+                || !observations.TryGetValue(receipt.ObservationId!.Value, out var source)
+                || source.OwnerUserId != link.UserId
+                || source.TrackId != receipt.TrackId || source.MatchStatus != TrackMatchingStatuses.Matched) continue;
+
+            var currentCatalog = catalog.GetValueOrDefault(group.Key);
+            if (currentCatalog is { VisibilityState: CatalogVisibility.Withdrawn } or { AssociationState: RecordingAssociationState.Conflicted }
+                || ProviderCatalogPolicy.IsVerified(currentCatalog, now) && currentCatalog!.TrackId != receipt.TrackId) continue;
+
+            if (source.SourceType == link.Service)
+            {
+                if (source.ExternalId != group.Key
+                    || ObservationInput.Read(source, link.UserId, now) is null
+                    || source.InputKind == ObservationInputKind.Public && (RejectSpotifyReceipt(receipt, source, currentCatalog, now)
+                        || ProviderRecordingAssociations.ConflictsWithCatalogRevision(source, currentCatalog!))) continue;
+            }
+            else
+            {
+                // A writer receipt can retain the entry's source from another provider.
+                // Only a scoped read of that same receipt can reserve the entry.
+                var binding = receipt.DestinationBinding;
+                if (entry.TrackObservationId != source.Id || item.ReadScope != new PlaylistReadScope(binding.UserId,
+                    binding.ConnectedServiceAccountId, binding.ExternalAccountId, binding.Service,
+                    binding.ServicePlaylistId, binding.ObservationTrackId)) continue;
+                if (ObservationInput.Read(source, link.UserId, now) is null && !HasExpiredVerifiedSource(source, now))
+                    continue;
+            }
+
+            // This is the existing membership receipt for an observed ID. It
+            // must not refresh outbound matching permission for the local source.
+            aliases.Add(group.Key, receipt with { IsSpotifyAlias = true });
+        }
+        return aliases;
+    }
+
+    private static bool HasExpiredVerifiedSource(TrackObservation source, DateTimeOffset now)
+        => source is { InputKind: ObservationInputKind.Public, ProviderCatalogItem: { } catalog }
+            && catalog.TrackId == source.TrackId
+            && catalog.VerifiedAt is { } verifiedAt && catalog.RevalidateAfter is { } expires && expires <= now
+            && ProviderCatalogPolicy.IsVerified(catalog, verifiedAt)
+            && ObservationInput.Read(source, source.OwnerUserId, verifiedAt) is not null
+            && !ProviderRecordingAssociations.ConflictsWithCatalogRevision(source, catalog);
+
+    private static bool RejectSpotifyReceipt(PlaylistSyncItem receipt, TrackObservation observation,
+        ProviderCatalogItem? catalog, DateTimeOffset now)
+    {
+        if (catalog is null || catalog.Id != observation.ProviderCatalogItemId
+            || catalog.VisibilityState == CatalogVisibility.Withdrawn) return true;
+        // An observation can have public input without a recording association.
+        // Keep its ordinary read binding when that input expires.
+        if (catalog is { AssociationState: RecordingAssociationState.Unknown, TrackId: null, AssociationFactsRevision: null }) return false;
+        return catalog.TrackId != receipt.TrackId || !ProviderCatalogPolicy.IsVerified(catalog, now);
+    }
+
+    internal static IEnumerable<IGrouping<string, PlaylistSyncItem>> FindUnambiguousSpotifyReceiptGroups(
+        ILookup<string, PlaylistSyncItem> receipts, Func<string, int> occurrenceCount)
+    {
+        var reusedEntries = receipts.SelectMany(group => group).Select(item => item.DestinationBinding?.EntryId)
+            .OfType<Guid>().GroupBy(id => id).Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet();
+        return receipts.Where(group => group.Count() == occurrenceCount(group.Key)
+            && group.All(item => item is { TrackId: not null, ObservationId: not null, DestinationBinding: { } binding }
+                && !reusedEntries.Contains(binding.EntryId))
+            && group.Select(item => (item.TrackId, item.ObservationId)).Distinct().Take(2).Count() == 1);
+    }
+
+    internal static DeferredSpotifyOccurrence? TryDeferSpotify(ServicePlaylistMapping link, PlaylistSyncItem receipt,
+        PlaylistEntry entry, TrackObservation observation, ProviderCatalogItem catalog, DateTimeOffset now)
+    {
+        if (receipt is not { Service: "spotify", ExternalId: { Length: > 0 } id,
+                TrackId: { } trackId }
+            || !MatchesSpotifyEntry(link, receipt, entry)
+            || observation.OwnerUserId != link.UserId || observation.SourceType != "spotify"
+            || observation.ExternalId != id || observation.TrackId != trackId
+            || observation.InputKind != ObservationInputKind.Public || observation.MatchStatus != TrackMatchingStatuses.Matched
+            || catalog.SourceType != "spotify" || catalog.ExternalId != id
+            || observation.ProviderCatalogItemId != catalog.Id || catalog.TrackId != trackId
+            || catalog.VerifiedAt is not { } verifiedAt || catalog.RevalidateAfter is not { } expires || expires > now
+            || !ProviderCatalogPolicy.IsVerified(catalog, verifiedAt)
+            || ProviderCatalogPolicy.ReadFacts(catalog, verifiedAt) is null) return null;
+        if (ProviderRecordingAssociations.ConflictsWithCatalogRevision(observation, catalog)) return null;
+        return new(receipt, entry.TrackObservationId, catalog.Id, catalog.Revision, catalog.AssociationRevision,
+            verifiedAt, expires);
+    }
+
+    private static bool MatchesSpotifyEntry(ServicePlaylistMapping link, PlaylistSyncItem receipt, PlaylistEntry entry)
+        => receipt.DestinationBinding == (PlaylistDestinationBinding.From(link, entry) with { ObservationTrackId = receipt.TrackId })
+            && entry.OwnerUserId == link.UserId && entry.TrackId == receipt.TrackId && entry.Track is not null
+            && (entry.TrackObservationId is null || entry.TrackObservation is { } local && local.OwnerUserId == link.UserId
+                && local.TrackId == receipt.TrackId && local.MatchStatus != TrackMatchingStatuses.NotMusic);
+
+    private static PlaylistReadScope ScopeForDeferred(DeferredSpotifyOccurrence deferred)
+    {
+        var binding = deferred.Receipt.DestinationBinding!;
+        return new(binding.UserId, binding.ConnectedServiceAccountId, binding.ExternalAccountId, binding.Service,
+            binding.ServicePlaylistId, binding.ObservationTrackId) { DeferredSpotify = deferred };
     }
 
     internal static IReadOnlyList<PlaylistSyncItem>? RebaseYouTubeMembership(IReadOnlyList<PlaylistSyncItem>? previous,

@@ -84,6 +84,13 @@ internal static class TrackMatchScorer
         var compatibleCredits = exactCredits || credibleCreditExpansion || compatibleFeaturedCredits || sameNamedMashup;
         if (compatibleFeaturedCredits) artistSimilarity = 1m;
         var conflictingCredits = parsedObservation.HasConflictingArtistEvidence || parsedCandidate.HasConflictingArtistEvidence;
+        if (exactCredits && (!exactTitle || titleSimilarity != 1m)
+            && (observation.SourceType, candidate.CandidateSource) is ("youtube", "spotify") or ("spotify", "youtube")
+            && TrackTextNormalizer.AreEquivalentProviderTitleFormats(parsedObservation.SearchTitle, parsedCandidate.SearchTitle))
+        {
+            exactTitle = true;
+            titleSimilarity = 1m;
+        }
         var strongIdentity = exactTitle && compatibleCredits
             && compatibleSemantics && !conflictingCredits;
         var durationScore = observation.DurationSeconds.HasValue && candidate.DurationSeconds.HasValue

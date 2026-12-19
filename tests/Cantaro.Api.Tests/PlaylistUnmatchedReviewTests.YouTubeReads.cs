@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -9,6 +10,7 @@ using Google.Apis.Http;
 using Google.Apis.Services;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -19,6 +21,285 @@ namespace Cantaro.Api.Tests;
 
 public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatchedReviewTestBase
 {
+    [Theory]
+    [InlineData(false, "new")]
+    [InlineData(true, "new")]
+    [InlineData(true, "leased")]
+    [InlineData(true, "capped")]
+    public async Task ProductionYouTubeRead_RecoversExactOwnedPublicReference(bool invalidated, string queue)
+    {
+        const string videoId = "original-source";
+        await using var scope = await Scope.CreateAsync("youtube", relational: true);
+        var (observation, receipt) = SeedBoundReference(scope, videoId, invalidated);
+        var retryAt = DateTime.UtcNow.AddHours(1);
+        var leaseId = Guid.NewGuid();
+        if (queue == "capped") observation.MatchAttemptCount = new TrackMatchingOptions().MaximumAutomaticAttempts;
+        if (queue == "leased")
+            scope.Db.TrackMatchQueueItems.Add(new TrackMatchQueueItem
+            {
+                TrackObservationId = observation.Id, RetryCount = 2,
+                NextAttemptAt = retryAt, LeaseId = leaseId, LeaseExpiresAt = retryAt
+            });
+        await scope.Db.SaveChangesAsync();
+
+        using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name)
+        {
+            RemoteIds = [videoId, videoId], PrivatePlaylistPositions = [0]
+        };
+        await using var services = CreateCatalogServices(scope);
+        await using var db = scope.NewContext();
+        var account = new PlatformAccountContext(scope.UserId, scope.Link.ConnectedServiceAccountId, "account");
+        var provider = CreateYouTubeReadProvider(db, handler, CreateCatalogStore(services));
+        var snapshot = await provider.ReadAsync(account, "playlist", default);
+        Assert.False(snapshot.Tracks[0].IsAvailable);
+        var readable = snapshot.Tracks[1];
+        Assert.True(readable.IsAvailable);
+        Assert.Equal("item-1", readable.RemoteItemId);
+        Assert.Equal(observation.Id, readable.ObservationId);
+        Assert.Null(readable.TrackId);
+        Assert.Null(readable.DestinationBinding);
+        Assert.Equal(new PlaylistReadScope(scope.UserId, account.ConnectedServiceAccountId,
+            "account", "youtube", "playlist", null), readable.ReadScope);
+        Assert.Equal(1, handler.VideoReads);
+
+        var saved = await db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem)
+            .SingleAsync(item => item.Id == observation.Id);
+        Assert.Equal(ObservationInputKind.Public, saved.InputKind);
+        Assert.Equal("Provider song", ObservationInput.Read(saved, scope.UserId, DateTimeOffset.UtcNow)?.Title);
+        Assert.Equal(observation.MatchProvenanceJson, saved.MatchProvenanceJson);
+        Assert.Equal(observation.LastMatchAttemptedAt, saved.LastMatchAttemptedAt);
+        Assert.Equal(observation.MatchAttemptCount, saved.MatchAttemptCount);
+        Assert.Null(saved.TrackId);
+        Assert.Null(saved.AcceptedCandidateId);
+        Assert.Null(saved.Title);
+        Assert.Null(saved.PrivateInputJson);
+        Assert.Equal(RecordingAssociationState.Unknown, saved.ProviderCatalogItem!.AssociationState);
+        Assert.Null(saved.ProviderCatalogItem.TrackId);
+        Assert.Equal(1, await db.Tracks.CountAsync());
+
+        var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount).SingleAsync();
+        Assert.Equal(receipt, Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items));
+        Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));
+        Assert.Single(await db.PlaylistExportAttempts.ToListAsync());
+        var rebound = await PlaylistDestinationReadBindings.BindAsync(db, link, account,
+            [PlaylistSyncItem.From(readable, "youtube")], default);
+        Assert.Equal(receipt, Assert.Single(rebound));
+
+        var jobs = await db.TrackMatchQueueItems.AsNoTracking().ToListAsync();
+        if (queue == "capped") Assert.Empty(jobs);
+        else
+        {
+            var job = Assert.Single(jobs);
+            Assert.Equal(observation.Id, job.TrackObservationId);
+            if (queue == "new")
+            {
+                var claim = await new TrackMatchQueue(db, TimeProvider.System).TryClaimNextAsync(default);
+                Assert.Equal(observation.Id, claim?.ObservationId);
+                Assert.Equal(observation.MatchAttemptCount, claim?.RetryCount);
+            }
+            else
+            {
+                Assert.Equal(retryAt, job.NextAttemptAt);
+                Assert.Equal(retryAt, job.LeaseExpiresAt);
+                Assert.Equal(leaseId, job.LeaseId);
+                Assert.Equal(2, job.RetryCount);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("unlisted")]
+    [InlineData("private")]
+    [InlineData("legacy")]
+    [InlineData("pending-write")]
+    [InlineData("foreign-source")]
+    [InlineData("cached-only")]
+    [InlineData("conflicted")]
+    [InlineData("manual")]
+    [InlineData("manual-destination")]
+    [InlineData("inactive")]
+    [InlineData("conflicting-receipt")]
+    [InlineData("stale-entry")]
+    [InlineData("rejected")]
+    public async Task ProductionYouTubeRead_LeavesUnprovenReferenceUntouched(string guard)
+    {
+        const string videoId = "original-source";
+        await using var scope = await Scope.CreateAsync("youtube", relational: true);
+        var (observation, receipt) = SeedBoundReference(scope, videoId, invalidated: false);
+        if (guard == "legacy")
+            scope.Link.BaselineJson = new PlaylistSyncBaseline([receipt with { DestinationBinding = null }]).Serialize();
+        if (guard == "pending-write") scope.Link.PendingWriteJson = scope.Link.BaselineJson;
+        if (guard == "foreign-source") scope.Entry.SourceService = "spotify";
+        if (guard == "manual") ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Manual));
+        if (guard == "manual-destination")
+            scope.Link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(new()
+            {
+                [scope.Entry.Id] = PlaylistMatchingProgress.Create(scope.Link, scope.Entry, videoId, manualConfirmation: true)
+            });
+        if (guard == "inactive") scope.Link.State = "paused";
+        if (guard == "conflicting-receipt")
+            scope.Link.BaselineJson = new PlaylistSyncBaseline([receipt, receipt with { ObservationId = Guid.NewGuid() }]).Serialize();
+        if (guard == "stale-entry")
+            scope.Link.BaselineJson = new PlaylistSyncBaseline([receipt with
+                { DestinationBinding = receipt.DestinationBinding! with { EntryId = Guid.NewGuid() } }]).Serialize();
+        if (guard == "rejected") observation.MatchStatus = TrackMatchingStatuses.NotMusic;
+        await scope.Db.SaveChangesAsync();
+
+        using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name) { RemoteIds = [videoId] };
+        if (guard is "unlisted" or "private") handler.VideoPrivacy[videoId] = guard;
+        await using var services = CreateCatalogServices(scope);
+        var catalog = CreateCatalogStore(services);
+        if (guard is "cached-only" or "conflicted")
+        {
+            await catalog.RecordVerifiedAsync("youtube", videoId, CatalogVerificationMethods.YouTubePublicVideo,
+                new ProviderCatalogFacts { Title = "Previously acquired title" }, default);
+            if (guard == "conflicted")
+                await scope.Db.ProviderCatalogItems.ExecuteUpdateAsync(
+                    set => set.SetProperty(item => item.AssociationState, RecordingAssociationState.Conflicted));
+        }
+        await using var db = scope.NewContext();
+        var account = new PlatformAccountContext(scope.UserId, scope.Link.ConnectedServiceAccountId, "account");
+        var provider = CreateYouTubeReadProvider(db, handler, guard == "cached-only" ? null : catalog);
+        if (guard is "stale-entry" or "rejected")
+        {
+            var error = await Assert.ThrowsAsync<PlatformApiException>(() => provider.ReadAsync(account, "playlist", default));
+            Assert.Equal("remote_changed", error.Code);
+        }
+        else
+        {
+            var snapshot = await provider.ReadAsync(account, "playlist", default);
+            Assert.Null(Assert.Single(snapshot.Tracks).TrackId);
+        }
+        var saved = await db.TrackObservations.AsNoTracking().SingleAsync(item => item.Id == observation.Id);
+        Assert.Equal(ObservationInputKind.Reference, saved.InputKind);
+        Assert.Equal(observation.UpdatedAt, saved.UpdatedAt);
+        Assert.Null(saved.ProviderCatalogItemId);
+        Assert.Empty(await db.TrackMatchQueueItems.ToListAsync());
+        Assert.Equal(1, handler.VideoReads);
+    }
+
+    [Fact]
+    public async Task ProductionYouTubeRead_LateRejectionRollsBackRecoveredReferenceAndJob()
+    {
+        const string videoId = "original-source";
+        await using var scope = await Scope.CreateAsync("youtube", relational: true);
+        var (observation, _) = SeedBoundReference(scope, videoId, invalidated: true);
+        await scope.Db.SaveChangesAsync();
+
+        using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name) { RemoteIds = [videoId] };
+        await using var services = CreateCatalogServices(scope);
+        var rejection = new RejectAccountLock();
+        await using var db = scope.NewContext(rejection);
+        var provider = CreateYouTubeReadProvider(db, handler, CreateCatalogStore(services));
+        var account = new PlatformAccountContext(scope.UserId, scope.Link.ConnectedServiceAccountId, "account");
+        var exception = await Assert.ThrowsAsync<PlatformApiException>(() => provider.ReadAsync(account, "playlist", default));
+        Assert.Equal("youtube_account_changed", exception.Code);
+        Assert.True(rejection.SawMatchingInsert);
+        await using var verify = scope.NewContext();
+        var saved = await verify.TrackObservations.SingleAsync(item => item.Id == observation.Id);
+        Assert.Equal(ObservationInputKind.Reference, saved.InputKind);
+        Assert.Equal(observation.UpdatedAt, saved.UpdatedAt);
+        Assert.Null(saved.ProviderCatalogItemId);
+        Assert.Empty(await verify.TrackMatchQueueItems.ToListAsync());
+        // Independently acquired public facts use their own transaction.
+        Assert.Single(await verify.ProviderCatalogItems.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ProductionYouTubeRead_RecoveredReferenceKeepsMembershipThroughMatchingAndInvalidation()
+    {
+        const string videoId = "original-source";
+        await using var scope = await Scope.CreateAsync("youtube", relational: true);
+        var (observation, receipt) = SeedBoundReference(scope, videoId, invalidated: true);
+        await scope.Db.SaveChangesAsync();
+        using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name) { RemoteIds = [videoId] };
+        await using var services = CreateCatalogServices(scope);
+        var catalog = CreateCatalogStore(services);
+
+        await using var db = scope.NewContext();
+        var reconciler = new PlaylistCanonicalReconciliationService(db);
+        var account = new PlatformAccountContext(scope.UserId, scope.Link.ConnectedServiceAccountId, "account");
+        var provider = CreateYouTubeReadProvider(db, handler, catalog);
+        await provider.ReadAsync(account, "playlist", default);
+
+        var otherCatalogItem = await catalog.RecordVerifiedAsync("spotify", "matching-recording",
+            CatalogVerificationMethods.SpotifyApplication,
+            new ProviderCatalogFacts { Title = "Provider song", Artist = "Provider artist", DurationSeconds = 160 }, default);
+        var matching = new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance);
+        var matched = await matching.CreateTrackFromMatchAsync(observation.Id,
+            ProviderCatalogPolicy.Candidate(otherCatalogItem, ProviderCatalogPolicy.ReadFacts(otherCatalogItem, DateTimeOffset.UtcNow)!),
+            default);
+        var trackId = Assert.IsType<Guid>(matched.TrackId);
+        await AssertMembershipAsync(trackId);
+
+        var input = await db.TrackObservations.SingleAsync(item => item.Id == observation.Id);
+        ProviderRecordingAssociations.InvalidateResult(input);
+        await reconciler.ReconcileObservationAsync(input.Id, null, default);
+        await db.SaveChangesAsync();
+        await AssertMembershipAsync(trackId: null);
+
+        async Task AssertMembershipAsync(Guid? trackId)
+        {
+            db.ChangeTracker.Clear();
+            await new PlaylistSyncCoordinator(db, [provider], [], TimeProvider.System,
+                NullLogger<PlaylistSyncCoordinator>.Instance)
+                .RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default, readOnly: true);
+            var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+            Assert.Null(link.LastError);
+            var entry = await db.PlaylistEntries.AsNoTracking().SingleAsync();
+            Assert.Equal((scope.Entry.Id, trackId, (Guid?)observation.Id), (entry.Id, entry.TrackId, entry.TrackObservationId));
+            Assert.Equal(receipt with { TrackId = trackId, DestinationBinding = receipt.DestinationBinding! with { ObservationTrackId = trackId } },
+                Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items));
+            Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));
+        }
+    }
+
+    private static (TrackObservation Observation, PlaylistSyncItem Receipt) SeedBoundReference(
+        Scope scope, string videoId, bool invalidated)
+    {
+        var observation = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = scope.UserId, SourceType = "youtube", ExternalId = videoId,
+            InputKind = ObservationInputKind.Reference, MatchStatus = TrackMatchingStatuses.Pending,
+            UpdatedAt = DateTimeOffset.UtcNow.AddDays(-2), LastMatchAttemptedAt = DateTimeOffset.UtcNow.AddDays(-3),
+            MatchAttemptCount = 1
+        };
+        if (invalidated) ObservationInput.RecordMatch(observation, new(ObservationMatchKind.Invalidated));
+        scope.Db.TrackObservations.Add(observation);
+        scope.Entry.TrackId = null;
+        scope.Entry.TrackObservation = observation;
+        scope.Entry.SourceService = "youtube";
+        var receipt = new PlaylistSyncItem(null, observation.Id, videoId, "youtube",
+            PlaylistDestinationBinding.From(scope.Link, scope.Entry));
+        scope.Link.BaselineJson = new PlaylistSyncBaseline([receipt]).Serialize();
+        AddYouTubeExportAttempts(scope, [videoId]);
+        return (observation, receipt);
+    }
+
+    private static ServiceProvider CreateCatalogServices(Scope scope)
+        => new ServiceCollection().AddScoped<ApplicationDbContext>(_ => scope.NewContext()).BuildServiceProvider();
+
+    private static ProviderCatalogStore CreateCatalogStore(ServiceProvider services)
+        => new(services.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System);
+
+    private sealed class RejectAccountLock : DbCommandInterceptor
+    {
+        public bool SawMatchingInsert { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken ct = default)
+        {
+            if (command.CommandText.Contains("INSERT INTO \"TrackMatchQueueItems\"", StringComparison.Ordinal))
+                SawMatchingInsert = true;
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken ct = default)
+            => ValueTask.FromResult(command.CommandText.StartsWith("UPDATE \"ConnectedServiceAccounts\"", StringComparison.Ordinal)
+                ? InterceptionResult<int>.SuppressWithResult(0) : result);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -34,13 +315,8 @@ public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatched
         link.BaselineName = scope.Playlist.Name;
         await scope.Db.SaveChangesAsync();
         using var handler = new ProductionYouTubeReadHandler(scope.Playlist.Name);
-        var youtube = new YouTubeService(new ConfigurationBuilder().Build(), scope.Db,
-            new TokenEncryptionService(new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider()),
-            NullLogger<YouTubeService>.Instance, (_, _) => Task.FromResult(new Google.Apis.YouTube.v3.YouTubeService(
-                new BaseClientService.Initializer { ApplicationName = "Cantaro read tests", HttpClientFactory = handler })));
-        var provider = new YouTubePlaylistSyncProvider(scope.Db, youtube, new TrackMatchQueue(scope.Db, TimeProvider.System),
-            new TrackMatchingService(scope.Db, [], NullLogger<TrackMatchingService>.Instance),
-            new PlaylistCanonicalReconciliationService(scope.Db), Options.Create(new TrackMatchingOptions()));
+        await using var services = CreateCatalogServices(scope);
+        var provider = CreateYouTubeReadProvider(scope.Db, handler, CreateCatalogStore(services));
         var writer = new ProductionYouTubeReadWriter(handler);
         async Task SyncAsync()
         {
@@ -56,7 +332,10 @@ public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatched
         for (var pass = 0; pass < 2; pass++) await SyncAsync();
         var original = await scope.Db.PlaylistEntries.AsNoTracking().SingleAsync(item => item.Id == scope.Entry.Id);
         Assert.Equal((scope.Entry.TrackId, scope.Entry.TrackObservationId), (original.TrackId, original.TrackObservationId));
-        Assert.False(await scope.Db.ProviderCatalogItems.AnyAsync(item => item.SourceType == "youtube" && item.ExternalId == "chosen-id"));
+        var observedCatalog = await scope.Db.ProviderCatalogItems.AsNoTracking()
+            .SingleAsync(item => item.SourceType == "youtube" && item.ExternalId == "chosen-id");
+        Assert.Null(observedCatalog.TrackId);
+        Assert.Equal(RecordingAssociationState.Unknown, observedCatalog.AssociationState);
         Assert.False(await scope.Db.TrackObservations.AnyAsync(item => item.SourceType == "youtube" && item.ExternalId == "chosen-id"));
         Assert.Empty(await scope.Db.TrackArtistCredits.ToArrayAsync());
         var synced = await scope.Db.ServicePlaylistMappings.SingleAsync();
@@ -545,12 +824,13 @@ public abstract partial class PlaylistUnmatchedReviewTestBase
         Assert.Equal("success", (await scope.Db.ServicePlaylistMappings.SingleAsync()).LastSyncStatus);
     }
 
-    protected static YouTubePlaylistSyncProvider CreateYouTubeReadProvider(ApplicationDbContext db, ProductionYouTubeReadHandler handler)
+    protected static YouTubePlaylistSyncProvider CreateYouTubeReadProvider(ApplicationDbContext db, ProductionYouTubeReadHandler handler,
+        ProviderCatalogStore? catalogStore = null)
     {
         var service = new YouTubeService(new ConfigurationBuilder().Build(), db,
             new TokenEncryptionService(new EphemeralDataProtectionProvider()), NullLogger<YouTubeService>.Instance,
             (_, _) => Task.FromResult(new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
-            { ApplicationName = "Cantaro rejected read tests", HttpClientFactory = handler })));
+            { ApplicationName = "Cantaro rejected read tests", HttpClientFactory = handler })), catalogStore);
         return new(db, service, new TrackMatchQueue(db, TimeProvider.System),
             new TrackMatchingService(db, [], NullLogger<TrackMatchingService>.Instance),
             new PlaylistCanonicalReconciliationService(db), Options.Create(new TrackMatchingOptions()));
@@ -563,6 +843,7 @@ public abstract partial class PlaylistUnmatchedReviewTestBase
         public HashSet<int> PrivatePlaylistPositions { get; init; } = [];
         public Action? OnItemsRead { get; set; }
         public int ReportedItemCountDelta { get; set; }
+        public int VideoReads { get; private set; }
         public ConfigurableHttpClient CreateHttpClient(CreateHttpClientArgs args) => new(new ConfigurableMessageHandler(this));
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -583,9 +864,12 @@ public abstract partial class PlaylistUnmatchedReviewTestBase
             else if (path.EndsWith("/search", StringComparison.Ordinal))
                 response = new { items = Array.Empty<object>() };
             else if (path.EndsWith("/videos", StringComparison.Ordinal))
+            {
+                VideoReads++;
                 response = new { items = RemoteIds.Distinct().Where(id => id.Length > 0 && VideoPrivacy.GetValueOrDefault(id, "public") is not null).Select(id => new { id,
                     snippet = new { title = "Provider song", channelTitle = "Provider artist", description = "Provider-only details" },
                     contentDetails = new { duration = "PT2M40S" }, status = new { privacyStatus = VideoPrivacy.GetValueOrDefault(id, "public") } }) };
+            }
             else throw new InvalidOperationException($"Unexpected request {request.Method} {request.RequestUri}");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             { Content = new StringContent(JsonSerializer.Serialize(response), Encoding.UTF8, "application/json") });

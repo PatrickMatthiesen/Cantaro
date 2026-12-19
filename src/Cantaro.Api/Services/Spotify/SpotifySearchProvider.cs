@@ -1,10 +1,11 @@
+using System.Text.RegularExpressions;
 using Cantaro.Api.Configuration;
 using Cantaro.Api.Models;
 using Microsoft.Extensions.Options;
 
 namespace Cantaro.Api.Services.Spotify;
 
-public sealed class SpotifySearchProvider(
+public sealed partial class SpotifySearchProvider(
     SpotifyApiClient apiClient,
     SpotifyCatalogTokenProvider tokenProvider,
     IOptions<TrackMatchingOptions>? matchingOptions = null,
@@ -39,6 +40,9 @@ public sealed class SpotifySearchProvider(
 
         var metadata = TrackObservationParser.ReadMetadata(observation);
         var isrc = TrackIdentityResolver.NormalizeIsrc(metadata?.Isrc);
+        var tracks = new List<SpotifyTrackSnapshot>();
+        TrackMatchAssessment? assessment = null;
+        int? enrichmentLimit = null;
         if (!string.IsNullOrWhiteSpace(isrc))
         {
             var isrcTracks = await SearchTracksAsync($"isrc:{isrc}", cancellationToken);
@@ -48,17 +52,20 @@ public sealed class SpotifySearchProvider(
                 .ToArray();
             if (isrcMatches.Length > 0)
             {
-                return await CreateCandidatesAsync(isrcMatches);
+                tracks.AddRange(isrcMatches);
+                assessment = AssessTracks();
+                if (HasUsableResult(assessment))
+                    return await CreateCandidatesAsync(isrcMatches);
+                enrichmentLimit = CountDistinctTracks();
             }
         }
 
         var searchTitle = parsed.SearchTitle ?? observation.Title;
         if (string.IsNullOrWhiteSpace(searchTitle))
         {
-            return [];
+            return await CreateCandidatesAsync(tracks);
         }
 
-        var tracks = new List<SpotifyTrackSnapshot>();
         var queries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var searchHypotheses = hypotheses.Take(4).ToArray();
         for (var index = 0; index < searchHypotheses.Length; index++)
@@ -69,9 +76,8 @@ public sealed class SpotifySearchProvider(
             if (!string.IsNullOrWhiteSpace(hypothesisArtist)) query += $" artist:{Quote(hypothesisArtist)}";
             if (!queries.Add(query)) continue;
             tracks.AddRange(await SearchTracksAsync(query, cancellationToken));
-            var candidates = ToCandidates(tracks.DistinctBy(track => track.Id));
-            var accepted = TrackMatchDecisionEngine.Evaluate(observation, candidates, _matchingOptions)
-                .Decision.AcceptedCandidate;
+            assessment = AssessTracks();
+            var accepted = assessment.Decision.AcceptedCandidate;
             if (accepted is not null && CanStopBeforeRemainingQueries(
                 observation, metadata, isrc, searchHypotheses, index, accepted))
             {
@@ -79,29 +85,59 @@ public sealed class SpotifySearchProvider(
             }
         }
 
-        if (tracks.Count == 0 && !string.IsNullOrWhiteSpace(GetPrimaryArtist(parsed)))
+        if (!HasUsableResult(assessment))
         {
-            var fallbackQuery = $"track:{Quote(searchTitle)}";
-            if (queries.Add(fallbackQuery))
+            var titleOnlyQuery = $"track:{Quote(searchTitle)}";
+            if (GetPrimaryArtist(parsed) is not null && queries.Add(titleOnlyQuery))
             {
-                tracks.AddRange(await SearchTracksAsync(fallbackQuery, cancellationToken));
+                await AddFallbackTracksAsync(titleOnlyQuery);
+            }
+
+            var decoratedTitleQuery = GetDecoratedTitleQuery(
+                observation.Title, metadata?.OriginalTitle, searchHypotheses, queries);
+            if (decoratedTitleQuery is not null && !HasUsableResult(AssessTracks()))
+            {
+                await AddFallbackTracksAsync(decoratedTitleQuery);
             }
         }
 
         return await CreateCandidatesAsync(tracks.DistinctBy(track => track.Id).ToArray());
 
-        Task<IReadOnlyList<TrackMatchSearchCandidate>> CreateCandidatesAsync(
+        TrackMatchAssessment AssessTracks() => TrackMatchDecisionEngine.Evaluate(
+            observation, ToCandidates(tracks.DistinctBy(track => track.Id)), _matchingOptions);
+
+        int CountDistinctTracks() => tracks.Select(track => track.Id).Distinct(StringComparer.Ordinal).Count();
+
+        async Task AddFallbackTracksAsync(string query)
+        {
+            if (tracks.Count > 0) enrichmentLimit ??= CountDistinctTracks();
+            tracks.AddRange(await SearchTracksAsync(query, cancellationToken));
+        }
+
+        async Task<IReadOnlyList<TrackMatchSearchCandidate>> CreateCandidatesAsync(
             IReadOnlyList<SpotifyTrackSnapshot> matches)
         {
             if (enrichArtists)
             {
-                return ToEnrichedCandidatesAsync(matches, cancellationToken);
+                // Preserve artist lookups for the tracks returned by the existing search path.
+                if (enrichmentLimit is { } limit && limit < matches.Count)
+                {
+                    var enriched = await ToEnrichedCandidatesAsync(matches.Take(limit).ToArray(), cancellationToken);
+                    return [.. enriched, .. ToCandidates(matches.Skip(limit))];
+                }
+                return await ToEnrichedCandidatesAsync(matches, cancellationToken);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(ToCandidates(matches));
+            return ToCandidates(matches);
         }
     }
+
+    private bool HasUsableResult(TrackMatchAssessment? assessment) =>
+        // A plausible recording can still require review against another recording.
+        // A broader query cannot resolve that ambiguity by dropping the competitors.
+        assessment?.Ranked.Any(candidate =>
+            candidate.IsAutoMatchEligible && candidate.Score >= _matchingOptions.AutoMatchThreshold) == true;
 
     private static bool CanStopBeforeRemainingQueries(
         ObservationInput observation,
@@ -138,20 +174,16 @@ public sealed class SpotifySearchProvider(
         {
             var token = await tokenProvider.GetAccessTokenAsync(ct)
                 ?? throw new InvalidOperationException("Spotify catalog token is unavailable.");
-            var tracks = await apiClient.SearchTrackCreditsAsync(token, query, ResultLimit, ct);
-            if (catalogAcquisition is null) return tracks;
-            var verified = new List<SpotifyTrackSnapshot>(tracks.Count);
-            foreach (var track in tracks)
-                verified.Add(await catalogAcquisition.RecordSpotifyApplicationResponseAsync(track, ct));
-            return verified;
+            return await apiClient.SearchTrackCreditsAsync(token, query, ResultLimit, ct);
         }
 
-        var tracks = searchCache is null
-            ? await SearchCatalogAsync(cancellationToken)
-            : await searchCache.GetOrSearchAsync(query, ResultLimit, SearchCatalogAsync, cancellationToken);
-        return catalogAcquisition is null
-            ? tracks
-            : await catalogAcquisition.ValidateSpotifySearchSnapshotsAsync(tracks, cancellationToken);
+        if (searchCache is not null)
+            return await searchCache.GetOrSearchAsync(query, ResultLimit, SearchCatalogAsync, cancellationToken, catalogAcquisition);
+
+        var tracks = await SearchCatalogAsync(cancellationToken);
+        if (catalogAcquisition is null) return tracks;
+        var verified = await catalogAcquisition.RecordSpotifySearchResponseAsync(tracks, null, cancellationToken);
+        return (await catalogAcquisition.ValidateSpotifySearchSnapshotsAsync(verified, cancellationToken)).Current;
     }
 
     private async Task<IReadOnlyList<TrackMatchSearchCandidate>> ToEnrichedCandidatesAsync(
@@ -201,15 +233,68 @@ public sealed class SpotifySearchProvider(
 
     private static string Quote(string value) => $"\"{value.Replace("\"", string.Empty, StringComparison.Ordinal).Trim()}\"";
 
+    private static string? GetDecoratedTitleQuery(
+        string title,
+        string? originalTitle,
+        IReadOnlyList<ParsedTrackMetadata> hypotheses,
+        HashSet<string> queries)
+    {
+        var excludedTitle = NonSingleTrackRegex();
+        if (excludedTitle.IsMatch(title) || (originalTitle is not null && excludedTitle.IsMatch(originalTitle)))
+            return null;
+
+        foreach (var hypothesis in hypotheses)
+        {
+            var artist = GetPrimaryArtist(hypothesis);
+            var suffix = TrailingTitleSuffixRegex().Match(hypothesis.SearchTitle);
+            if (artist is null || !suffix.Success || suffix.Index == 0)
+            {
+                continue;
+            }
+
+            var decoration = SearchableTitleSuffixRegex().Match(suffix.Groups["suffix"].Value.Trim());
+            if (!decoration.Success)
+                continue;
+
+            var featured = decoration.Groups["featured"];
+            if (featured.Success)
+            {
+                var credits = TrackMetadataParser.Parse(null, featured.Value, parseArtistFromTitle: false).ArtistCredits;
+                if (credits.Count == 0 || !credits.All(hypothesis.ArtistCredits.Contains))
+                    continue;
+            }
+
+            // Use the shorter title for retrieval only. Assess candidates against the original observation.
+            var coreTitle = hypothesis.SearchTitle[..suffix.Index];
+            var query = $"track:{Quote(coreTitle)} artist:{Quote(artist)}";
+            if (!queries.Contains(query))
+                return query;
+        }
+
+        return null;
+    }
+
+    [GeneratedRegex(@"(?:\((?<suffix>[^()]*)\)|\[(?<suffix>[^\[\]]*)\]|（(?<suffix>[^（）]*)）)\s*$",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex TrailingTitleSuffixRegex();
+
+    [GeneratedRegex(@"^(?:(?:(?:with|feat\.?|ft\.?|featuring)\s+|w/\s*)(?<featured>.+)|live(?:\s+(?:version|recording)|\s+(?:at|from|in)\s+.+)?|(?:.+\s+)?remix|.+\s+(?:opening|ending)\s+theme(?:\s+song)?)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SearchableTitleSuffixRegex();
+
+    [GeneratedRegex(@"\b(?:mash[\s-]*ups?|(?:continuous|full)(?:[\s-]+dj)?[\s-]+mix(?:es)?|(?:full|live|dj)[\s-]+sets?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NonSingleTrackRegex();
+
     private static string? GetPrimaryArtist(ParsedTrackMetadata parsed)
     {
-        var displayArtist = parsed.DisplayArtist ?? parsed.SearchArtist;
-        if (string.IsNullOrWhiteSpace(displayArtist))
+        var queryArtist = TrackMetadataParser.StripFeaturedArtists(parsed.DisplayArtist ?? parsed.SearchArtist);
+        if (string.IsNullOrWhiteSpace(queryArtist))
         {
             return null;
         }
 
-        return displayArtist
+        return queryArtist
             .Split([",", " & ", " and ", " × ", " x "], 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
             .FirstOrDefault();
     }

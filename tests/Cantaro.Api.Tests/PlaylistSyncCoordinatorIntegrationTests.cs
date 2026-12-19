@@ -665,15 +665,18 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RejectedCheckpoint_DoesNotAuthorizeAnExport(bool alreadyPresent)
+    [InlineData(false, "rejected")]
+    [InlineData(true, "rejected")]
+    [InlineData(false, "conflicted")]
+    [InlineData(true, "conflicted")]
+    [InlineData(false, "assigned-elsewhere")]
+    [InlineData(true, "assigned-elsewhere")]
+    public async Task RestrictedCheckpoint_DoesNotAuthorizeAnExport(bool alreadyPresent, string restriction)
     {
         await using var scenario = await Scenario.CreateAsync(["A"]);
         scenario.Link("spotify", alreadyPresent ? ["A"] : []);
         await scenario.CheckpointMatchAsync("spotify", "A");
-        scenario.Db.TrackObservations.Add(new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
-            SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
+        AddDestinationRestriction(scenario, restriction);
         await scenario.SaveAsync();
         var searches = 0;
         var provider = scenario.Provider("spotify");
@@ -693,12 +696,17 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         Assert.Empty(await scenario.Db.PlaylistExportAttempts.ToListAsync());
     }
 
-    [Fact]
-    public async Task DestinationRejectedDuringFinalRead_AbortsBeforeExport()
+    [Theory]
+    [InlineData("rejected", true)]
+    [InlineData("conflicted", true)]
+    [InlineData("assigned-elsewhere", true)]
+    [InlineData("conflicted", false)]
+    [InlineData("assigned-elsewhere", false)]
+    public async Task DestinationRestrictedDuringFinalRead_AbortsBeforeExport(string restriction, bool checkpointed)
     {
         await using var scenario = await Scenario.CreateAsync(["A"]);
         scenario.Link("spotify", []);
-        await scenario.CheckpointMatchAsync("spotify", "A");
+        if (checkpointed) await scenario.CheckpointMatchAsync("spotify", "A");
         scenario.Db.TrackObservations.AddRange(
             new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 43,
                 SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic },
@@ -706,12 +714,12 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
                 SourceType = "youtube", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
         await scenario.SaveAsync();
         var provider = scenario.Provider("spotify");
-        provider.OnResolve = (_, _) => throw new InvalidOperationException("No search expected.");
+        provider.OnResolve = (_, _) => checkpointed
+            ? throw new InvalidOperationException("No search expected.") : Task.FromResult<string?>("A");
         provider.AfterRead = count =>
         {
             if (count != 2) return;
-            scenario.Db.TrackObservations.Add(new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
-                SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
+            AddDestinationRestriction(scenario, restriction);
             scenario.Db.SaveChanges();
         };
 
@@ -724,7 +732,61 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal("error", link.LastSyncStatus);
         Assert.NotNull(link.NextAttemptAt);
         Assert.Null(link.PendingWriteJson);
+        Assert.Null(link.MatchingProgressJson);
         Assert.Empty(await scenario.Db.PlaylistExportAttempts.ToListAsync());
+    }
+
+    [Fact]
+    public async Task AcknowledgedDestinationConflictDuringFinalRead_PreservesOccurrenceAndWritesOtherAddition()
+    {
+        await using var scenario = await Scenario.CreateAsync(["A"]);
+        scenario.Link("spotify", ["A"]);
+        await scenario.CheckpointMatchAsync("spotify", "A");
+        var link = scenario.Mapping("spotify");
+        var acknowledged = await scenario.Db.PlaylistEntries.SingleAsync();
+        var provider = scenario.Provider("spotify");
+        link.BaselineJson = new PlaylistSyncBaseline([provider.SyncItem("A") with
+            { DestinationBinding = PlaylistDestinationBinding.From(link, acknowledged) }]).Serialize();
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = 42, PlaylistId = scenario.Playlist.Id,
+            TrackId = scenario.TrackId("B"), Position = 1
+        });
+        await scenario.SaveAsync();
+        provider.AfterRead = count =>
+        {
+            if (count != 2) return;
+            AddDestinationRestriction(scenario, "conflicted");
+            scenario.Db.SaveChanges();
+        };
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "spotify", default);
+
+        Assert.True(link.LastSyncStatus == "success", link.LastError);
+        Assert.Equal(["A", "B"], provider.Items);
+        Assert.Equal(1, scenario.Writer("spotify").ReconcileCount);
+        Assert.DoesNotContain(acknowledged.Id, PlaylistMatchingProgress.Read(link.MatchingProgressJson).Keys);
+        Assert.Equal("B", (await scenario.Db.PlaylistExportAttempts.SingleAsync()).ExternalTrackId);
+    }
+
+    private static void AddDestinationRestriction(Scenario scenario, string restriction)
+    {
+        if (restriction == "rejected")
+        {
+            scenario.Db.TrackObservations.Add(new TrackObservation { Id = Guid.NewGuid(), OwnerUserId = 42,
+                SourceType = "spotify", ExternalId = "A", MatchStatus = TrackMatchingStatuses.NotMusic });
+            return;
+        }
+        var now = DateTimeOffset.UtcNow;
+        var item = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = "spotify", ExternalId = "A", FactsJson = """{"Title":"Song"}""",
+            VerificationMethod = CatalogVerificationMethods.SpotifyApplication, VisibilityState = CatalogVisibility.Public,
+            VerifiedAt = now.AddMinutes(-1), RevalidateAfter = now.AddHours(1), Revision = 1
+        };
+        scenario.Db.ProviderCatalogItems.Add(CatalogFixture.Associate(item, scenario.TrackId("C"),
+            restriction == "conflicted" ? RecordingAssociationState.Conflicted : RecordingAssociationState.Verified,
+            item.Revision));
     }
 
     [Theory]

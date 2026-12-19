@@ -19,4 +19,5 @@ public sealed class MusicBrainzRecordingMatch
     public int? DurationSeconds { get; init; }
     public int SearchScore { get; init; }
     public string? RawMetadata { get; init; }
+    internal DateTimeOffset? FirstReleaseDate { get; init; }
 }
