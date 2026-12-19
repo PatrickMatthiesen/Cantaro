@@ -4,7 +4,7 @@ import { MusicPlatformIcon, type PlatformId } from '@cantaro/client-shared/music
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { MusicRelativeTime } from './MusicRelativeTime';
 import { MusicArtwork } from './MusicArtwork';
-import { formatDuration, platformName } from './musicPresentation';
+import { formatTrackDuration, getCollectionDurationLabel, platformName } from './musicPresentation';
 import { sliceTrackPage } from './trackTablePagination';
 
 export interface MusicCollectionTrack {
@@ -49,7 +49,6 @@ interface MusicCollectionDetailPageProps {
   ownerLabel?: string;
   updatedAt?: string;
   songsLabel: string;
-  durationLabel?: string;
   tracks: MusicCollectionTrack[];
   isLoadingTracks?: boolean;
   emptyTrackLabel: string;
@@ -370,6 +369,7 @@ const TrackRow = memo(function TrackRow({
 }) {
   const artist = track.artist ?? 'Unknown artist';
   const albums = track.albums?.join(', ') ?? '';
+  const duration = formatTrackDuration(track.durationSeconds);
   const rowStateClassName = track.isPlaying ? 'bg-info-surface' : 'hover:bg-surface-hover';
 
   return (
@@ -385,7 +385,9 @@ const TrackRow = memo(function TrackRow({
         </span>
       ) : null}
       <span className="max-xl:hidden"><TrackPlatforms platformIds={track.platformIds} /></span>
-      <span className="justify-self-start font-mono text-xs text-content-muted sm:justify-self-auto">{formatDuration(track.durationSeconds)}</span>
+      <span className="justify-self-start font-mono text-xs text-content-muted sm:justify-self-auto">
+        {duration ?? <><span aria-hidden>—</span><span className="sr-only">Unknown duration</span></>}
+      </span>
       <MoreTrackActions title={track.title} track={track} onQueueTrack={onQueueTrack} />
     </li>
   );
@@ -615,17 +617,6 @@ function RightRail({
   );
 }
 
-function getCollectionDurationLabel(tracks: MusicCollectionTrack[], fallback?: string) {
-  if (fallback) return fallback;
-
-  const totalSeconds = tracks.reduce((total, track) => total + (track.durationSeconds ?? 0), 0);
-  if (totalSeconds <= 0) return undefined;
-
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.round((totalSeconds % 3600) / 60);
-  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
-}
-
 type CollectionHeroProps = Omit<MusicCollectionDetailPageProps, 'backTo' | 'backParams' | 'backLabel' | 'emptyTrackLabel' | 'onPlayTrack' | 'onQueueTrack'>;
 
 function CollectionHeroTitle({
@@ -642,15 +633,14 @@ function CollectionHeroTitle({
 
 function CollectionTrackSummary({
   songsLabel,
-  durationLabel,
   tracks,
-}: Pick<CollectionHeroProps, 'songsLabel' | 'durationLabel' | 'tracks'>) {
-  const computedDurationLabel = getCollectionDurationLabel(tracks, durationLabel);
+}: Pick<CollectionHeroProps, 'songsLabel' | 'tracks'>) {
+  const durationLabel = getCollectionDurationLabel(tracks);
 
   return (
     <p className="text-sm font-black text-content sm:text-base">
       {songsLabel}
-      {computedDurationLabel ? <span className="font-semibold text-content-muted"> · {computedDurationLabel}</span> : null}
+      {durationLabel ? <span className="font-semibold text-content-muted"> · {durationLabel}</span> : null}
     </p>
   );
 }
@@ -671,16 +661,15 @@ function CollectionHeroMeta({
   ownerLabel,
   updatedAt,
   songsLabel,
-  durationLabel,
   tracks,
   actionSlot,
   onPlayAll,
   onShuffle,
-}: Pick<CollectionHeroProps, 'ownerLabel' | 'updatedAt' | 'songsLabel' | 'durationLabel' | 'tracks' | 'actionSlot' | 'onPlayAll' | 'onShuffle'>) {
+}: Pick<CollectionHeroProps, 'ownerLabel' | 'updatedAt' | 'songsLabel' | 'tracks' | 'actionSlot' | 'onPlayAll' | 'onShuffle'>) {
   return (
     <div className="flex min-w-0 flex-col justify-between gap-3">
       <div>
-        <CollectionTrackSummary songsLabel={songsLabel} durationLabel={durationLabel} tracks={tracks} />
+        <CollectionTrackSummary songsLabel={songsLabel} tracks={tracks} />
         <CollectionOwnerMeta ownerLabel={ownerLabel} updatedAt={updatedAt} />
       </div>
       {actionSlot || onPlayAll || onShuffle ? (
@@ -759,7 +748,6 @@ export function MusicCollectionDetailPage(props: MusicCollectionDetailPageProps)
             ownerLabel={props.ownerLabel}
             updatedAt={props.updatedAt}
             songsLabel={props.songsLabel}
-            durationLabel={props.durationLabel}
             tracks={props.tracks}
             actionSlot={props.actionSlot}
             onPlayAll={props.onPlayAll}

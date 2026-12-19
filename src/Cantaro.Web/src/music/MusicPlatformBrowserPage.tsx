@@ -40,6 +40,7 @@ function mapPlatformSongToTrack(platformId: PlaylistSyncService, song: PlatformS
     id: song.id,
     entryId: `${song.id}:${song.index}`,
     title: song.title,
+    durationSeconds: song.durationSeconds,
     artworkUrl: song.thumbnailUrl,
     addedLabel: song.publishedAt,
     platformIds: [platformId],
@@ -56,7 +57,6 @@ function mapPlatformSongToTrack(platformId: PlaylistSyncService, song: PlatformS
     albumLinks: albumUrl ? albums.map((name) => ({ name, url: albumUrl })) : [],
     artworkExternalUrl: albumUrl ?? song.externalUrl,
     preserveArtworkAspectRatio: true,
-    durationSeconds: song.durationSeconds,
     externalUrl: song.externalUrl,
   };
 }
@@ -108,6 +108,13 @@ function SpotifyActionSlot({ externalUrl }: { externalUrl?: string }) {
   );
 }
 
+function formatPlatformPlaylistCount(itemCount: number, itemUnit: string, displayedCount: number): string {
+  const total = `${itemCount.toLocaleString()} ${itemUnit}`;
+  return displayedCount > 0 && displayedCount < itemCount
+    ? `${displayedCount.toLocaleString()} of ${total} shown`
+    : total;
+}
+
 function PlatformPlaylistDetail({
   platformId,
   playlist,
@@ -126,6 +133,7 @@ function PlatformPlaylistDetail({
   const name = platformName(platformId);
   const config = platformConfigById[platformId];
   const hasSelection = selectedPlaylist === playlist;
+  const isLoadingTracks = !hasSelection || isLoadingSongs;
   const tracks = useMemo(() => hasSelection ? songs.map((song) => mapPlatformSongToTrack(platformId, song)) : [], [hasSelection, platformId, songs]);
   const suggestions = useMemo(
     () => getPlatformSuggestions(platformId, playlists, playlist.id),
@@ -135,7 +143,7 @@ function PlatformPlaylistDetail({
   return (
     <MusicCollectionDetailPage
       title={playlist.title}
-      description={playlist.description}
+      description={playlist.description?.trim() === 'null' ? undefined : playlist.description}
       artworkUrl={playlist.thumbnailUrl}
       artworkExternalUrl={playlist.externalUrl}
       preserveArtworkAspectRatio={config.preserveArtworkAspectRatio}
@@ -143,10 +151,9 @@ function PlatformPlaylistDetail({
       backParams={{ platformId }}
       backLabel={`Back to ${name} playlists`}
       ownerLabel={playlist.ownerName ?? name}
-      updatedAt={playlist.publishedAt}
-      songsLabel={`${playlist.itemCount.toLocaleString()} ${config.itemUnit}`}
+      songsLabel={formatPlatformPlaylistCount(playlist.itemCount, config.itemUnit, isLoadingTracks ? 0 : tracks.length)}
       tracks={tracks}
-      isLoadingTracks={!hasSelection || isLoadingSongs}
+      isLoadingTracks={isLoadingTracks}
       emptyTrackLabel={config.emptyTrackLabel}
       suggestions={suggestions}
       actionSlot={platformId === 'spotify' ? <SpotifyActionSlot externalUrl={playlist.externalUrl} /> : undefined}

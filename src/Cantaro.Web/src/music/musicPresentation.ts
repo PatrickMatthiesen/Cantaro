@@ -16,6 +16,29 @@ export function formatDuration(seconds?: number): string {
   return `${minutes}:${String(remainingSeconds).padStart(2, '0')}`;
 }
 
+function hasTrackDuration(seconds: number | null | undefined): seconds is number {
+  return typeof seconds === 'number' && Number.isInteger(seconds) && seconds > 0;
+}
+
+export function formatTrackDuration(seconds?: number | null): string | undefined {
+  return hasTrackDuration(seconds) ? formatDuration(seconds) : undefined;
+}
+
+export function getCollectionDurationLabel(tracks: readonly { durationSeconds?: number | null }[]): string | undefined {
+  if (tracks.length === 0) return undefined;
+
+  let totalSeconds = 0;
+  for (const { durationSeconds } of tracks) {
+    if (!hasTrackDuration(durationSeconds)) return undefined;
+    totalSeconds += durationSeconds;
+  }
+
+  const totalMinutes = Math.round(totalSeconds / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
 export function formatTimestamp(value?: string): string | null {
   if (!value) return null;
   const date = new Date(value);

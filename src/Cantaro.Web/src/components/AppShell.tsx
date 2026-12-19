@@ -42,7 +42,7 @@ function LandingPage() {
             <ol className="mt-6 space-y-3">
               {[
                 'Create an account and sign in.',
-                'Connect your first music service. YouTube is available now, with more platforms coming later.',
+                'Connect YouTube or Spotify.',
                 'Run sync and manage playlist updates from Cantaro.',
               ].map((item, index) => (
                 <li key={item} className="flex items-start gap-3 border-t border-border-subtle py-4 first:border-0">

@@ -1,10 +1,10 @@
 import { RouterProvider } from '@tanstack/react-router';
-import { AuthProvider } from './contexts/AuthContext';
+import { AuthProvider } from './contexts/AuthProvider';
 import { router } from './router';
 
 function App() {
   return (
-    <AuthProvider>
+    <AuthProvider invalidateRoutes={router.invalidate}>
       <RouterProvider router={router} />
     </AuthProvider>
   );

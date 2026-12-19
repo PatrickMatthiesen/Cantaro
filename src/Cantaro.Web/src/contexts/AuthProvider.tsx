@@ -1,35 +1,15 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { authApi } from '@cantaro/client-shared/auth';
 import type { User, RegisterRequest, LoginRequest, ThemePreference } from '@cantaro/client-shared/auth';
 import { platformManager } from '@cantaro/client-shared/music';
 import { clearProviderTitleDetailsCache } from '@cantaro/client-shared/media';
-import { router } from '../router';
-
-interface AuthContextType {
-  user: User | null;
-  isAuthenticated: boolean;
-  isLoading: boolean;
-  login: (request: LoginRequest) => Promise<void>;
-  register: (request: RegisterRequest) => Promise<void>;
-  logout: () => Promise<void>;
-  logoutError: string | null;
-  setProfile: (user: User) => void;
-}
-
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
-
-// eslint-disable-next-line react-refresh/only-export-components
-export const useAuth = () => {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
-  return context;
-};
+import { AuthContext } from './AuthContext';
+import type { AuthContextType } from './AuthContext';
 
 interface AuthProviderProps {
   children: ReactNode;
+  invalidateRoutes: () => Promise<void>;
 }
 
 function clearAccountCaches() {
@@ -37,7 +17,7 @@ function clearAccountCaches() {
   clearProviderTitleDetailsCache();
 }
 
-export const AuthProvider = ({ children }: AuthProviderProps) => {
+export const AuthProvider = ({ children, invalidateRoutes }: AuthProviderProps) => {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [logoutError, setLogoutError] = useState<string | null>(null);
@@ -68,8 +48,8 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
     if (currentRequest !== profileRequest.current) return;
     setUser(currentUser);
     setIsLoading(false);
-    await router.invalidate();
-  }, []);
+    await invalidateRoutes();
+  }, [invalidateRoutes]);
 
   const register = useCallback(async (request: RegisterRequest) => {
     await authApi.register(request);
@@ -87,8 +67,8 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
     clearAccountCaches();
     setUser(null);
     setIsLoading(false);
-    await router.invalidate();
-  }, []);
+    await invalidateRoutes();
+  }, [invalidateRoutes]);
 
   const setProfile = useCallback((profile: User) => {
     setUser((current) => current?.id === profile.id ? profile : current);
