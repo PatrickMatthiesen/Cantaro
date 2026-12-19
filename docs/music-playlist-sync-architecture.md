@@ -17,6 +17,8 @@ The implementation below supersedes the historical audit in this document.
 
 Two copies of the same YouTube video share a video ID. Each has its own playlist item ID. If the original copy becomes unavailable and someone adds a readable copy, Cantaro keeps the original playlist item ID and its link to the local entry. A verified receipt for that account and playlist can identify the video in the new copy. That receipt alone cannot transfer the original entry's membership or authorize a future export.
 
+When duplicates are enabled and Cantaro can identify each copy, it compares the previous playlist item IDs even after a local or remote deletion. If Cantaro and YouTube each remove a different copy, both removals apply. If YouTube replaces a copy during sync, Cantaro stops before writing. On the next complete read, a replacement with a new playlist item ID counts as an addition.
+
 Attach, create, and rename confirmations reject stale or expired previews. Refresh the preview and review the current state before confirming again. If link initialization needs review after a failed attempt, retry with a fresh preview and the original direction and initial contents.
 
 - `MusicPlaylistSync:Enabled=false` pauses the playlist scheduler and music sync job worker. It also rejects manual requests to run playlist sync.

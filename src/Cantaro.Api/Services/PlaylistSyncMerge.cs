@@ -42,6 +42,9 @@ public sealed record PlaylistSyncItem(Guid? TrackId, Guid? ObservationId, string
     internal bool PreserveLocalEntry { get; init; }
     [JsonIgnore]
     internal bool IsSpotifyAlias { get; init; }
+    // Marks a prior YouTube receipt for merge comparison only.
+    [JsonIgnore]
+    internal bool CompareYouTubeSlot { get; init; }
 
     public string Identity => TrackId is { } track ? $"track:{track}" : ObservationId is { } observation
         ? $"observation:{observation}" : $"{Service}:{ExternalId}";
@@ -95,14 +98,23 @@ public static class PlaylistSyncMerge
         IReadOnlyList<PlaylistSyncItem>? confirmedYouTubeOccurrences = null)
     {
         var receipts = EntryReceipts(allowDuplicates, acknowledged ?? remote, confirmedYouTubeOccurrences);
-        if (receipts.Count == 0)
+        var compared = allowDuplicates && baseline is not null
+            ? baseline.Where(item => item.CompareYouTubeSlot).ToDictionary(item => item.RemoteItemId!, StringComparer.Ordinal) : [];
+        if (receipts.Count == 0 && compared.Count == 0)
             return MergeCore(current, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder);
 
         var retained = RetainedEntries(receipts);
         var local = ReserveEntries(current, retained);
+        retained.UnionWith(compared.Values.Select(item => (item.DestinationBinding!.EntryId, item.TrackId)));
         return MergeCore(local, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder,
-            item => LocalIdentity(item, retained), item => ReceiptIdentity(item, receipts));
+            item => LocalIdentity(item, retained),
+            item => item.RemoteItemId is { } id && compared.TryGetValue(id, out var previous) && MatchesYouTubeSlot(previous, item)
+                ? EntryIdentity(previous.DestinationBinding!.EntryId) : ReceiptIdentity(item, receipts));
     }
+
+    internal static bool MatchesYouTubeSlot(PlaylistSyncItem receipt, PlaylistSyncItem item)
+        => item.Service == "youtube" && item.RemoteItemId == receipt.RemoteItemId && item.ExternalId == receipt.ExternalId
+            && item.TrackId == receipt.TrackId && item.ObservationId == receipt.ObservationId;
 
     private static PlaylistMergeResult MergeCore(
         IReadOnlyList<PlaylistSyncItem> current, IReadOnlyList<PlaylistSyncItem>? baseline,

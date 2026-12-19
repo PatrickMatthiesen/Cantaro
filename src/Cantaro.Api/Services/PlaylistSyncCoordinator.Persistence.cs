@@ -123,27 +123,30 @@ public sealed partial class PlaylistSyncCoordinator
         => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged,
             spotifyAliasRead: spotifyAliasRead, youtubeRead: youtubeRead);
 
-    private async Task<List<PlaylistSyncItem>> ConfirmYouTubeOccurrencesAsync(ServicePlaylistMapping link,
-        IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactOccurrences,
+    private async Task<(List<PlaylistSyncItem> Confirmed, HashSet<PlaylistSyncItem> Comparisons)> ConfirmYouTubeOccurrencesAsync(
+        ServicePlaylistMapping link, IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactOccurrences,
+        List<(PlaylistSyncItem Receipt, bool RemotePresent)> comparisonCandidates,
         HashSet<Guid> confirmedEntries, CancellationToken ct)
     {
+        if (exactOccurrences.Count == 0 && comparisonCandidates.Count == 0) return ([], []);
         var byBinding = previous.ToLookup(item => item.DestinationBinding?.EntryId);
-        var candidates = exactOccurrences.Where(item => item.DestinationBinding is { } binding
-            && byBinding[binding.EntryId].Count() == 1).ToList();
-        if (candidates.Count == 0) return [];
+        var scope = PlaylistDestinationBinding.From(link, new PlaylistEntry());
+        bool IsScoped(PlaylistSyncItem item) => item.DestinationBinding is { } binding
+            && binding.EntryId != Guid.Empty && byBinding[binding.EntryId].Count() == 1
+            && binding == (scope with { EntryId = binding.EntryId, ObservationTrackId = binding.ObservationTrackId });
 
-        var ids = candidates.Select(item => item.DestinationBinding!.EntryId).ToArray();
+        var candidates = exactOccurrences.Where(IsScoped).ToList();
+        var comparable = comparisonCandidates.Where(candidate => IsScoped(candidate.Receipt)).ToList();
+        var ids = candidates.Concat(comparable.Select(candidate => candidate.Receipt))
+            .Select(item => item.DestinationBinding!.EntryId).Distinct().ToArray();
+        if (ids.Length == 0) return ([], []);
         var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
             .Where(item => item.PlaylistId == link.PlaylistId && item.OwnerUserId == link.UserId && ids.Contains(item.Id))
             .ToDictionaryAsync(item => item.Id, ct);
         var confirmed = new List<PlaylistSyncItem>();
         foreach (var item in candidates)
         {
-            var binding = item.DestinationBinding!;
-            if (!entries.TryGetValue(binding.EntryId, out var entry) || entry.TrackId != item.TrackId
-                || entry.TrackObservationId != item.ObservationId || binding != PlaylistDestinationBinding.From(link, entry)
-                || item.ObservationId is not null && entry.TrackObservation?.OwnerUserId != link.UserId)
-                continue;
+            if (!entries.TryGetValue(item.DestinationBinding!.EntryId, out var entry) || !MatchesEntry(item, entry)) continue;
             if (item.TrackId is null && (item.ObservationId is null
                 || entry.TrackObservation is not { TrackId: null, SourceType: "youtube", MatchStatus: TrackMatchingStatuses.Pending } source
                 || source.ExternalId != item.ExternalId))
@@ -151,7 +154,59 @@ public sealed partial class PlaylistSyncCoordinator
             confirmedEntries.Add(entry.Id);
             confirmed.Add(item);
         }
-        return confirmed;
+
+        var comparisons = new HashSet<PlaylistSyncItem>();
+        var missing = new List<PlaylistSyncItem>();
+        foreach (var (item, remotePresent) in comparable)
+        {
+            if (item.TrackId is null) continue;
+            if (!entries.TryGetValue(item.DestinationBinding!.EntryId, out var entry))
+                missing.Add(item);
+            else if (!remotePresent && MatchesEntry(item, entry))
+                comparisons.Add(item);
+        }
+        if (missing.Count > 0)
+        {
+            // A row outside this playlist or owner is not a local deletion.
+            var missingIds = missing.Select(item => item.DestinationBinding!.EntryId).ToArray();
+            var wrongScopeIds = await db.PlaylistEntries.Where(item => missingIds.Contains(item.Id))
+                .Select(item => item.Id).ToHashSetAsync(ct);
+            missing.RemoveAll(item => wrongScopeIds.Contains(item.DestinationBinding!.EntryId));
+        }
+        if (missing.Count > 0)
+        {
+            // A deleted entry can identify a previous occurrence for the merge.
+            // Check that the recording and any source evidence still agree.
+            var trackIds = missing.Select(item => item.TrackId!.Value).Distinct().ToArray();
+            var tracks = await db.Tracks.Where(item => trackIds.Contains(item.Id)).Select(item => item.Id).ToHashSetAsync(ct);
+            var observationIds = missing.Select(item => item.ObservationId).OfType<Guid>().Distinct().ToArray();
+            var observations = observationIds.Length == 0 ? [] : await db.TrackObservations.AsNoTracking()
+                .Where(item => item.OwnerUserId == link.UserId && observationIds.Contains(item.Id)
+                    && item.MatchStatus != TrackMatchingStatuses.NotMusic).ToDictionaryAsync(item => item.Id, ct);
+            foreach (var item in missing)
+                if (tracks.Contains(item.TrackId!.Value)
+                    && (item.ObservationId is { } id
+                        ? observations.TryGetValue(id, out var observation)
+                            && observation.TrackId == item.DestinationBinding!.ObservationTrackId
+                        : item.DestinationBinding!.ObservationTrackId is null))
+                    comparisons.Add(item);
+        }
+
+        if (comparisons.Count > 0)
+        {
+            // Keep ordinal matching for uncertain siblings. An unverified
+            // prior copy could otherwise consume the new slot's canonical key.
+            var keyed = confirmed.ToHashSet();
+            keyed.UnionWith(comparisons);
+            var uncertain = previous.Where(item => !keyed.Contains(item)).Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
+            comparisons.RemoveWhere(item => uncertain.Contains(item.Identity));
+        }
+        return (confirmed, comparisons);
+
+        bool MatchesEntry(PlaylistSyncItem item, PlaylistEntry entry)
+            => entry.TrackId == item.TrackId && entry.TrackObservationId == item.ObservationId
+                && item.DestinationBinding == PlaylistDestinationBinding.From(link, entry)
+                && (item.ObservationId is null || entry.TrackObservation?.OwnerUserId == link.UserId);
     }
 
     private async Task<List<PlaylistSyncItem>> NormalizeIdentitiesAsync(IEnumerable<PlaylistSyncItem> source, CancellationToken ct)

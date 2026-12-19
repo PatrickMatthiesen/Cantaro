@@ -116,7 +116,7 @@ public sealed partial class YouTubePlaylistWriterTests
     public async Task Coordinator_RefusesToDeleteAReplacementForTheSecondReadableDuplicate()
     {
         await using var db = CreateOpaqueMembershipDb();
-        var (_, client, provider, _, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
+        var (tracks, client, provider, _, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
         var ct = CancellationToken.None;
         provider.ReadBindingDb = db;
         provider.UseExportReadGuard = true;
@@ -146,6 +146,69 @@ public sealed partial class YouTubePlaylistWriterTests
             () => Assert.Equal(writesBeforeReplacement + 2, client.WriteCount),
             () => Assert.Equal("The platform playlist changed during sync. Cantaro will read it again before writing.", savedLink.LastError),
             () => Assert.Null(savedLink.PendingWriteJson));
+
+        var replacementId = await SyncAndAssertAsync();
+        Assert.Equal(replacementId, await SyncAndAssertAsync());
+
+        async Task<Guid> SyncAndAssertAsync()
+        {
+            await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
+
+            var syncedLink = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
+            var local = await db.PlaylistEntries.AsNoTracking().Where(entry => entry.PlaylistId == link.PlaylistId)
+                .OrderBy(entry => entry.Position).ToListAsync(ct);
+            Assert.Multiple(
+                () => Assert.True(syncedLink.LastSyncStatus == "success", syncedLink.LastError ?? syncedLink.LastSyncStatus),
+                () => Assert.Null(syncedLink.PendingWriteJson),
+                () => Assert.Equal(["item-0", "item-1", "item-2", "item-4"], client.ItemIds),
+                () => Assert.Equal(writesBeforeReplacement + 2, client.WriteCount),
+                () => Assert.Equal([tracks["a"], tracks["b"], tracks["c"], tracks["b"]], local.Select(entry => entry.TrackId)));
+            Assert.Equal(entries.Take(3), local.Take(3).Select(entry => entry.Id));
+            Assert.DoesNotContain(local[3].Id, entries);
+            var receipts = PlaylistSyncBaseline.Parse(syncedLink.BaselineJson)!.Items.Where(item => item.ExternalId == "b").ToArray();
+            Assert.Equal(["item-1", "item-4"], receipts.Select(item => item.RemoteItemId));
+            Assert.Equal([PlaylistDestinationBinding.From(syncedLink, local[1]), PlaylistDestinationBinding.From(syncedLink, local[3])],
+                receipts.Select(item => item.DestinationBinding));
+            return local[3].Id;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Coordinator_PropagatesSimultaneousRemovalsOfDifferentReadableDuplicates(bool removeFirstLocally)
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (_, client, provider, coordinator, link) = await SeedVerifiedOpaqueDuplicatesAsync(db);
+        var ct = CancellationToken.None;
+        provider.ReadBindingDb = db;
+        provider.UseExportReadGuard = true;
+        var entries = await ReadOpaqueEntryIdsAsync(db);
+        var locallyRemovedIndex = removeFirstLocally ? 1 : 3;
+        var remotelyRemovedId = removeFirstLocally ? "item-3" : "item-1";
+        Assert.True(await new MusicLibraryQueryService(db)
+            .RemoveEntryFromPlaylistAsync(entries[locallyRemovedIndex], link.PlaylistId, Account.UserId, ct));
+        await client.DeletePlaylistItemAsync(Account, remotelyRemovedId, ct);
+        var writesBeforeSync = client.WriteCount;
+        var insertsBeforeSync = client.InsertCount;
+
+        await SyncAndAssertAsync();
+        await SyncAndAssertAsync();
+
+        async Task SyncAndAssertAsync()
+        {
+            await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
+
+            var localEntries = await ReadOpaqueEntryIdsAsync(db);
+            Assert.Multiple(
+                () => Assert.True(link.LastSyncStatus == "success", link.LastError ?? link.LastSyncStatus),
+                () => Assert.Null(link.PendingWriteJson),
+                () => Assert.Equal([entries[0], entries[2]], localEntries),
+                () => Assert.Equal(["item-0", "item-2"], client.ItemIds),
+                () => Assert.Equal([remotelyRemovedId, $"item-{locallyRemovedIndex}"], client.DeletedItemIds),
+                () => Assert.Equal(writesBeforeSync + 1, client.WriteCount),
+                () => Assert.Equal(insertsBeforeSync, client.InsertCount));
+        }
     }
 
     private sealed class ReplacingDuplicateProvider(CoordinatorProvider provider, Func<Task> replaceDuplicate)
