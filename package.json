@@ -34,6 +34,6 @@
         "compose:up": "docker compose -p cantaro up"
     },
     "devDependencies": {
-        "postcss": "^8.5.34"
+        "postcss": "^8.5.35"
     }
 }
