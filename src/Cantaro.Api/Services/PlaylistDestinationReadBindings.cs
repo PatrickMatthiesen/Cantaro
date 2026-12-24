@@ -376,6 +376,21 @@ internal static class PlaylistDestinationReadBindings
         var previousYouTube = youtubeSlots is null ? [] : PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items ?? [];
         var previousSlotIds = previousYouTube.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
         var currentSlotIds = youtubeSlots?.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var pendingYouTube = rawRead is not null && legacy is { Count: > 0 }
+            ? PlaylistSyncBaseline.Parse(link.PendingWriteJson) : null;
+        // A legacy membership-only pending write can corroborate an overlapping
+        // receipt. It cannot supply a new source or replace the baseline identity.
+        var legacyPending = pendingYouTube is { TrackWrite: null }
+            && pendingYouTube.Items.All(item => item.DestinationBinding is null && item.RemoteItemId is null);
+        var legacySourceSlots = rawRead is not null && legacy is { Count: > 0 } && link.State == "active"
+            && (link.PendingWriteJson is null || legacyPending)
+            ? rawRead.ToLookup(item => item.ExternalId, StringComparer.Ordinal) : null;
+        var previousVideos = legacySourceSlots is null ? null : previousYouTube.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        var pendingVideos = legacyPending ? pendingYouTube!.Items.ToLookup(item => item.ExternalId, StringComparer.Ordinal) : null;
+        var sourceEntries = legacySourceSlots is null ? null : entries.ToLookup(entry => entry.TrackObservationId);
+        var legacyProofs = legacySourceSlots is null ? null : saved.Where(pair =>
+            pair.Value.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion)
+            .ToLookup(pair => pair.Value.ExternalId, pair => pair.Key, StringComparer.Ordinal);
         // After the merge, a retained readable slot can acknowledge its new local
         // entry. Only upgrade the same unbound ID and recording from the baseline.
         var verifiedSlots = acknowledged?.Where(item => item.RemoteItemId is { } id && item.DestinationBinding is not null
@@ -443,6 +458,11 @@ internal static class PlaylistDestinationReadBindings
                 if (item.ExternalId is not { } unbound) return item;
                 if (legacy is not null && (!available || legacyExports.Contains(unbound)))
                 {
+                    if (available && ReadLegacyYouTubeSource(item, unbound) is { } sourceReceipt)
+                    {
+                        ownedYouTubeReferenceSlots?.Add(position);
+                        return sourceReceipt;
+                    }
                     // A current public observation can be re-matched independently of
                     // its historical recording. Never restore the old match over it.
                     if (available && !catalogConflicts.Contains(unbound)
@@ -507,6 +527,39 @@ internal static class PlaylistDestinationReadBindings
                 ownedYouTubeReferenceSlots!.Add(position);
             return link.Service == "youtube" ? choice with { RemoteItemId = item.RemoteItemId } : choice;
         }).ToList();
+
+        PlaylistSyncItem? ReadLegacyYouTubeSource(PlaylistSyncItem item, string videoId)
+        {
+            // Legacy receipts had no slot or entry ID. Require one readable occurrence
+            // and the exact still-owned source entry before recovering its observation.
+            if (legacySourceSlots is null || catalogConflicts.Contains(videoId) || assignments.ContainsKey(videoId)
+                || !PlaylistSyncCoordinator.IsStableYouTubeItemId(item.RemoteItemId)
+                || currentSlotIds![item.RemoteItemId].Count() != 1 || legacySourceSlots[videoId].Count() != 1)
+                return null;
+
+            if (previousVideos![videoId].Take(2).ToArray() is not [PlaylistSyncItem
+                    { DestinationBinding: null, RemoteItemId: null, ObservationId: { } sourceId, Service: "youtube" } receipt]
+                || pendingVideos is not null && (pendingVideos[videoId].Take(2).ToArray() is not [var pendingReceipt]
+                    || pendingReceipt != receipt))
+                return null;
+
+            if (!observations.TryGetValue(sourceId, out var source)
+                || source is not { TrackId: null, MatchStatus: TrackMatchingStatuses.Pending, AcceptedCandidateId: null,
+                    InputKind: ObservationInputKind.Reference or ObservationInputKind.Public, SourceType: "youtube" }
+                || source.OwnerUserId != account.UserId || source.ExternalId != videoId
+                || sourceEntries![sourceId].Take(2).ToArray() is not [PlaylistEntry { TrackId: null, SourceService: "youtube" } entry]
+                || entry.OwnerUserId != account.UserId
+                || legacyProofs![videoId].Any(entryId => entryId != entry.Id)
+                || saved.TryGetValue(entry.Id, out var progress)
+                    && (progress.ManualConfirmation || progress.ExternalId is not null && progress.ExternalId != videoId))
+                return null;
+
+            var invalidated = ObservationInput.ReadMatchProvenance(source)?.Kind == ObservationMatchKind.Invalidated;
+            if (!invalidated && (receipt.TrackId is not null || source.MatchProvenanceJson is not null)) return null;
+
+            return receipt with { TrackId = null, RemoteItemId = item.RemoteItemId,
+                DestinationBinding = PlaylistDestinationBinding.From(link, entry) };
+        }
 
         PlaylistSyncItem? ReadYouTubeCopy(PlaylistSyncItem item)
         {
@@ -751,10 +804,28 @@ internal static class PlaylistDestinationReadBindings
     {
         if (previous is null) return null;
         var current = incoming.ToLookup(YouTubeMembershipKey);
-        return previous.Select(item => YouTubeMembershipKey(item) is { } key
-            && current[key].Select(candidate => candidate with { RemoteItemId = null }).Distinct().Take(2).ToArray() is [var match]
-            && (item.TrackId is null) != (match.TrackId is null)
-            ? match with { RemoteItemId = item.RemoteItemId } : item).ToList();
+        var previousVideos = previous.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        var currentVideos = incoming.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        return previous.Select(item =>
+        {
+            if (YouTubeMembershipKey(item) is { } key
+                && current[key].Select(candidate => candidate with { RemoteItemId = null }).Distinct().Take(2).ToArray() is [var match]
+                && (item.TrackId is null) != (match.TrackId is null))
+                return match with { RemoteItemId = item.RemoteItemId };
+
+            // Use the current identity for a legacy occurrence restored to its
+            // observation-only entry so the merge keeps its existing membership.
+            if (item is { DestinationBinding: null, RemoteItemId: null, TrackId: not null,
+                    ObservationId: not null, ExternalId: { } videoId, Service: "youtube" }
+                && previousVideos[videoId].Count() == 1
+                && currentVideos[videoId].Take(2).ToArray() is [var candidate]
+                && candidate.TrackId is null && candidate.ObservationId == item.ObservationId
+                && PlaylistSyncCoordinator.IsStableYouTubeItemId(candidate.RemoteItemId)
+                && YouTubeMembershipKey(candidate) is not null)
+                return candidate with { RemoteItemId = null };
+
+            return item;
+        }).ToList();
     }
 
     private static (string ExternalId, Guid ObservationId, PlaylistDestinationBinding Scope)? YouTubeMembershipKey(PlaylistSyncItem item)
