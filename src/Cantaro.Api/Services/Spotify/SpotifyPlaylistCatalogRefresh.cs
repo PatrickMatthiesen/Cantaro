@@ -26,24 +26,29 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
             var (mappingId, leaseId) = group.Key;
             if (!_budgets.TryGetValue(mappingId, out var budget) || budget.LeaseId != leaseId)
                 _budgets[mappingId] = budget = new LookupBudget(leaseId);
-            // Stale receipts for deleted entries cannot be deferred by the ingestion read.
-            foreach (var record in group.OrderByDescending(record => record.HasRemovedEntry))
+            // Prioritize receipts that need a continuation before reconciliation.
+            foreach (var record in group.OrderByDescending(record => record.RequiresContinuation))
             {
                 if (budget.Failed) break;
                 if (budget.Remaining == 0)
                 {
                     if (leaseId is not null && budget.MadeProgress)
                     {
-                        if (record.HasRemovedEntry) throw new SpotifyCatalogContinuationRequired(mappingId);
+                        if (record.RequiresContinuation)
+                        {
+                            await account.ValidateAsync(db, ct);
+                            throw new SpotifyCatalogContinuationRequired(mappingId);
+                        }
                         continuations.Add(mappingId);
                     }
                     break;
                 }
                 budget.Remaining--;
                 var refreshed = await catalog.EnsureSpotifyAsync(record.Item, ct);
-                if (refreshed is not null && HasRecordingEvidence(refreshed, record.TrackId)
-                    && refreshed.Revision == record.Item.Revision
-                    && ProviderCatalogPolicy.IsVerified(refreshed, catalog.GetUtcNow()))
+                if (refreshed is not null && (record.MetadataOnly
+                    ? IsUnassociated(refreshed) && ProviderCatalogPolicy.ReadFacts(refreshed, catalog.GetUtcNow()) is not null
+                    : HasRecordingEvidence(refreshed, record.TrackId) && refreshed.Revision == record.Item.Revision
+                        && ProviderCatalogPolicy.IsVerified(refreshed, catalog.GetUtcNow())))
                 {
                     budget.MadeProgress = true;
                     continue;
@@ -61,6 +66,9 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
     internal static bool HasRecordingEvidence(ProviderCatalogItem item, Guid trackId)
         => item.TrackId == trackId && item.AssociationState == RecordingAssociationState.Verified
             && item.AssociationFactsRevision == item.Revision;
+
+    private static bool IsUnassociated(ProviderCatalogItem item) => item is
+        { TrackId: null, AssociationState: RecordingAssociationState.Unknown, AssociationFactsRevision: null };
 
     internal static bool IsExpiredPublicItem(ProviderCatalogItem item, DateTimeOffset now)
         => item.SourceType == Service && item.VisibilityState == CatalogVisibility.Public
@@ -118,18 +126,46 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
             {
                 var source = observations[group.First().ObservationId!.Value];
                 var item = source.ProviderCatalogItem!;
-                if (group.Any(receipt => !PlaylistDestinationReadBindings.CanRefreshExpiredSpotifyReceipt(link, receipt,
-                    entries.GetValueOrDefault(receipt.DestinationBinding!.EntryId), source, item, now)))
+                var metadataOnly = IsUnassociated(item);
+                if (group.Any(receipt => !CanRefreshReceipt(link, receipt,
+                    entries.GetValueOrDefault(receipt.DestinationBinding!.EntryId), source, item, now, metadataOnly)))
                     continue;
-                result.Add(new(link.Id, row.SyncLeaseId, source.TrackId!.Value, item,
+                result.Add(new(link.Id, row.SyncLeaseId, source.TrackId!.Value, item, metadataOnly,
                     group.Any(receipt => !entries.ContainsKey(receipt.DestinationBinding!.EntryId))));
             }
         }
         return result;
     }
 
+    private static bool CanRefreshReceipt(ServicePlaylistMapping link, PlaylistSyncItem receipt, PlaylistEntry? entry,
+        TrackObservation source, ProviderCatalogItem item, DateTimeOffset now, bool metadataOnly)
+    {
+        if (!metadataOnly)
+            return PlaylistDestinationReadBindings.CanRefreshExpiredSpotifyReceipt(link, receipt, entry, source, item, now);
+
+        // A legacy match can retain public display input without a recording association.
+        // The exact current entry ties this receipt to the owner's source. The application
+        // lookup can renew provider facts while leaving the match and the binding intact.
+        return receipt is { Service: Service, ExternalId: { Length: > 0 } id, TrackId: { } trackId }
+            && entry is { Track: not null } && entry.Id != Guid.Empty && entry.PlaylistId == link.PlaylistId
+            && entry.OwnerUserId == link.UserId && entry.TrackId == trackId && entry.TrackObservationId == source.Id
+            && receipt.DestinationBinding == PlaylistDestinationBinding.From(link, entry)
+            && receipt.ObservationId == source.Id && source.OwnerUserId == link.UserId
+            && source.SourceType == Service && source.ExternalId == id && source.TrackId == trackId
+            && source.InputKind == ObservationInputKind.Public && source.MatchStatus == TrackMatchingStatuses.Matched
+            && source.MatchProvenanceJson is null && source.AcceptedCandidateId is null
+            && source.ProviderCatalogItemId == item.Id && item.ExternalId == id
+            && item.VerifiedAt is { } verifiedAt && ProviderCatalogPolicy.ReadFacts(item, verifiedAt) is not null;
+    }
+
     private sealed record AcknowledgedCatalogItem(Guid MappingId, Guid? LeaseId, Guid TrackId, ProviderCatalogItem Item,
-        bool HasRemovedEntry);
+        bool MetadataOnly, bool HasRemovedEntry)
+    {
+        // Missing entries cannot defer membership through ingestion. Metadata-only
+        // receipts keep ordinary bindings, so the usual deferred-read scheduling
+        // would miss their remaining lookups if another platform blocks the merge.
+        public bool RequiresContinuation => MetadataOnly || HasRemovedEntry;
+    }
 
     private sealed class LookupBudget(Guid? leaseId)
     {
