@@ -191,7 +191,7 @@ public sealed class YouTubePlaylistSyncProvider(
                     observation.Id, item.Title, item.Position, RemoteItemId: item.PlaylistItemId));
             }
             await new PlaylistCanonicalReconciliationService(readDb)
-                .ReconcileObservationsAsync(account.UserId, reconciliations, cancellationToken);
+                .ReconcileObservationsAsync(account, playlistId, reconciliations, cancellationToken);
             await readDb.SaveChangesAsync(cancellationToken);
             var queue = matchQueue.ForContext(readDb);
             var trackMatchesQueued = await queue.EnqueueManyAsync(enqueue, cancellationToken);

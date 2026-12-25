@@ -23,18 +23,28 @@ public sealed partial class PlaylistSyncCoordinator
                 throw new PlatformApiException("spotify_order_verification_pending",
                     "Some Spotify tracks still need verification. Wait for verification to finish, then try again.", 409);
             var current = await ReadItemsAsync(playlistId, token);
+            if (!read.HasRecoveryMembership(current))
+                throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
             var merged = link.SyncMode == "from_cantaro" ? current
                 : PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
                     read.Acknowledged, orderConflict: true, positioned: read.Positioned,
                     confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences).Items;
             if (use == "platform")
-                merged = PlaylistSyncMerge.UseRemoteOrder(merged, read.Items, playlist.AllowDuplicateTracks,
+                merged = PlaylistSyncMerge.UseRemoteOrder(merged,
+                    read.YouTubeRecovery == YouTubeRecoveryMode.None ? read.Items : read.Acknowledged!,
+                    playlist.AllowDuplicateTracks,
                     confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences);
             await PersistAtomicallyAsync(async () =>
             {
                 await SaveItemsAsync(playlist, merged, token, confirmedEntries);
                 read.OrderConflict = false;
-                link.BaselineJson = read.CreateBaseline().Serialize();
+                var baseline = read.CreateBaseline();
+                if (baseline.YouTubeRecovery != YouTubeRecoveryMode.None)
+                    baseline = baseline with
+                    {
+                        YouTubeRecovery = use == "cantaro" ? YouTubeRecoveryMode.AllowReorder : YouTubeRecoveryMode.KeepOrder
+                    };
+                link.BaselineJson = baseline.Serialize();
                 link.PendingWriteJson = null;
                 ObserveRemoteName(playlist, link, read.Snapshot.Name);
                 link.LastSyncStatus = "pending";
