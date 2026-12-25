@@ -55,8 +55,20 @@ public sealed record PlaylistSyncItem(Guid? TrackId, Guid? ObservationId, string
         track.TrackId, track.ObservationId, track.ExternalId, service, track.DestinationBinding, track.ReadScope);
 }
 
+internal enum YouTubeRecoveryMode { None, KeepOrder, AllowReorder }
+
 public sealed record PlaylistSyncBaseline(List<PlaylistSyncItem> Items, string? ProviderRevision = null)
 {
+    // Keep recovery checks across matching checkpoints and rejected writes.
+    // A verified write replaces this baseline with a fresh acknowledgment.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    internal YouTubeRecoveryMode YouTubeRecovery { get; init; }
+
+    // Queued matches can outlive verification. These observations protect
+    // existing rows only and never authorize a destination or cache a lookup.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal HashSet<Guid>? ProtectedYouTubeObservations { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool OrderConflict { get; init; }
     [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

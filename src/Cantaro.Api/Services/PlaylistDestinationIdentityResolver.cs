@@ -111,6 +111,7 @@ internal static class PlaylistDestinationIdentityResolver
         if (trackId is not null && exactObservation is not null
             && stored.TrackId is null)
         {
+            if (await WouldCombineRecoveryRowsAsync(trackId.Value)) return null;
             var sourceMapping = await dbContext.ProviderCatalogItems.AsNoTracking().SingleOrDefaultAsync(source =>
                 source.SourceType == exactObservation.SourceType && source.ExternalId == exactObservation.ExternalId,
                 cancellationToken);
@@ -231,6 +232,7 @@ internal static class PlaylistDestinationIdentityResolver
                 if (!associations.Matches(evidence, selected)) return null;
             }
             trackId = await materializeObservationAsync(exactObservation.Id, selected, cancellationToken);
+            if (await WouldCombineRecoveryRowsAsync(trackId.Value)) return null;
             restrictions = await PlaylistDestinationIdentityEvidence.LoadRestrictionsAsync(dbContext, account.UserId,
                 service, [top.Candidate.ExternalId], DateTimeOffset.UtcNow, cancellationToken);
             if (PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, top.Candidate.ExternalId, trackId))
@@ -241,6 +243,19 @@ internal static class PlaylistDestinationIdentityResolver
         // playlist. They never create a reusable provider-to-recording assertion.
         await dbContext.SaveChangesAsync(cancellationToken);
         return top.Candidate.ExternalId;
+
+        // A daily lookup may now succeed, but it cannot authorize an export
+        // if reconciliation would have to combine two protected entries.
+        async Task<bool> WouldCombineRecoveryRowsAsync(Guid recordingId)
+        {
+            if (stored.Playlist.AllowDuplicateTracks || !await dbContext.PlaylistEntries.AsNoTracking()
+                    .AnyAsync(item => item.PlaylistId == stored.PlaylistId && item.Id != stored.Id
+                        && item.TrackId == recordingId, cancellationToken)) return false;
+            var links = await dbContext.ServicePlaylistMappings.AsNoTracking()
+                .Where(link => link.UserId == account.UserId && link.PlaylistId == stored.PlaylistId
+                    && link.Service == "youtube" && link.State == "active").ToListAsync(cancellationToken);
+            return links.Any(link => PlaylistCanonicalReconciliationService.ProtectsRecoveryRows(link, [stored]));
+        }
     }
 
     private static string[] VerifiedIsrcs(IEnumerable<ProviderCatalogItem> sources, DateTimeOffset now)

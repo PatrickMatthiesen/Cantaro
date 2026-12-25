@@ -220,9 +220,12 @@ public sealed partial class PlaylistSyncCoordinator
                         link.MatchingProcessedCount = completed.Count;
                         continue;
                     }
+                    // Resolving an unmatched observation can consolidate two local
+                    // rows before write validation. Defer that work during recovery.
+                    var deferMatch = read.YouTubeRecovery != YouTubeRecoveryMode.None && entry.TrackId is null;
                     var exportEligible = await CanExportFromObservationAsync(entry);
                     // Revalidate durable choices through the resolver before a read or attached shortcut.
-                    var manualChoice = exportEligible && progress.TryGetValue(entry.Id, out var confirmed)
+                    var manualChoice = !deferMatch && exportEligible && progress.TryGetValue(entry.Id, out var confirmed)
                         && confirmed.ManualConfirmation && PlaylistMatchingProgress.CanReuse(confirmed, entry, link);
                     var confirmedId = manualChoice ? await provider.ResolveConfirmedAsync(read.Account, entry, ct) : null;
                     if (manualChoice && confirmedId is null)
@@ -231,6 +234,13 @@ public sealed partial class PlaylistSyncCoordinator
                         manualChoice = false;
                     }
                     var occurrence = TakeOccurrence(manualChoice, confirmedId);
+                    if (deferMatch && exportEligible && occurrence is null)
+                    {
+                        resolutions[entry.Id] = null;
+                        completed.Add(entry.Id);
+                        link.MatchingProcessedCount = completed.Count;
+                        continue;
+                    }
                     var scopedYouTube = IsScopedYouTube(occurrence);
                     if (scopedYouTube) retainedScopedYouTube.Add(entry.Id, occurrence!);
                     if (!scopedYouTube && occurrence?.ExternalId is { } readableId && unavailable.Contains(readableId))
@@ -504,6 +514,17 @@ public sealed partial class PlaylistSyncCoordinator
             : ids.Where(id => !protectedIds.Contains(id)).ToArray();
         var before = ReadableTrackIds(fresh);
         var changesTracks = !writableIds.SequenceEqual(before);
+        if (changesTracks && link.Service == "youtube" && read.YouTubeRecovery != YouTubeRecoveryMode.None)
+        {
+            // Matching can change the target after the merge. Keep every observed
+            // video exactly once and only reorder when the owner chose Cantaro.
+            var observed = before.ToHashSet(StringComparer.Ordinal);
+            var target = writableIds.ToHashSet(StringComparer.Ordinal);
+            if (observed.Count != before.Length || target.Count != writableIds.Length || !observed.IsSubsetOf(target)
+                || read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
+                    && !writableIds.Where(observed.Contains).SequenceEqual(before))
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
         var writer = changesTracks ? Writer(link.Service) : null;
         var retainedYouTubeOccurrences = writer is YouTubePlaylistWriter && playlist.AllowDuplicateTracks
             ? SelectRetainedYouTubeOccurrences(read, entries, resolvedEntryIds, writableIds)
@@ -698,7 +719,19 @@ public sealed partial class PlaylistSyncCoordinator
             spotifyAliasRead: playlist.AllowDuplicateTracks && link.Service == "spotify" ? verified : null,
             youtubeRead: verified);
         var acknowledged = DeferUnavailableMembership(link, verified, read.Acknowledged, verifiedItems).Acknowledged;
-        link.BaselineJson = new PlaylistSyncBaseline(acknowledged, verified.Revision).Serialize();
+        var guarded = read.ProtectedYouTubeObservations;
+        if (read.YouTubeRecovery != YouTubeRecoveryMode.None || guarded is not null)
+        {
+            guarded = entries.Where(entry => entry.TrackId is null && entry.TrackObservationId is not null
+                    && entry.TrackObservation?.MatchStatus != TrackMatchingStatuses.NotMusic)
+                .Select(entry => entry.TrackObservationId!.Value)
+                .Where(id => read.YouTubeRecovery != YouTubeRecoveryMode.None || read.ProtectedYouTubeObservations!.Contains(id))
+                .ToHashSet();
+        }
+        link.BaselineJson = new PlaylistSyncBaseline(acknowledged, verified.Revision)
+        {
+            ProtectedYouTubeObservations = guarded is { Count: > 0 } ? guarded : null
+        }.Serialize();
         link.CanonicalRevision = playlist.SyncRevision;
         link.UnresolvedCount = unresolved;
         link.LastSyncedAt = clock.GetUtcNow();
@@ -714,6 +747,9 @@ public sealed partial class PlaylistSyncCoordinator
         void VerifyTracks(PlaylistRemoteSnapshot snapshot)
         {
             RequireComplete(snapshot);
+            if (read.YouTubeRecovery != YouTubeRecoveryMode.None
+                && (snapshot.Id != link.ServicePlaylistId || !HasUniqueYouTubeSlots(snapshot)))
+                throw PlaylistWritePreflight.RemoteChanged();
             VerifyScopedYouTube(snapshot);
             VerifyRetainedYouTubeOccurrences(snapshot);
             if (!writableIds.SequenceEqual(ReadableTrackIds(snapshot))

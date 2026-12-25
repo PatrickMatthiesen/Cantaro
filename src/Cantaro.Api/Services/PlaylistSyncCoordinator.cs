@@ -190,6 +190,7 @@ public sealed partial class PlaylistSyncCoordinator(
         foreach (var read in reads)
         {
             var link = read.Link;
+            if (!read.HasRecoveryMembership(current)) read.AmbiguousWrite = true;
             // A confirmed Spotify prefix is our own unfinished write, so it cannot change canonical membership or order.
             if (!read.AmbiguousWrite && read.SpotifyPendingWrite is null && link.SyncMode != "from_cantaro")
             {
@@ -198,6 +199,15 @@ public sealed partial class PlaylistSyncCoordinator(
                     confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences);
                 current = merged.Items;
                 read.OrderConflict = merged.OrderConflict;
+                if (read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder)
+                {
+                    // A new video may match an existing local entry in a different
+                    // position. Keep both orders until the owner chooses one.
+                    // The writer cannot move unavailable slots.
+                    var remote = read.Items.Select(item => item.Identity).ToArray();
+                    var retained = remote.ToHashSet(StringComparer.Ordinal);
+                    read.OrderConflict |= !current.Select(item => item.Identity).Where(retained.Contains).SequenceEqual(remote);
+                }
             }
             ObserveRemoteName(playlist, link, read.Snapshot.Name);
         }
@@ -333,17 +343,23 @@ public sealed partial class PlaylistSyncCoordinator(
         HashSet<Guid> confirmedEntries, CancellationToken ct)
     {
         var account = await RequireAccountAsync(playlist, link, ct);
+        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
+        if (baseline is { YouTubeRecovery: not YouTubeRecoveryMode.None } && !SupportsYouTubeRecovery(playlist, link))
+            throw new PlatformApiException("interrupted_playlist_write",
+                "Restore two-way YouTube sync and disable duplicates to resume playlist recovery.", 409);
         var snapshot = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, ct);
         RequireComplete(snapshot, allowDeferredSpotify: link.Service == "spotify" && snapshot.Id == link.ServicePlaylistId);
         var incoming = await ReadKnownTracksAsync(snapshot, link.Service, ct);
+        if (link.Service == "youtube" && baseline?.ProtectedYouTubeObservations is { Count: > 0 } guarded)
+            await ResumeProtectedMatchesAsync(playlist, link, snapshot, guarded, ct);
         incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries,
             spotifyAliasRead: playlist.AllowDuplicateTracks && link.Service == "spotify" ? snapshot : null,
             youtubeRead: snapshot);
-        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
         var previous = baseline?.Items;
         if (previous is not null && link.Service != "youtube")
             previous = await NormalizeIdentitiesAsync(previous, ct);
         var ambiguousWrite = false;
+        var legacyYouTubeAdditionsOnly = false;
         PlaylistSyncBaseline? spotifyPendingWrite = null;
         if (PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { } pending)
         {
@@ -384,7 +400,9 @@ public sealed partial class PlaylistSyncCoordinator(
                     || (beforeRevision is null ? write is not null
                         : string.IsNullOrWhiteSpace(beforeRevision) || snapshot.Revision != beforeRevision)))
             {
-                ambiguousWrite = true;
+                legacyYouTubeAdditionsOnly = previousStatus != "order_conflict"
+                    && CanRecoverLegacyYouTubeAdditions(playlist, link, baseline, pending, snapshot);
+                ambiguousWrite = !legacyYouTubeAdditionsOnly;
             }
         }
         if (link.Service == "youtube")
@@ -395,6 +413,36 @@ public sealed partial class PlaylistSyncCoordinator(
         var (acknowledged, deferred, positioned) = link.Service == "spotify"
             ? DeferExpiredSpotifyMembership(incoming)
             : (unavailableMembership.Acknowledged, unavailableMembership.Deferred, unavailableMembership.Positioned);
+        var recovery = legacyYouTubeAdditionsOnly ? YouTubeRecoveryMode.KeepOrder
+            : baseline?.YouTubeRecovery ?? YouTubeRecoveryMode.None;
+        if (recovery != YouTubeRecoveryMode.None)
+        {
+            // Disabling duplicate tracks leaves existing rows in place. Even a
+            // read-only merge would normalize them before the write checks run.
+            var entries = await ReadItemsAsync(playlist.Id, ct);
+            if (entries.DistinctBy(item => item.Identity).Count() != entries.Count)
+                throw new PlatformApiException("interrupted_playlist_write",
+                    "Review duplicate playlist entries before resuming YouTube recovery.", 409);
+
+            // Two videos for one recording would collapse during a normal sync
+            // and could cause the writer to remove a retained occurrence.
+            if (previous is null || snapshot.Id != link.ServicePlaylistId || !HasUniqueYouTubeSlots(snapshot)
+                || acknowledged.Count != snapshot.Tracks.Count
+                || acknowledged.Any(item => IsOpaqueUnavailableId(item.ExternalId ?? ""))
+                || acknowledged.DistinctBy(item => item.ExternalId).Count() != acknowledged.Count
+                || acknowledged.DistinctBy(item => item.Identity).Count() != acknowledged.Count)
+                ambiguousWrite = true;
+            else
+            {
+                // Rebase by video on every retry, including order resolution.
+                // A changed recording does not mean the video was removed.
+                var byVideo = acknowledged.ToDictionary(item => item.ExternalId!, StringComparer.Ordinal);
+                if (previous.Any(item => item.ExternalId is null || !byVideo.ContainsKey(item.ExternalId)))
+                    ambiguousWrite = true;
+                else
+                    previous = previous.Select(item => byVideo[item.ExternalId!]).ToList();
+            }
+        }
         if (deferred.Count > 0 && link.Service == "spotify")
             incoming = incoming.Where(item => item.ReadScope?.DeferredSpotify is null).ToList();
         List<PlaylistSyncItem> confirmedYouTubeOccurrences = [];
@@ -413,9 +461,109 @@ public sealed partial class PlaylistSyncCoordinator(
             Positioned = positioned,
             ConfirmedYouTubeOccurrences = confirmedYouTubeOccurrences,
             AmbiguousWrite = ambiguousWrite,
+            YouTubeRecovery = recovery,
+            ProtectedYouTubeObservations = baseline?.ProtectedYouTubeObservations,
             SpotifyPendingWrite = spotifyPendingWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
         };
+    }
+
+    // A worker can record a match without attaching it while another row owns
+    // the recording. A later read can finish the attachment without replacing
+    // the original entry if that collision has since been resolved.
+    private async Task ResumeProtectedMatchesAsync(Playlist playlist, ServicePlaylistMapping link,
+        PlaylistRemoteSnapshot snapshot, HashSet<Guid> guarded, CancellationToken ct)
+    {
+        var matches = snapshot.Tracks.Where(item => item.IsAvailable && item.TrackId is not null
+                && item.ObservationId is { } id && guarded.Contains(id))
+            .ToLookup(item => item.ObservationId!.Value);
+        if (matches.Count == 0) return;
+        var ids = matches.Select(group => group.Key).ToArray();
+        var rows = await db.PlaylistEntries.Include(entry => entry.TrackObservation).ThenInclude(item => item!.ProviderCatalogItem)
+            .Where(entry => entry.PlaylistId == playlist.Id && entry.OwnerUserId == playlist.UserId
+                && entry.TrackId == null && entry.TrackObservationId != null && ids.Contains(entry.TrackObservationId.Value))
+            .ToListAsync(ct);
+        if (rows.Count == 0) return;
+
+        // A second video can now own the same recording even after the local
+        // collision disappears. Count every slot before attaching any matches.
+        if (snapshot.Id != link.ServicePlaylistId || !HasUniqueYouTubeSlots(snapshot))
+            throw PlaylistCanonicalReconciliationService.RecoveryConflict();
+        var remoteRecordings = snapshot.Tracks.ToLookup(item => item.TrackId);
+        var videos = snapshot.Tracks.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        var recordings = await db.PlaylistEntries.Where(entry => entry.PlaylistId == playlist.Id && entry.TrackId != null)
+            .Select(entry => entry.TrackId!.Value).ToHashSetAsync(ct);
+        var mappings = await db.ServicePlaylistMappings.AsNoTracking().Where(item => item.PlaylistId == playlist.Id
+            && item.UserId == playlist.UserId && item.MatchingProgressJson != null).ToListAsync(ct);
+        var choices = mappings.Select(item => (Link: item, Progress: PlaylistMatchingProgress.Read(item.MatchingProgressJson))).ToList();
+        var associations = new ProviderRecordingAssociations(db);
+        foreach (var row in rows)
+        {
+            if (row.TrackObservation is not { SourceType: "youtube", TrackId: { } recording } observation
+                || matches[observation.Id].Take(2).ToArray() is not [var match]
+                || match.ExternalId != observation.ExternalId || match.TrackId != recording
+                || remoteRecordings[recording].Count() != 1 || videos[match.ExternalId].Count() != 1
+                || match.ReadScope is not null || match.DestinationBinding is not null
+                || !recordings.Add(recording)
+                || choices.Any(choice => choice.Progress.TryGetValue(row.Id, out var saved)
+                    && saved.ManualConfirmation && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
+                    && saved.Scope == PlaylistMatchingProgress.ScopeFor(choice.Link, row))
+                || !await associations.CanReuseObservationResultAsync(observation, playlist.UserId, ct))
+                throw PlaylistCanonicalReconciliationService.RecoveryConflict();
+        }
+        foreach (var row in rows) row.TrackId = row.TrackObservation!.TrackId;
+        playlist.SyncRevision++;
+        await db.SaveChangesAsync(ct);
+    }
+
+    private static bool HasUniqueYouTubeSlots(PlaylistRemoteSnapshot snapshot)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        return snapshot.Tracks.All(slot => IsStableYouTubeItemId(slot.RemoteItemId) && ids.Add(slot.RemoteItemId!));
+    }
+
+    private static bool SupportsYouTubeRecovery(Playlist playlist, ServicePlaylistMapping link)
+        => !playlist.AllowDuplicateTracks && link is { Service: "youtube", State: "active", SyncMode: "bidirectional" };
+
+    private static bool CanRecoverLegacyYouTubeAdditions(Playlist playlist, ServicePlaylistMapping link,
+        PlaylistSyncBaseline? baseline, PlaylistSyncBaseline pending, PlaylistRemoteSnapshot snapshot)
+    {
+        if (!SupportsYouTubeRecovery(playlist, link)
+            || baseline is not { TrackWrite: null, OrderConflict: false, Items.Count: > 0 }
+            || pending is not { TrackWrite: null, ProviderRevision: null }
+            || !snapshot.IsComplete || snapshot.Id != link.ServicePlaylistId || snapshot.Tracks.Count <= baseline.Items.Count)
+            return false;
+
+        var pendingById = new Dictionary<string, PlaylistSyncItem>(StringComparer.Ordinal);
+        foreach (var item in pending.Items)
+            if (!IsLegacyReceipt(item) || !pendingById.TryAdd(item.ExternalId!, item)) return false;
+
+        var originalIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in baseline.Items)
+            if (!IsLegacyReceipt(item) || !originalIds.Add(item.ExternalId!)
+                || !pendingById.TryGetValue(item.ExternalId!, out var receipt) || receipt != item) return false;
+
+        // Check the whole snapshot, including known unavailable videos. A new
+        // readable slot must be independent of the interrupted write.
+        var observedIds = new HashSet<string>(StringComparer.Ordinal);
+        var originalIndex = 0;
+        foreach (var slot in snapshot.Tracks)
+        {
+            var id = slot.ExternalId;
+            if (IsOpaqueUnavailableId(id) || !observedIds.Add(id)) return false;
+            if (originalIds.Contains(id))
+            {
+                if (id != baseline.Items[originalIndex].ExternalId) return false;
+                originalIndex++;
+            }
+            else if (!slot.IsAvailable || slot.ReadScope is not null || slot.DestinationBinding is not null
+                || pendingById.ContainsKey(id)) return false;
+        }
+        return originalIndex == baseline.Items.Count;
+
+        static bool IsLegacyReceipt(PlaylistSyncItem item)
+            => item is { Service: "youtube", ExternalId: { } id, RemoteItemId: null, DestinationBinding: null }
+                && !IsOpaqueUnavailableId(id) && (item.TrackId is not null || item.ObservationId is not null);
     }
 
     private static bool MatchesSpotifyCheckpoint(PlaylistTrackWrite write, ServicePlaylistMapping link,
@@ -676,7 +824,9 @@ public sealed partial class PlaylistSyncCoordinator(
         string? PreviousStatus = null)
     {
         public bool OrderConflict { get; set; }
-        public bool AmbiguousWrite { get; init; }
+        public bool AmbiguousWrite { get; set; }
+        public YouTubeRecoveryMode YouTubeRecovery { get; init; }
+        public HashSet<Guid>? ProtectedYouTubeObservations { get; init; }
         public PlaylistSyncBaseline? SpotifyPendingWrite { get; init; }
         public List<PlaylistSyncItem>? Acknowledged { get; init; }
         public List<PlaylistSyncItem> Deferred { get; init; } = [];
@@ -684,7 +834,18 @@ public sealed partial class PlaylistSyncCoordinator(
         public List<PlaylistSyncItem> ConfirmedYouTubeOccurrences { get; init; } = [];
         public bool DeferSpotifyOrder => Link.Service == "spotify" && Deferred.Count > 0;
 
+        public bool HasRecoveryMembership(IEnumerable<PlaylistSyncItem> current)
+        {
+            if (YouTubeRecovery == YouTubeRecoveryMode.None) return true;
+            var local = current.Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
+            return Previous is not null && Previous.All(item => local.Contains(item.Identity));
+        }
+
         public PlaylistSyncBaseline CreateBaseline()
-            => new(Acknowledged ?? Items, Snapshot.Revision) { OrderConflict = OrderConflict };
+            => new(Acknowledged ?? Items, Snapshot.Revision)
+            {
+                OrderConflict = OrderConflict, YouTubeRecovery = YouTubeRecovery,
+                ProtectedYouTubeObservations = ProtectedYouTubeObservations
+            };
     }
 }

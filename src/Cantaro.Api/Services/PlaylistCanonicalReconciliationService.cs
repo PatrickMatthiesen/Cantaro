@@ -105,9 +105,9 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
         {
             var observationEntries = entries.Where(entry => entry.PlaylistId == playlistId);
             var playlist = await _dbContext.Playlists.SingleAsync(item => item.Id == playlistId, cancellationToken);
-            RecordIdentityChange(playlist);
             if (playlist.AllowDuplicateTracks)
             {
+                RecordIdentityChange(playlist);
                 foreach (var entry in observationEntries) entry.TrackId = trackId;
                 continue;
             }
@@ -117,6 +117,12 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
                 .OrderBy(entry => entry.Position)
                 .ThenBy(entry => entry.Id)
                 .ToList();
+            // A queued match can finish between a recovery read and an order
+            // choice. Keep its result on the observation without deleting rows.
+            if (candidates.Count > 1 && links.Any(link => link.PlaylistId == playlistId
+                && ProtectsRecoveryRows(link, candidates)))
+                continue;
+            RecordIdentityChange(playlist);
             var retainedEntry = candidates[0];
             retainedEntry.TrackId = trackId;
 
@@ -124,10 +130,12 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
         }
     }
 
-    internal async Task ReconcileObservationsAsync(int ownerId, IReadOnlyDictionary<Guid, Guid?> changes,
+    internal async Task ReconcileObservationsAsync(PlatformAccountContext account, string youtubePlaylistId,
+        IReadOnlyDictionary<Guid, Guid?> changes,
         CancellationToken ct)
     {
         if (changes.Count == 0) return;
+        var ownerId = account.UserId;
         var ids = changes.Keys.ToArray();
         var playlistIds = await _dbContext.PlaylistEntries.Where(entry => entry.Playlist!.UserId == ownerId
                 && entry.TrackObservationId != null && ids.Contains(entry.TrackObservationId.Value))
@@ -162,6 +170,17 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
                     && byRecording.TryGetValue((playlist.Id, trackId.Value), out var canonical))
                     candidates.UnionWith(canonical);
                 if (trackId is null && candidates.All(entry => entry.TrackId is null)) continue;
+                if (trackId is not null && !playlist.AllowDuplicateTracks && candidates.Count > 1)
+                {
+                    // Roll back a conflicting read of this playlist. A read of
+                    // another playlist must also leave the recovering rows intact.
+                    var recovering = manualChoices[group.Key].Select(choice => choice.Link)
+                        .Where(link => ProtectsRecoveryRows(link, candidates)).ToList();
+                    if (recovering.Any(link => link.ConnectedServiceAccountId == account.ConnectedServiceAccountId
+                        && link.ServicePlaylistId == youtubePlaylistId))
+                        throw RecoveryConflict();
+                    if (recovering.Count > 0) continue;
+                }
                 RecordIdentityChange(playlist);
                 var retained = trackId is null || playlist.AllowDuplicateTracks ? candidates :
                     candidates.OrderBy(entry => entry.Position).ThenBy(entry => entry.Id).Take(1).ToHashSet();
@@ -185,6 +204,20 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
                 }
             }
         }
+    }
+
+    internal static PlatformApiException RecoveryConflict() => new("interrupted_playlist_write",
+        "Matching would combine existing playlist entries during YouTube recovery. Review the matches before retrying.", 409);
+
+    internal static bool ProtectsRecoveryRows(ServicePlaylistMapping link, IEnumerable<PlaylistEntry> candidates)
+    {
+        if (link is not { Service: "youtube", State: "active", SyncMode: "bidirectional" }) return false;
+        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
+        if (baseline is { YouTubeRecovery: not YouTubeRecoveryMode.None }
+            || PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { TrackWrite: null, ProviderRevision: null })
+            return true;
+        return baseline?.ProtectedYouTubeObservations is { } guarded && candidates.Any(entry =>
+            entry.TrackId is null && entry.TrackObservationId is { } id && guarded.Contains(id));
     }
 
     private static void RecordIdentityChange(Playlist playlist)

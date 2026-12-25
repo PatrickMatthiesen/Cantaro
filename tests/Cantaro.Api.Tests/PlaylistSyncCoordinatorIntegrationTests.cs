@@ -1130,6 +1130,355 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Fact]
+    public async Task LegacyYouTubeRetry_MergesIndependentAdditionsAndRebuildsTheWriteFromCurrentEntries()
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        scenario.AddTrack("D");
+        scenario.AddTrack("E");
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        youtube.Items = ["D", "A", "B", "E"];
+        youtube.Unavailable.Add("B");
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(["D", "A", "B", "E", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["D", "A", "E", "C"], scenario.Writer("youtube").Requested);
+        Assert.Equal(["D", "A", "E", "C", "B"], youtube.Items);
+        Assert.Equal("success", link.LastSyncStatus);
+        Assert.Null(link.PendingWriteJson);
+        var acknowledged = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        Assert.Contains(acknowledged, item => item.ExternalId == "B" && item.TrackId == scenario.TrackId("B"));
+        Assert.DoesNotContain(acknowledged, item => item.ExternalId == "planned");
+    }
+
+    [Fact]
+    public async Task LegacyYouTubeRetry_PreservesLocalEntriesAfterRematchingAndAnAdditionWithAnExistingTrack()
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        var originalEntries = await ReadEntriesAsync();
+        // B now matches C, and the independent addition matches the old B.
+        scenario.AliasTrack("added", "B");
+        scenario.AliasTrack("B", "C");
+        youtube.Items = ["A", "added", "B"];
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(originalEntries, await ReadEntriesAsync());
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        Assert.Null(link.PendingWriteJson);
+        Assert.False(PlaylistSyncBaseline.Parse(link.BaselineJson)!.OrderConflict);
+        Assert.Equal(["A", "added", "B"], PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.Select(item => item.ExternalId));
+
+        Task<List<(Guid Id, Guid? TrackId)>> ReadEntriesAsync() => scenario.Db.PlaylistEntries.AsNoTracking()
+            .OrderBy(item => item.Position).Select(item => new ValueTuple<Guid, Guid?>(item.Id, item.TrackId)).ToListAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyYouTubeRetry_RejectsDuplicateTargetsAcrossRetries(bool observedVideo)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        scenario.AddTrack("D");
+        if (!observedVideo)
+            scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+            {
+                Id = Guid.NewGuid(), OwnerUserId = 42, PlaylistId = scenario.Playlist.Id,
+                TrackId = scenario.AddTrack("E"), Position = 3
+            });
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["D", "A", "B"];
+        youtube.OnResolve = (_, _) => Task.FromResult<string?>(observedVideo ? "A" : "X");
+        await scenario.SaveAsync();
+
+        var link = scenario.Mapping("youtube");
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            link.NextAttemptAt = null;
+            await scenario.SaveAsync();
+            await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+            Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+            Assert.Equal(["D", "A", "B"], youtube.Items);
+            Assert.Equal("error", link.LastSyncStatus);
+            Assert.Equal(YouTubeRecoveryMode.KeepOrder, PlaylistSyncBaseline.Parse(link.BaselineJson)!.YouTubeRecovery);
+        }
+
+        // A subsequent local reorder must be resolvable even after matching checkpointed.
+        var first = await scenario.Db.PlaylistEntries.SingleAsync(entry => entry.Position == 0);
+        first.Position = 10;
+        link.NextAttemptAt = null;
+        await scenario.SaveAsync();
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.Equal("order_conflict", link.LastSyncStatus);
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+    }
+
+    [Theory]
+    [InlineData("cantaro", "A,B,C", false)]
+    [InlineData("platform", "C,A,B", false)]
+    [InlineData("platform", "C,A,B", true)]
+    public async Task LegacyYouTubeRetry_LeavesConflictingPlacementForOrderResolution(string use, string expected, bool unavailable)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var link = scenario.Mapping("youtube");
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["C", "A", "B"];
+        if (unavailable) youtube.Unavailable.Add("B");
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["C", "A", "B"], youtube.Items);
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        Assert.Null(link.PendingWriteJson);
+        Assert.Equal("order_conflict", link.LastSyncStatus);
+        Assert.True(PlaylistSyncBaseline.Parse(link.BaselineJson)!.OrderConflict);
+
+        await scenario.Coordinator.ResolveOrderAsync(42, scenario.Playlist.Id, link.Id, use, default);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.Equal(expected.Split(','), await scenario.CanonicalIdsAsync());
+        Assert.Equal(expected.Split(','), youtube.Items);
+        Assert.Equal("success", link.LastSyncStatus);
+        Assert.Equal(YouTubeRecoveryMode.None, PlaylistSyncBaseline.Parse(link.BaselineJson)!.YouTubeRecovery);
+    }
+
+    [Fact]
+    public async Task LegacyYouTubeRetry_UnavailablePositionAloneDoesNotRequireAnOrderChoice()
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["A", "C", "B"];
+        youtube.Unavailable.Add("B");
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal("success", scenario.Mapping("youtube").LastSyncStatus);
+        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+    }
+
+    [Fact]
+    public async Task LegacyYouTubeRetry_RetriesDeferredLookupsAfterVerification()
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["A", "B", "C"];
+        var source = new TrackObservation
+        {
+            Id = Guid.NewGuid(), OwnerUserId = 42, SourceType = "spotify", ExternalId = "local",
+            Title = "Local song", Artist = "Local artist", InputKind = ObservationInputKind.Private,
+            MatchStatus = TrackMatchingStatuses.Pending
+        };
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            OwnerUserId = 42, PlaylistId = scenario.Playlist.Id, Id = Guid.NewGuid(), Position = 3,
+            TrackObservation = source, SourceService = "spotify"
+        });
+        var attempts = 0;
+        youtube.OnResolve = (entry, _) =>
+        {
+            if (entry.TrackObservationId == source.Id) attempts++;
+            return Task.FromResult<string?>(null);
+        };
+        await scenario.SaveAsync();
+        for (var run = 0; run < 3; run++)
+        {
+            await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+            Assert.Equal("partial", scenario.Mapping("youtube").LastSyncStatus);
+            Assert.Equal(run, attempts);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyYouTubeRetry_DoesNotNormalizeExistingDuplicatesDuringRead()
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            OwnerUserId = 42, Id = Guid.NewGuid(), PlaylistId = scenario.Playlist.Id,
+            TrackId = scenario.TrackId("B"), Position = 3
+        });
+        scenario.Provider("youtube").Items = ["A", "B", "C"];
+        await scenario.SaveAsync();
+        var before = await scenario.Db.PlaylistEntries.OrderBy(e => e.Position).Select(e => e.Id).ToListAsync();
+        var pending = scenario.Mapping("youtube").PendingWriteJson;
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default, readOnly: true));
+        Assert.Equal("interrupted_playlist_write", error.Code);
+        Assert.Equal(before, await scenario.Db.PlaylistEntries.OrderBy(e => e.Position).Select(e => e.Id).ToListAsync());
+        Assert.Equal(pending, scenario.Mapping("youtube").PendingWriteJson);
+        Assert.Equal("error", scenario.Mapping("youtube").LastSyncStatus);
+    }
+
+    [Theory]
+    [InlineData("cantaro", "rematch")]
+    [InlineData("platform", "rematch")]
+    [InlineData(null, "rematch")]
+    [InlineData("platform", "duplicates")]
+    [InlineData("cantaro", "direction")]
+    [InlineData("platform", "duplicate slot")]
+    public async Task LegacyYouTubeRetry_ProtectsLocalEntriesWhenRecoveryConditionsChange(string? use, string change)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var link = scenario.Mapping("youtube");
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["C", "A", "B"];
+        await scenario.SaveAsync();
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.Equal("order_conflict", link.LastSyncStatus);
+
+        var before = await LocalEntriesAsync();
+        var baseline = link.BaselineJson;
+        if (change == "duplicates") scenario.Playlist.AllowDuplicateTracks = true;
+        else if (change == "duplicate slot") youtube.GetRemoteItemId = _ => "same";
+        else if (change == "direction") link.SyncMode = "from_cantaro";
+        else
+        {
+            scenario.AddTrack("D");
+            scenario.AliasTrack("A", "D");
+        }
+        await scenario.SaveAsync();
+        if (use is null)
+            await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        else
+            await Assert.ThrowsAsync<PlatformApiException>(() =>
+                scenario.Coordinator.ResolveOrderAsync(42, scenario.Playlist.Id, link.Id, use, default));
+
+        Assert.Equal(before, await LocalEntriesAsync());
+        Assert.Equal(baseline, link.BaselineJson);
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        Assert.Equal(["C", "A", "B"], youtube.Items);
+        Task<List<(Guid Id, Guid? TrackId)>> LocalEntriesAsync() => scenario.Db.PlaylistEntries.AsNoTracking()
+            .OrderBy(item => item.Position).Select(item => new ValueTuple<Guid, Guid?>(item.Id, item.TrackId)).ToListAsync();
+    }
+
+    [Theory]
+    [InlineData("deletion")]
+    [InlineData("missing rematch")]
+    [InlineData("reorder")]
+    [InlineData("duplicate video")]
+    [InlineData("duplicate recording")]
+    [InlineData("duplicate slot")]
+    [InlineData("missing slot")]
+    [InlineData("synthetic slot")]
+    [InlineData("opaque slot")]
+    [InlineData("unknown unavailable video")]
+    [InlineData("pending addition present")]
+    [InlineData("missing corroboration")]
+    [InlineData("changed corroboration")]
+    [InlineData("duplicate pending receipt")]
+    [InlineData("modern baseline")]
+    [InlineData("modern pending write")]
+    [InlineData("revisioned pending write")]
+    [InlineData("allows duplicates")]
+    [InlineData("outbound only")]
+    public async Task LegacyYouTubeRetry_PreservesInterruptedWriteEvidenceWhenTheReadIsAmbiguous(string change)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        scenario.AddTrack("D");
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        var pending = PlaylistSyncBaseline.Parse(link.PendingWriteJson)!;
+        youtube.Items = ["C", "A", "B"];
+        switch (change)
+        {
+            case "deletion": youtube.Items[1] = "D"; break;
+            case "missing rematch":
+                scenario.AliasTrack("A", "D");
+                break;
+            case "reorder": youtube.Items = ["C", "B", "A"]; break;
+            case "duplicate video":
+                youtube.Items.Add("A");
+                break;
+            case "duplicate recording":
+                scenario.AliasTrack("another-video", "A");
+                youtube.Items[0] = "another-video";
+                break;
+            case "duplicate slot": youtube.GetRemoteItemId = id => id == "C" ? "slot-A" : $"slot-{id}"; break;
+            case "missing slot": youtube.GetRemoteItemId = id => id == "C" ? null : $"slot-{id}"; break;
+            case "synthetic slot": youtube.GetRemoteItemId = id => id == "C" ? "!missing-playlist-item:0" : $"slot-{id}"; break;
+            case "opaque slot":
+                youtube.Items.Insert(2, "!unavailable:hidden");
+                youtube.Unavailable.Add("!unavailable:hidden");
+                break;
+            case "unknown unavailable video":
+                youtube.Items.Insert(2, "D");
+                youtube.Unavailable.Add("D");
+                break;
+            case "pending addition present": youtube.Items.Add("planned"); break;
+            case "missing corroboration": pending.Items.RemoveAt(2); break;
+            case "changed corroboration": pending.Items[2] = pending.Items[2] with { TrackId = scenario.TrackId("D") }; break;
+            case "duplicate pending receipt": pending.Items.Add(pending.Items[0]); break;
+            case "modern baseline":
+                var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+                baseline.Items[0] = baseline.Items[0] with { RemoteItemId = "slot-A" };
+                link.BaselineJson = baseline.Serialize();
+                break;
+            case "modern pending write": pending = pending with { TrackWrite = new(["A", "B"], ["B", "planned", "A"], []) }; break;
+            case "revisioned pending write": pending = pending with { ProviderRevision = "pending-revision" }; break;
+            case "allows duplicates": scenario.Playlist.AllowDuplicateTracks = true; break;
+            case "outbound only": link.SyncMode = "from_cantaro"; break;
+        }
+        var savedBaseline = link.BaselineJson;
+        var savedPending = link.PendingWriteJson = pending.Serialize();
+        var remoteIds = youtube.Items.ToArray();
+        await scenario.SaveAsync();
+        var local = await LocalEntriesAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(local, await LocalEntriesAsync());
+        Assert.Equal(remoteIds, youtube.Items);
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        Assert.Equal(savedBaseline, link.BaselineJson);
+        Assert.Equal(savedPending, link.PendingWriteJson);
+        Assert.Equal("error", link.LastSyncStatus);
+        Assert.Contains("reattach", link.LastError);
+
+        Task<List<(Guid Id, Guid? TrackId)>> LocalEntriesAsync() => scenario.Db.PlaylistEntries.AsNoTracking()
+            .OrderBy(item => item.Position).Select(item => new ValueTuple<Guid, Guid?>(item.Id, item.TrackId)).ToListAsync();
+    }
+
+    [Theory]
+    [InlineData("A,B")]
+    [InlineData("B,planned,A")]
+    public async Task LegacyYouTubeRetry_PreservesRecoveryForAnExactBeforeOrTargetMatch(string remote)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        youtube.Items = [.. remote.Split(',')];
+        youtube.GetRemoteItemId = null;
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default, readOnly: true);
+
+        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Null(link.PendingWriteJson);
+        Assert.Equal(youtube.Items, PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.Select(item => item.ExternalId));
+    }
+
+    private static async Task<Scenario> CreateLegacyYouTubeRetryScenarioAsync()
+    {
+        var scenario = await Scenario.CreateAsync(["A", "B", "C"]);
+        scenario.AddTrack("planned");
+        scenario.Link("youtube", ["A", "B"]);
+        var youtube = scenario.Provider("youtube");
+        youtube.GetRemoteItemId = id => $"slot-{id}";
+        scenario.Mapping("youtube").PendingWriteJson = new PlaylistSyncBaseline(
+            [youtube.SyncItem("B"), youtube.SyncItem("planned"), youtube.SyncItem("A")]).Serialize();
+        return scenario;
+    }
+
+    [Fact]
     public async Task RetryAfterRecognizablePartialDeletion_ResumesWithoutLosingRetainedTracks()
     {
         await using var scenario = await Scenario.CreateAsync(["A", "C"]);
@@ -1851,6 +2200,7 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
         public string? Revision { get; set; }
         public int ReadCount { get; private set; }
         public Action<int>? AfterRead { get; set; }
+        public Func<string, string?>? GetRemoteItemId { get; set; }
         public ApplicationDbContext? ReadBindingDb { get; set; }
         public Func<PlaylistEntry, CancellationToken, Task<string?>>? OnResolve { get; set; }
         public PlaylistSyncItem SyncItem(string id) => new(
@@ -1867,9 +2217,10 @@ public sealed class PlaylistSyncCoordinatorIntegrationTests
             {
                 var available = !Unavailable.Contains(id);
                 var item = SyncItem(id);
+                var remoteItemId = GetRemoteItemId?.Invoke(id);
                 return !available && UnavailableIdentities.TryGetValue(id, out var identity)
-                    ? new PlaylistRemoteTrack(id, identity.TrackId, identity.ObservationId, id, index, IsAvailable: false)
-                    : new PlaylistRemoteTrack(id, item.TrackId, item.ObservationId, id, index, available);
+                    ? new PlaylistRemoteTrack(id, identity.TrackId, identity.ObservationId, id, index, IsAvailable: false, RemoteItemId: remoteItemId)
+                    : new PlaylistRemoteTrack(id, item.TrackId, item.ObservationId, id, index, available, RemoteItemId: remoteItemId);
             }).ToArray();
             IReadOnlyList<PlaylistRemoteTrack> tracks = items;
             if (ReadBindingDb is { } db)
