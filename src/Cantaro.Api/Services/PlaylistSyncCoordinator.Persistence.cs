@@ -109,11 +109,28 @@ public sealed partial class PlaylistSyncCoordinator
         }
     }
 
-    private async Task<List<PlaylistSyncItem>> ReadItemsAsync(Guid playlistId, CancellationToken ct)
+    private async Task<List<PlaylistSyncItem>> ReadItemsAsync(Guid playlistId, CancellationToken ct,
+        string? mergingService = null)
     {
         var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
             .Where(item => item.PlaylistId == playlistId).OrderBy(item => item.Position).ToListAsync(ct);
-        return await NormalizeIdentitiesAsync(entries.Select(entry => PlaylistSyncItem.From(entry) with { LocalEntryId = entry.Id }), ct);
+        // A Spotify-only merge has no YouTube read to supply the recovery guards.
+        var guarded = new HashSet<Guid>();
+        if (mergingService == "spotify" && entries.Any(entry => entry.TrackObservation?.SourceType == "youtube"))
+        {
+            var baselines = await db.ServicePlaylistMappings.Where(link => link.PlaylistId == playlistId
+                    && link.Service == "youtube" && link.State == "active")
+                .Select(link => link.BaselineJson).ToListAsync(ct);
+            foreach (var json in baselines)
+                if (PlaylistSyncBaseline.Parse(json) is { YouTubeRecovery: not YouTubeRecoveryMode.None,
+                    ProtectedYouTubeObservations: { } sources })
+                    guarded.UnionWith(sources);
+        }
+        return await NormalizeIdentitiesAsync(entries.Select(entry => PlaylistSyncItem.From(entry) with
+        {
+            LocalEntryId = entry.Id,
+            PreserveLocalEntry = entry.TrackObservationId is { } source && guarded.Contains(source)
+        }), ct);
     }
 
     private Task<List<PlaylistSyncItem>> BindDestinationChoicesAsync(ServicePlaylistMapping link,

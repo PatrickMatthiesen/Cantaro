@@ -84,7 +84,7 @@ public sealed partial class PlaylistSyncCoordinator(
         var confirmedEntries = new HashSet<Guid>();
         var incoming = await ReadKnownTracksAsync(remote, link.Service, ct);
         incoming = await BindDestinationChoicesAsync(link, account, incoming, ct, confirmedEntries, youtubeRead: remote);
-        var current = await ReadItemsAsync(playlist.Id, ct);
+        var current = await ReadItemsAsync(playlist.Id, ct, link.Service);
         var previous = PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items;
         var acknowledged = DeferUnavailableMembership(link, remote, previous, incoming).Acknowledged;
         var target = initialMode switch
@@ -179,13 +179,18 @@ public sealed partial class PlaylistSyncCoordinator(
         }
 
         // Read every selected copy before writing any. Each baseline reflects that copy's acknowledged subset.
-        var current = await ReadItemsAsync(playlist.Id, ct);
-        // Keep the original source observation until the merge that uses the
-        // exact YouTube receipt, even when another service is merged first.
-        var exactYouTubeEntries = reads.SelectMany(read => read.ConfirmedYouTubeOccurrences)
+        var current = await ReadItemsAsync(playlist.Id, ct, service);
+        // Reserve exact receipts and protected sources before another provider
+        // can replace the observation for the same recording.
+        var reservedEntries = reads.SelectMany(read => read.ConfirmedYouTubeOccurrences)
             .Select(item => item.DestinationBinding!.EntryId).ToHashSet();
-        if (exactYouTubeEntries.Count > 0)
-            current = current.Select(item => item.LocalEntryId is { } id && exactYouTubeEntries.Contains(id)
+        foreach (var read in reads)
+            if (read.YouTubeRecovery != YouTubeRecoveryMode.None && read.ProtectedYouTubeObservations is { Count: > 0 } guarded)
+                foreach (var item in current)
+                    if (item.ObservationId is { } source && guarded.Contains(source) && item.LocalEntryId is { } entry)
+                        reservedEntries.Add(entry);
+        if (reservedEntries.Count > 0)
+            current = current.Select(item => item.LocalEntryId is { } id && reservedEntries.Contains(id)
                 ? item with { PreserveLocalEntry = true } : item).ToList();
         foreach (var read in reads)
         {
@@ -360,6 +365,8 @@ public sealed partial class PlaylistSyncCoordinator(
             previous = await NormalizeIdentitiesAsync(previous, ct);
         var ambiguousWrite = false;
         var legacyYouTubeAdditionsOnly = false;
+        PlaylistSyncItem? missingYouTubeReference = null;
+        var protectedYouTubeObservations = baseline?.ProtectedYouTubeObservations;
         PlaylistSyncBaseline? spotifyPendingWrite = null;
         if (PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { } pending)
         {
@@ -400,9 +407,16 @@ public sealed partial class PlaylistSyncCoordinator(
                     || (beforeRevision is null ? write is not null
                         : string.IsNullOrWhiteSpace(beforeRevision) || snapshot.Revision != beforeRevision)))
             {
-                legacyYouTubeAdditionsOnly = previousStatus != "order_conflict"
-                    && CanRecoverLegacyYouTubeAdditions(playlist, link, baseline, pending, snapshot);
+                if (previousStatus != "order_conflict")
+                    (legacyYouTubeAdditionsOnly, missingYouTubeReference) =
+                        await CheckLegacyYouTubeAdditionsAsync(playlist, link, baseline, pending, snapshot, ct);
                 ambiguousWrite = !legacyYouTubeAdditionsOnly;
+                if (missingYouTubeReference is not null)
+                {
+                    // The missing video is neither a deletion from Cantaro nor
+                    // an acknowledgement from YouTube.
+                    previous = previous!.Where(item => item != missingYouTubeReference).ToList();
+                }
             }
         }
         if (link.Service == "youtube")
@@ -429,6 +443,8 @@ public sealed partial class PlaylistSyncCoordinator(
             if (previous is null || snapshot.Id != link.ServicePlaylistId || !HasUniqueYouTubeSlots(snapshot)
                 || acknowledged.Count != snapshot.Tracks.Count
                 || acknowledged.Any(item => IsOpaqueUnavailableId(item.ExternalId ?? ""))
+                || missingYouTubeReference is not null
+                    && acknowledged.Any(item => item.ObservationId == missingYouTubeReference.ObservationId)
                 || acknowledged.DistinctBy(item => item.ExternalId).Count() != acknowledged.Count
                 || acknowledged.DistinctBy(item => item.Identity).Count() != acknowledged.Count)
                 ambiguousWrite = true;
@@ -440,7 +456,11 @@ public sealed partial class PlaylistSyncCoordinator(
                 if (previous.Any(item => item.ExternalId is null || !byVideo.ContainsKey(item.ExternalId)))
                     ambiguousWrite = true;
                 else
+                {
                     previous = previous.Select(item => byVideo[item.ExternalId!]).ToList();
+                    if (missingYouTubeReference?.ObservationId is { } sourceId)
+                        (protectedYouTubeObservations ??= []).Add(sourceId);
+                }
             }
         }
         if (deferred.Count > 0 && link.Service == "spotify")
@@ -462,7 +482,7 @@ public sealed partial class PlaylistSyncCoordinator(
             ConfirmedYouTubeOccurrences = confirmedYouTubeOccurrences,
             AmbiguousWrite = ambiguousWrite,
             YouTubeRecovery = recovery,
-            ProtectedYouTubeObservations = baseline?.ProtectedYouTubeObservations,
+            ProtectedYouTubeObservations = protectedYouTubeObservations,
             SpotifyPendingWrite = spotifyPendingWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
         };
@@ -525,41 +545,56 @@ public sealed partial class PlaylistSyncCoordinator(
     private static bool SupportsYouTubeRecovery(Playlist playlist, ServicePlaylistMapping link)
         => !playlist.AllowDuplicateTracks && link is { Service: "youtube", State: "active", SyncMode: "bidirectional" };
 
-    private static bool CanRecoverLegacyYouTubeAdditions(Playlist playlist, ServicePlaylistMapping link,
-        PlaylistSyncBaseline? baseline, PlaylistSyncBaseline pending, PlaylistRemoteSnapshot snapshot)
+    private async Task<(bool Accepted, PlaylistSyncItem? MissingReference)> CheckLegacyYouTubeAdditionsAsync(
+        Playlist playlist, ServicePlaylistMapping link, PlaylistSyncBaseline? baseline,
+        PlaylistSyncBaseline pending, PlaylistRemoteSnapshot snapshot, CancellationToken ct)
     {
         if (!SupportsYouTubeRecovery(playlist, link)
             || baseline is not { TrackWrite: null, OrderConflict: false, Items.Count: > 0 }
             || pending is not { TrackWrite: null, ProviderRevision: null }
             || !snapshot.IsComplete || snapshot.Id != link.ServicePlaylistId || snapshot.Tracks.Count <= baseline.Items.Count)
-            return false;
+            return default;
 
         var pendingById = new Dictionary<string, PlaylistSyncItem>(StringComparer.Ordinal);
         foreach (var item in pending.Items)
-            if (!IsLegacyReceipt(item) || !pendingById.TryAdd(item.ExternalId!, item)) return false;
+            if (!IsLegacyReceipt(item) || !pendingById.TryAdd(item.ExternalId!, item)) return default;
 
         var originalIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in baseline.Items)
             if (!IsLegacyReceipt(item) || !originalIds.Add(item.ExternalId!)
-                || !pendingById.TryGetValue(item.ExternalId!, out var receipt) || receipt != item) return false;
+                || !pendingById.TryGetValue(item.ExternalId!, out var receipt) || receipt != item) return default;
 
         // Check the whole snapshot, including known unavailable videos. A new
         // readable slot must be independent of the interrupted write.
         var observedIds = new HashSet<string>(StringComparer.Ordinal);
-        var originalIndex = 0;
+        var observedOriginals = new List<string>();
         foreach (var slot in snapshot.Tracks)
         {
             var id = slot.ExternalId;
-            if (IsOpaqueUnavailableId(id) || !observedIds.Add(id)) return false;
+            if (IsOpaqueUnavailableId(id) || !observedIds.Add(id)) return default;
             if (originalIds.Contains(id))
-            {
-                if (id != baseline.Items[originalIndex].ExternalId) return false;
-                originalIndex++;
-            }
+                observedOriginals.Add(id);
             else if (!slot.IsAvailable || slot.ReadScope is not null || slot.DestinationBinding is not null
-                || pendingById.ContainsKey(id)) return false;
+                || pendingById.ContainsKey(id)) return default;
         }
-        return originalIndex == baseline.Items.Count;
+        if (observedOriginals.Count == 0
+            || !observedOriginals.SequenceEqual(baseline.Items.Select(item => item.ExternalId!).Where(observedIds.Contains)))
+            return default;
+        if (observedOriginals.Count == baseline.Items.Count) return (true, null);
+        if (observedOriginals.Count != baseline.Items.Count - 1
+            || baseline.Items.Single(item => !observedIds.Contains(item.ExternalId!)) is not
+                { TrackId: null, ObservationId: { } sourceId, ExternalId: { } videoId } missing)
+            return default;
+
+        var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
+            .Where(item => item.PlaylistId == playlist.Id && item.OwnerUserId == playlist.UserId
+                && item.TrackObservationId == sourceId).Take(2).ToListAsync(ct);
+        if (entries is not [{ TrackId: null, SourceService: "youtube", TrackObservation: { } source }]
+            || source.OwnerUserId != playlist.UserId || source.SourceType != "youtube" || source.ExternalId != videoId
+            || source is not { TrackId: null, InputKind: ObservationInputKind.Reference, MatchStatus: TrackMatchingStatuses.Pending,
+                ProviderCatalogItemId: null, PrivateInputJson: null, MatchProvenanceJson: null, AcceptedCandidateId: null })
+            return default;
+        return (true, missing);
 
         static bool IsLegacyReceipt(PlaylistSyncItem item)
             => item is { Service: "youtube", ExternalId: { } id, RemoteItemId: null, DestinationBinding: null }
@@ -837,6 +872,16 @@ public sealed partial class PlaylistSyncCoordinator(
         public bool HasRecoveryMembership(IEnumerable<PlaylistSyncItem> current)
         {
             if (YouTubeRecovery == YouTubeRecoveryMode.None) return true;
+            // A match between attempts can make a different video share the
+            // protected entry's recording. Merge would replace its source.
+            if (ProtectedYouTubeObservations is { Count: > 0 } guarded)
+            {
+                var byRecording = Items.ToLookup(item => item.TrackId);
+                foreach (var entry in current)
+                    if (entry.TrackId is { } recording && entry.ObservationId is { } id && guarded.Contains(id)
+                        && byRecording[recording].Any(item => item.ObservationId != id || item.ExternalId != entry.ExternalId))
+                        return false;
+            }
             var local = current.Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
             return Previous is not null && Previous.All(item => local.Contains(item.Identity));
         }
