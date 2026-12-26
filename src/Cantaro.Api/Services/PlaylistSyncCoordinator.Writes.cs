@@ -531,19 +531,23 @@ public sealed partial class PlaylistSyncCoordinator
         var writableIds = link.Service == "youtube" ? ids.ToArray()
             : ids.Where(id => !protectedIds.Contains(id)).ToArray();
         var before = ReadableTrackIds(fresh);
-        var changesTracks = !writableIds.SequenceEqual(before);
-        if (changesTracks && link.Service == "youtube" && read.YouTubeRecovery != YouTubeRecoveryMode.None)
+        if (read.YouTubeRecovery != YouTubeRecoveryMode.None)
         {
             // Matching can change the target after the merge. Keep every observed
             // video exactly once and only reorder when the owner chose Cantaro.
             var observed = before.ToHashSet(StringComparer.Ordinal);
             var target = writableIds.ToHashSet(StringComparer.Ordinal);
             if (observed.Count != before.Length || target.Count != writableIds.Length || !observed.IsSubsetOf(target)
-                || target.Overlaps(absentProtectedYouTubeVideos)
-                || read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
-                    && !writableIds.Where(observed.Contains).SequenceEqual(before))
+                || target.Overlaps(absentProtectedYouTubeVideos))
                 throw PlaylistWritePreflight.RemoteChanged();
         }
+        if (read.KeepYouTubeSurvivorOrder)
+            ProjectYouTubeSurvivorOrder(before, writableIds, desiredMembers);
+        // A fresh local move after the first checkpoint is still pending if
+        // recovery projected it out of the verified target.
+        var deferredLocalMove = read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
+            && !read.StartingYouTubeRecovery && read.LocalReordered && !ids.SequenceEqual(writableIds);
+        var changesTracks = !writableIds.SequenceEqual(before);
         var writer = changesTracks ? Writer(link.Service) : null;
         var retainedYouTubeOccurrences = writer is YouTubePlaylistWriter && playlist.AllowDuplicateTracks
             ? SelectRetainedYouTubeOccurrences(read, entries, resolvedEntryIds, writableIds)
@@ -691,6 +695,9 @@ public sealed partial class PlaylistSyncCoordinator
             link.PendingWriteJson = (pending with
             {
                 Items = desiredMembers,
+                YouTubeLocalOrder = deferredLocalMove || read.YouTubeLocalOrder is null ? read.YouTubeLocalOrder
+                    : CaptureYouTubeLocalOrder(entries.Select(PlaylistSyncItem.From), [.. desiredMembers, .. read.Deferred],
+                        read.YouTubeLocalOrder, read.Deferred),
                 TrackWrite = pending.TrackWrite with { Completed = true }
             }).Serialize();
             await db.SaveChangesAsync(CancellationToken.None);
@@ -738,6 +745,22 @@ public sealed partial class PlaylistSyncCoordinator
             spotifyAliasRead: playlist.AllowDuplicateTracks && link.Service == "spotify" ? verified : null,
             youtubeRead: verified);
         var acknowledged = DeferUnavailableMembership(link, verified, read.Acknowledged, verifiedItems).Acknowledged;
+        string[]? youtubeLocalOrder = null;
+        if (deferredLocalMove)
+            youtubeLocalOrder = read.YouTubeLocalOrder;
+        else if (read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder || read.YouTubeLocalOrder is not null)
+        {
+            var localOrder = CaptureYouTubeLocalOrder(entries.Select(PlaylistSyncItem.From), acknowledged,
+                read.YouTubeLocalOrder, read.Deferred);
+            var shared = localOrder.ToHashSet(StringComparer.Ordinal);
+            var remoteOrder = acknowledged.Select(item => item.ExternalId).OfType<string>()
+                .Where(shared.Contains).Distinct(StringComparer.Ordinal);
+            if (!localOrder.SequenceEqual(remoteOrder))
+                youtubeLocalOrder = localOrder;
+            else if (acknowledged.Count != verified.Tracks.Count
+                || verified.Tracks.Any(item => IsOpaqueUnavailableId(item.ExternalId)))
+                youtubeLocalOrder = read.YouTubeLocalOrder;
+        }
         var guarded = read.ProtectedYouTubeObservations;
         if (read.YouTubeRecovery != YouTubeRecoveryMode.None || guarded is not null)
         {
@@ -749,6 +772,7 @@ public sealed partial class PlaylistSyncCoordinator
         }
         link.BaselineJson = new PlaylistSyncBaseline(acknowledged, verified.Revision)
         {
+            YouTubeLocalOrder = youtubeLocalOrder,
             ProtectedYouTubeObservations = guarded is { Count: > 0 } ? guarded : null
         }.Serialize();
         link.CanonicalRevision = playlist.SyncRevision;
@@ -822,6 +846,31 @@ public sealed partial class PlaylistSyncCoordinator
                 || await associations.CanReuseObservationResultAsync(observation, playlist.UserId, ct);
         }
 
+    }
+
+    private static void ProjectYouTubeSurvivorOrder(IReadOnlyList<string> before,
+        string[] target, List<PlaylistSyncItem> members)
+    {
+        var targetSlots = target.Select((id, index) => (VideoId: id, Index: index))
+            .GroupBy(item => item.VideoId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => new Queue<int>(group.Select(item => item.Index)), StringComparer.Ordinal);
+        var survivors = new List<int>();
+        foreach (var id in before)
+            if (targetSlots.TryGetValue(id, out var slots) && slots.TryDequeue(out var index))
+                survivors.Add(index);
+
+        // Fill only the survivor slots, leaving the intended addition positions
+        // intact. Keep each destination receipt with the video it describes.
+        var destinations = survivors.Order().ToArray();
+        if (survivors.SequenceEqual(destinations)) return;
+        var orderedMembers = survivors.Select(index => members[index]).ToArray();
+        for (var index = 0; index < destinations.Length; index++)
+        {
+            var destination = destinations[index];
+            var member = orderedMembers[index];
+            target[destination] = member.ExternalId!;
+            members[destination] = member;
+        }
     }
 
     private static Dictionary<string, string>? SelectRetainedYouTubeOccurrences(LinkRead read,

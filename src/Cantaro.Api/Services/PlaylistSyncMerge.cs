@@ -64,6 +64,11 @@ public sealed record PlaylistSyncBaseline(List<PlaylistSyncItem> Items, string? 
     [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     internal YouTubeRecoveryMode YouTubeRecovery { get; init; }
 
+    // The local order can differ from a verified YouTube order after an
+    // additions-only write. Compare future edits against each copy's own order.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string[]? YouTubeLocalOrder { get; init; }
+
     // Queued matches can outlive verification. These observations protect
     // existing rows only and never authorize a destination or cache a lookup.
     [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -94,7 +99,10 @@ internal sealed record SpotifyPlaylistWriteCheckpoint(
     public string[]? PreviousPrefix { get; init; }
 }
 
-public sealed record PlaylistMergeResult(List<PlaylistSyncItem> Items, bool OrderConflict);
+public sealed record PlaylistMergeResult(List<PlaylistSyncItem> Items, bool OrderConflict)
+{
+    internal bool LocalReordered { get; init; }
+}
 
 /// <summary>Compares changes against one link's acknowledged contents, including repeated occurrences.</summary>
 public static class PlaylistSyncMerge
@@ -107,13 +115,15 @@ public static class PlaylistSyncMerge
         IReadOnlyList<PlaylistSyncItem> remote, bool allowDuplicates,
         IReadOnlyList<PlaylistSyncItem>? acknowledged = null, bool orderConflict = false,
         IReadOnlyList<PlaylistSyncItem>? positioned = null, bool deferOrder = false,
-        IReadOnlyList<PlaylistSyncItem>? confirmedYouTubeOccurrences = null)
+        IReadOnlyList<PlaylistSyncItem>? confirmedYouTubeOccurrences = null,
+        IReadOnlyList<PlaylistSyncItem>? localOrderBaseline = null)
     {
         var receipts = EntryReceipts(allowDuplicates, acknowledged ?? remote, confirmedYouTubeOccurrences);
         var compared = allowDuplicates && baseline is not null
             ? baseline.Where(item => item.CompareYouTubeSlot).ToDictionary(item => item.RemoteItemId!, StringComparer.Ordinal) : [];
         if (receipts.Count == 0 && compared.Count == 0)
-            return MergeCore(current, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder);
+            return MergeCore(current, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder,
+                localOrderBaseline: localOrderBaseline);
 
         var retained = RetainedEntries(receipts);
         var local = ReserveEntries(current, retained);
@@ -121,7 +131,8 @@ public static class PlaylistSyncMerge
         return MergeCore(local, baseline, remote, allowDuplicates, acknowledged, orderConflict, positioned, deferOrder,
             item => LocalIdentity(item, retained),
             item => item.RemoteItemId is { } id && compared.TryGetValue(id, out var previous) && MatchesYouTubeSlot(previous, item)
-                ? EntryIdentity(previous.DestinationBinding!.EntryId) : ReceiptIdentity(item, receipts));
+                ? EntryIdentity(previous.DestinationBinding!.EntryId) : ReceiptIdentity(item, receipts),
+            localOrderBaseline);
     }
 
     internal static bool MatchesYouTubeSlot(PlaylistSyncItem receipt, PlaylistSyncItem item)
@@ -133,7 +144,8 @@ public static class PlaylistSyncMerge
         IReadOnlyList<PlaylistSyncItem> remote, bool allowDuplicates,
         IReadOnlyList<PlaylistSyncItem>? acknowledged, bool orderConflict,
         IReadOnlyList<PlaylistSyncItem>? positioned, bool deferOrder,
-        Func<PlaylistSyncItem, string>? localIdentity = null, Func<PlaylistSyncItem, string>? receiptIdentity = null)
+        Func<PlaylistSyncItem, string>? localIdentity = null, Func<PlaylistSyncItem, string>? receiptIdentity = null,
+        IReadOnlyList<PlaylistSyncItem>? localOrderBaseline = null)
     {
         var local = Tokens(Normalize(current, allowDuplicates), localIdentity);
         var incoming = Tokens(Normalize(remote, allowDuplicates), receiptIdentity);
@@ -176,9 +188,17 @@ public static class PlaylistSyncMerge
         var previousOrder = previous.Where(item => common.Contains(item.Key)).Select(item => item.Key).ToList();
         var remoteOrder = incoming.Where(item => common.Contains(item.Key)).Select(item => item.Key).ToList();
         var localOrder = local.Where(item => common.Contains(item.Key)).Select(item => item.Key).ToList();
+        var localReordered = !previousOrder.SequenceEqual(localOrder);
+        if (localOrderBaseline is not null)
+        {
+            var beforeLocalOrder = Tokens(Normalize(localOrderBaseline, allowDuplicates), receiptIdentity)
+                .Where(item => common.Contains(item.Key)).Select(item => item.Key).ToArray();
+            var comparedLocal = beforeLocalOrder.ToHashSet(StringComparer.Ordinal);
+            localReordered = !beforeLocalOrder.SequenceEqual(localOrder.Where(comparedLocal.Contains));
+        }
         var remoteReordered = !deferOrder && !previousOrder.SequenceEqual(remoteOrder);
         var conflict = orderConflict
-            || remoteReordered && !previousOrder.SequenceEqual(localOrder) && !remoteOrder.SequenceEqual(localOrder);
+            || remoteReordered && localReordered && !remoteOrder.SequenceEqual(localOrder);
         if (remoteReordered && !conflict)
         {
             var ordered = incoming.Where(item => common.Contains(item.Key)).GetEnumerator();
@@ -191,7 +211,10 @@ public static class PlaylistSyncMerge
         InsertAdditions(local, placement, remoteKeys.Except(oldKeys).ToHashSet(StringComparer.Ordinal));
         var observed = incoming.ToDictionary(item => item.Key, item => item.Item);
         return new(local.Select(item => !item.Item.PreserveLocalEntry && observed.TryGetValue(item.Key, out var observation)
-            ? observation with { LocalEntryId = item.Item.LocalEntryId } : item.Item).ToList(), conflict);
+            ? observation with { LocalEntryId = item.Item.LocalEntryId } : item.Item).ToList(), conflict)
+        {
+            LocalReordered = localReordered
+        };
     }
 
     internal static List<PlaylistSyncItem> PreserveAcknowledgedOrder(

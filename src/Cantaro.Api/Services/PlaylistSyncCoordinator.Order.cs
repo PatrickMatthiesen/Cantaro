@@ -38,6 +38,8 @@ public sealed partial class PlaylistSyncCoordinator
             {
                 await SaveItemsAsync(playlist, merged, token, confirmedEntries);
                 read.OrderConflict = false;
+                read.YouTubeLocalOrder = use == "platform" && read.YouTubeLocalOrder is not null
+                    ? GetYouTubeLocalOrder(merged, read.Acknowledged!) : null;
                 var baseline = read.CreateBaseline();
                 if (baseline.YouTubeRecovery != YouTubeRecoveryMode.None)
                     baseline = baseline with
@@ -53,4 +55,29 @@ public sealed partial class PlaylistSyncCoordinator
                 await db.SaveChangesAsync(token);
             }, token);
         }, ct);
+
+    private static string[] GetYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
+        IReadOnlyList<PlaylistSyncItem> acknowledged)
+    {
+        var videos = acknowledged.Where(item => item.ExternalId is not null).DistinctBy(item => item.Identity)
+            .ToDictionary(item => item.Identity, item => item.ExternalId!, StringComparer.Ordinal);
+        return current.Select(item => videos.GetValueOrDefault(item.Identity)).OfType<string>()
+            .Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    private static string[] CaptureYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
+        IReadOnlyList<PlaylistSyncItem> acknowledged, string[]? previous, IReadOnlyList<PlaylistSyncItem> unavailable)
+    {
+        var order = GetYouTubeLocalOrder(current, acknowledged);
+        if (previous is null || unavailable.Count == 0) return order;
+
+        // A move involving an unavailable video hasn't been acknowledged.
+        // Keep its old slot among survivors until it can participate again.
+        var retained = previous.Intersect(order, StringComparer.Ordinal).ToHashSet(StringComparer.Ordinal);
+        var deferred = unavailable.Select(item => item.ExternalId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var readable = new Queue<string>(order.Where(id => retained.Contains(id) && !deferred.Contains(id)));
+        var survivors = new Queue<string>(previous.Distinct(StringComparer.Ordinal).Where(retained.Contains)
+            .Select(id => deferred.Contains(id) ? id : readable.Dequeue()));
+        return order.Select(id => retained.Contains(id) ? survivors.Dequeue() : id).ToArray();
+    }
 }
