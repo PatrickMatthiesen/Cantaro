@@ -201,18 +201,21 @@ public sealed partial class PlaylistSyncCoordinator(
             {
                 var merged = PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
                     read.Acknowledged, read.OrderConflict, read.Positioned, deferOrder: read.DeferSpotifyOrder,
-                    confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences);
+                    confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences,
+                    localOrderBaseline: read.GetYouTubeLocalOrderBaseline());
                 current = merged.Items;
-                read.OrderConflict = merged.OrderConflict;
-                if (read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder)
-                {
-                    // A new video may match an existing local entry in a different
-                    // position. Keep both orders until the owner chooses one.
-                    // The writer cannot move unavailable slots.
-                    var remote = read.Items.Select(item => item.Identity).ToArray();
-                    var retained = remote.ToHashSet(StringComparer.Ordinal);
-                    read.OrderConflict |= !current.Select(item => item.Identity).Where(retained.Contains).SequenceEqual(remote);
-                }
+                // Older conflicts saved the new remote baseline, so a remaining
+                // disagreement no longer proves which side changed. Require
+                // agreement across the complete acknowledged order to clear it.
+                read.ClearedOrderConflict = read.OrderConflict && read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
+                    && link.PendingWriteJson is null && read.Acknowledged is { Count: > 1 } acknowledged
+                    && GetYouTubeLocalOrder(current, acknowledged).SequenceEqual(acknowledged.Select(item => item.ExternalId));
+                read.LocalReordered = merged.LocalReordered;
+                read.OrderConflict = merged.OrderConflict && !read.ClearedOrderConflict;
+                if (!read.OrderConflict && (read.StartingYouTubeRecovery
+                    || read.YouTubeLocalOrder is not null && !read.LocalReordered))
+                    read.YouTubeLocalOrder = CaptureYouTubeLocalOrder(current, read.Acknowledged!, read.YouTubeLocalOrder,
+                        read.Deferred);
             }
             ObserveRemoteName(playlist, link, read.Snapshot.Name);
         }
@@ -248,6 +251,12 @@ public sealed partial class PlaylistSyncCoordinator(
                     read.Link.LastSyncStatus = "order_conflict";
                     read.Link.LastError = "Playlist order changed differently on linked platforms. Choose an order before syncing this copy.";
                     read.Link.NextAttemptAt = null;
+                }
+                else if (readOnly && read.ClearedOrderConflict)
+                {
+                    read.Link.LastSyncStatus = "pending";
+                    read.Link.LastError = null;
+                    read.Link.NextAttemptAt = clock.GetUtcNow();
                 }
                 else read.Link.LastSyncStatus = readOnly ? read.PreviousStatus : "running";
             }
@@ -367,6 +376,7 @@ public sealed partial class PlaylistSyncCoordinator(
         var legacyYouTubeAdditionsOnly = false;
         PlaylistSyncItem? missingYouTubeReference = null;
         var protectedYouTubeObservations = baseline?.ProtectedYouTubeObservations;
+        var youtubeLocalOrder = baseline?.YouTubeLocalOrder;
         PlaylistSyncBaseline? spotifyPendingWrite = null;
         if (PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { } pending)
         {
@@ -383,6 +393,7 @@ public sealed partial class PlaylistSyncCoordinator(
             {
                 // The post-write read verified the requested order. Compare
                 // subsequent removals and reorders against that verified order.
+                youtubeLocalOrder = pending.YouTubeLocalOrder ?? youtubeLocalOrder;
                 previous = link.Service == "youtube"
                     ? RecoverCompletedYouTubeWrite(pending.Items, write, previous, snapshot)
                     : PlaylistSyncMerge.DeferMissing(previous?.Where(item => !before.Contains(item.ExternalId)).ToList(),
@@ -482,6 +493,8 @@ public sealed partial class PlaylistSyncCoordinator(
             ConfirmedYouTubeOccurrences = confirmedYouTubeOccurrences,
             AmbiguousWrite = ambiguousWrite,
             YouTubeRecovery = recovery,
+            StartingYouTubeRecovery = legacyYouTubeAdditionsOnly,
+            YouTubeLocalOrder = SupportsYouTubeRecovery(playlist, link) ? youtubeLocalOrder : null,
             ProtectedYouTubeObservations = protectedYouTubeObservations,
             SpotifyPendingWrite = spotifyPendingWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
@@ -859,8 +872,12 @@ public sealed partial class PlaylistSyncCoordinator(
         string? PreviousStatus = null)
     {
         public bool OrderConflict { get; set; }
+        public bool ClearedOrderConflict { get; set; }
+        public bool LocalReordered { get; set; }
+        public bool StartingYouTubeRecovery { get; init; }
         public bool AmbiguousWrite { get; set; }
         public YouTubeRecoveryMode YouTubeRecovery { get; init; }
+        public string[]? YouTubeLocalOrder { get; set; }
         public HashSet<Guid>? ProtectedYouTubeObservations { get; init; }
         public PlaylistSyncBaseline? SpotifyPendingWrite { get; init; }
         public List<PlaylistSyncItem>? Acknowledged { get; init; }
@@ -868,6 +885,15 @@ public sealed partial class PlaylistSyncCoordinator(
         public List<PlaylistSyncItem>? Positioned { get; init; }
         public List<PlaylistSyncItem> ConfirmedYouTubeOccurrences { get; init; } = [];
         public bool DeferSpotifyOrder => Link.Service == "spotify" && Deferred.Count > 0;
+        public bool KeepYouTubeSurvivorOrder => YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
+            || YouTubeLocalOrder is not null && !LocalReordered;
+
+        public IReadOnlyList<PlaylistSyncItem>? GetYouTubeLocalOrderBaseline()
+        {
+            if (YouTubeLocalOrder is null || Previous is null) return null;
+            var byVideo = Previous.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+            return YouTubeLocalOrder.Where(id => byVideo[id].Count() == 1).Select(id => byVideo[id].Single()).ToList();
+        }
 
         public bool HasRecoveryMembership(IEnumerable<PlaylistSyncItem> current)
         {
@@ -890,6 +916,7 @@ public sealed partial class PlaylistSyncCoordinator(
             => new(Acknowledged ?? Items, Snapshot.Revision)
             {
                 OrderConflict = OrderConflict, YouTubeRecovery = YouTubeRecovery,
+                YouTubeLocalOrder = YouTubeLocalOrder,
                 ProtectedYouTubeObservations = ProtectedYouTubeObservations
             };
     }

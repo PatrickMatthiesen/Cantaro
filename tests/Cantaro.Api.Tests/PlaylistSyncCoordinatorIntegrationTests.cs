@@ -1207,35 +1207,79 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
             Assert.Equal("error", link.LastSyncStatus);
             Assert.Equal(YouTubeRecoveryMode.KeepOrder, PlaylistSyncBaseline.Parse(link.BaselineJson)!.YouTubeRecovery);
         }
-
-        // A subsequent local reorder must be resolvable even after matching checkpointed.
-        var first = await scenario.Db.PlaylistEntries.SingleAsync(entry => entry.Position == 0);
-        first.Position = 10;
-        link.NextAttemptAt = null;
-        await scenario.SaveAsync();
-        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
-        Assert.Equal("order_conflict", link.LastSyncStatus);
-        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
     }
 
     [Theory]
-    [InlineData("cantaro", "A,B,C", false)]
-    [InlineData("platform", "C,A,B", false)]
-    [InlineData("platform", "C,A,B", true)]
-    public async Task LegacyYouTubeRetry_LeavesConflictingPlacementForOrderResolution(string use, string expected, bool unavailable)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyYouTubeRetry_RemembersLocalOrderBeforeVerification(bool readOnly)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["C", "A", "B"];
+        youtube.AfterRead = count =>
+        {
+            if (count == 2) youtube.Items = ["C", "B", "A"];
+        };
+        await scenario.SaveAsync();
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default, readOnly);
+        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(YouTubeRecoveryMode.KeepOrder, PlaylistSyncBaseline.Parse(scenario.Mapping("youtube").BaselineJson)!.YouTubeRecovery);
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.Equal("success", scenario.Mapping("youtube").LastSyncStatus);
+        Assert.Equal(["C", "B", "A"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+    }
+
+    [Fact]
+    public async Task LegacyYouTubeRetry_DefersNewLocalMoveUntilRecoveryFinishes()
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = ["C", "A", "B"];
+        await scenario.SaveAsync();
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default, readOnly: true);
+
+        await MoveYouTubeTrackBToFrontAsync(scenario);
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.Equal(["C", "A", "B"], youtube.Items);
+        Assert.Equal(["B", "A", "C"], await scenario.CanonicalIdsAsync());
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+        Assert.Equal(["B", "A", "C"], youtube.Items);
+        Assert.Equal(1, scenario.Writer("youtube").ReconcileCount);
+    }
+
+    [Theory]
+    [InlineData("cantaro", "E,D,A,B,C", false, 1)]
+    [InlineData("platform", "E,C,A,B,D", false, 0)]
+    [InlineData("platform", "E,C,A,B,D", true, 0)]
+    public async Task LegacyYouTubeRetry_LeavesCompetingSurvivorReordersForOrderResolution(
+        string use, string expected, bool unavailable, int writes)
     {
         await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
         var link = scenario.Mapping("youtube");
         var youtube = scenario.Provider("youtube");
-        youtube.Items = ["C", "A", "B"];
+        var writer = scenario.Writer("youtube");
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = 42, PlaylistId = scenario.Playlist.Id,
+            Position = -1, TrackId = scenario.AddTrack("D")
+        });
+        scenario.AddTrack("E");
+        youtube.Items = ["A", "B", "C", "D"];
+        SeedYouTubeRecoveryBaseline(scenario, orderConflict: false);
+        youtube.Items = ["E", "C", "A", "B", "D"];
         if (unavailable) youtube.Unavailable.Add("B");
         await scenario.SaveAsync();
 
         await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
 
-        Assert.Equal(["A", "B", "C"], await scenario.CanonicalIdsAsync());
-        Assert.Equal(["C", "A", "B"], youtube.Items);
-        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        Assert.Equal(["E", "D", "A", "B", "C"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["E", "C", "A", "B", "D"], youtube.Items);
+        Assert.Equal(0, writer.ReconcileCount);
         Assert.Null(link.PendingWriteJson);
         Assert.Equal("order_conflict", link.LastSyncStatus);
         Assert.True(PlaylistSyncBaseline.Parse(link.BaselineJson)!.OrderConflict);
@@ -1244,8 +1288,53 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
         Assert.Equal(expected.Split(','), await scenario.CanonicalIdsAsync());
         Assert.Equal(expected.Split(','), youtube.Items);
+        Assert.Equal(writes, writer.ReconcileCount);
         Assert.Equal("success", link.LastSyncStatus);
         Assert.Equal(YouTubeRecoveryMode.None, PlaylistSyncBaseline.Parse(link.BaselineJson)!.YouTubeRecovery);
+    }
+
+    [Theory]
+    [InlineData("aligned", "success", false)]
+    [InlineData("unavailable position differs", "order_conflict", true)]
+    [InlineData("pending write", "order_conflict", true)]
+    [InlineData("ambiguous write", "error", true)]
+    public async Task LegacyYouTubeRetry_ClearsPersistedOrderConflictOnlyWhenFullyAlignedAndSettled(
+        string state, string expectedStatus, bool expectedConflict)
+    {
+        await using var scenario = await CreateLegacyYouTubeRetryScenarioAsync();
+        var link = scenario.Mapping("youtube");
+        var youtube = scenario.Provider("youtube");
+        youtube.Items = state == "unavailable position differs" ? ["A", "C", "B"] : ["A", "B", "C"];
+        youtube.Unavailable.Add("B");
+        youtube.UnavailableIdentities["B"] = (null, null);
+        SeedYouTubeRecoveryBaseline(scenario, orderConflict: true);
+        if (state is "pending write" or "ambiguous write")
+        {
+            var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+            var unavailable = state == "pending write" ? new[] { "B" } : [];
+            link.PendingWriteJson = (baseline with
+            {
+                TrackWrite = new(["A", "C"], ["A", "C", "planned"], unavailable)
+            }).Serialize();
+        }
+        await scenario.SaveAsync();
+        var before = await ReadRecoveryEntriesAsync(scenario);
+        var remote = youtube.Items.ToArray();
+        var pending = link.PendingWriteJson;
+        var acknowledged = link.BaselineJson;
+
+        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+
+        Assert.Equal(expectedStatus, link.LastSyncStatus);
+        Assert.Equal(expectedConflict, PlaylistSyncBaseline.Parse(link.BaselineJson)!.OrderConflict);
+        Assert.Equal(remote, youtube.Items);
+        Assert.Equal(before, await ReadRecoveryEntriesAsync(scenario));
+        Assert.Equal(0, scenario.Writer("youtube").ReconcileCount);
+        if (state == "ambiguous write")
+        {
+            Assert.Equal(pending, link.PendingWriteJson);
+            Assert.Equal(acknowledged, link.BaselineJson);
+        }
     }
 
     [Fact]
@@ -1331,9 +1420,8 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var link = scenario.Mapping("youtube");
         var youtube = scenario.Provider("youtube");
         youtube.Items = ["C", "A", "B"];
+        SeedYouTubeRecoveryBaseline(scenario, orderConflict: true);
         await scenario.SaveAsync();
-        await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
-        Assert.Equal("order_conflict", link.LastSyncStatus);
 
         var before = await LocalEntriesAsync();
         var baseline = link.BaselineJson;
@@ -1476,6 +1564,23 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         scenario.Mapping("youtube").PendingWriteJson = new PlaylistSyncBaseline(
             [youtube.SyncItem("B"), youtube.SyncItem("planned"), youtube.SyncItem("A")]).Serialize();
         return scenario;
+    }
+
+    private static void SeedYouTubeRecoveryBaseline(Scenario scenario, bool orderConflict, Guid? protectedObservationId = null)
+    {
+        var link = scenario.Mapping("youtube");
+        var youtube = scenario.Provider("youtube");
+        link.BaselineJson = new PlaylistSyncBaseline(youtube.Items.Select(id => youtube.SyncItem(id) with
+        {
+            RemoteItemId = youtube.GetRemoteItemId?.Invoke(id)
+        }).ToList())
+        {
+            YouTubeRecovery = YouTubeRecoveryMode.KeepOrder,
+            OrderConflict = orderConflict,
+            ProtectedYouTubeObservations = protectedObservationId is { } sourceId ? [sourceId] : null
+        }.Serialize();
+        link.PendingWriteJson = null;
+        if (orderConflict) link.LastSyncStatus = "order_conflict";
     }
 
     [Fact]
