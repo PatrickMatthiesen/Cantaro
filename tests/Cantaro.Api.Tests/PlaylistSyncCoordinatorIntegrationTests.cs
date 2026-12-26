@@ -9,7 +9,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed class PlaylistSyncCoordinatorIntegrationTests
+public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 {
     [Fact]
     public async Task UnchangedPlaylistDoesNotReadAgainAfterFreshnessCheck()

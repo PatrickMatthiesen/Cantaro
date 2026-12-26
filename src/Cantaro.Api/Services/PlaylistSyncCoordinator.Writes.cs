@@ -136,6 +136,14 @@ public sealed partial class PlaylistSyncCoordinator
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
         var entriesById = entries.ToDictionary(entry => entry.Id);
         var unavailable = read.Link.Service == "youtube" ? UnavailableTrackIds(read.Snapshot).ToHashSet(StringComparer.Ordinal) : [];
+        HashSet<string> absentProtectedYouTubeVideos = [];
+        if (read.YouTubeRecovery != YouTubeRecoveryMode.None && read.ProtectedYouTubeObservations is { Count: > 0 } guardedObservations)
+        {
+            absentProtectedYouTubeVideos = entries.Select(entry => entry.TrackObservation)
+                .OfType<TrackObservation>().Where(source => source.SourceType == "youtube" && guardedObservations.Contains(source.Id))
+                .Select(source => source.ExternalId).ToHashSet(StringComparer.Ordinal);
+            absentProtectedYouTubeVideos.ExceptWith(read.Snapshot.Tracks.Select(item => item.ExternalId));
+        }
         var protectedEntries = UnavailableEntries(read, entries, unavailable, out var exactUnavailableEntries);
         protectedEntries.UnionWith(entries.Where(entry => progress.TryGetValue(entry.Id, out var saved)
             && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
@@ -204,6 +212,16 @@ public sealed partial class PlaylistSyncCoordinator
                 {
                     var identity = PlaylistSyncItem.From(entry).Identity;
                     var attachedId = AttachedDestinationId(entry, link.Service, playlist.UserId);
+                    // A missing reference has only local membership, including
+                    // when its observation was enriched between recovery attempts.
+                    if (entry.TrackObservation is { SourceType: "youtube" } source
+                        && absentProtectedYouTubeVideos.Contains(source.ExternalId))
+                    {
+                        resolutions[entry.Id] = null;
+                        completed.Add(entry.Id);
+                        link.MatchingProcessedCount = completed.Count;
+                        continue;
+                    }
                     if (protectedEntries.Contains(entry.Id)
                         || attachedId is not null && unavailable.Contains(attachedId))
                     {
@@ -521,6 +539,7 @@ public sealed partial class PlaylistSyncCoordinator
             var observed = before.ToHashSet(StringComparer.Ordinal);
             var target = writableIds.ToHashSet(StringComparer.Ordinal);
             if (observed.Count != before.Length || target.Count != writableIds.Length || !observed.IsSubsetOf(target)
+                || target.Overlaps(absentProtectedYouTubeVideos)
                 || read.YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
                     && !writableIds.Where(observed.Contains).SequenceEqual(before))
                 throw PlaylistWritePreflight.RemoteChanged();

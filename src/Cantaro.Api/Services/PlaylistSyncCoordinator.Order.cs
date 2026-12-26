@@ -22,7 +22,7 @@ public sealed partial class PlaylistSyncCoordinator
             if (read.DeferSpotifyOrder)
                 throw new PlatformApiException("spotify_order_verification_pending",
                     "Some Spotify tracks still need verification. Wait for verification to finish, then try again.", 409);
-            var current = await ReadItemsAsync(playlistId, token);
+            var current = await ReadItemsAsync(playlistId, token, link.Service);
             if (!read.HasRecoveryMembership(current))
                 throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
             var merged = link.SyncMode == "from_cantaro" ? current
