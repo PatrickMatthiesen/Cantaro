@@ -1,10 +1,11 @@
 import { useMemo } from 'react';
-import { type MusicLibraryPlaylist, type MusicLibraryResponse, type MusicLibrarySong } from '@cantaro/client-shared/music';
+import { usePlaylistCovers, type MusicLibraryPlaylist, type MusicLibraryResponse, type MusicLibrarySong } from '@cantaro/client-shared/music';
 import { MusicCollectionDetailPage, type MusicCollectionSuggestion, type MusicCollectionTrack } from './MusicCollectionDetailPage';
 import { MusicEmptyPanel } from './MusicEmptyPanel';
 import { MusicPageShell } from './MusicPageShell';
-import { playlistArtwork, songArtist, songArtwork, visiblePlatformIds, youtubeSongArtworkUrls } from './musicPresentation';
+import { songArtist, songArtwork, visiblePlatformIds } from './musicPresentation';
 import { MusicPlaylistOutboundSync } from './MusicPlaylistOutboundSync';
+import { PlaylistCoverEditor } from './PlaylistCoverEditor';
 import { MusicPlaylistRename } from './MusicPlaylistRename';
 import { usePlaylistSyncDetails } from './usePlaylistSyncDetails';
 import { useLibraryPlayback } from './playback/useLibraryPlayback';
@@ -32,15 +33,15 @@ function mapSongToCollectionTrack(song: MusicLibrarySong, entryId: string): Musi
   };
 }
 
-function getSuggestions(library: MusicLibraryResponse, currentPlaylistId: string): MusicCollectionSuggestion[] {
+function getSuggestions(library: MusicLibraryResponse, currentPlaylistId: string, cover: ReturnType<typeof usePlaylistCovers>): MusicCollectionSuggestion[] {
   return library.playlists
     .filter((playlist) => playlist.id !== currentPlaylistId)
     .slice(0, 5)
-    .map((playlist, index) => ({
+    .map((playlist) => ({
       id: playlist.id,
       title: playlist.name,
       detail: `${playlist.entryCount.toLocaleString()} songs`,
-      artworkUrl: playlistArtwork(playlist, index),
+      cover: cover(playlist),
       route: { type: 'libraryPlaylist' },
     }));
 }
@@ -88,20 +89,10 @@ function PlaylistDetail({ library, playlist }: { library: MusicLibraryResponse; 
     () => playlistSongEntries.map(({ song }) => song),
     [playlistSongEntries],
   );
-  const [cover, ...coverFallbacks] = useMemo(
-    () => [
-      ...new Set(
-        [
-          ...orderedSongs.flatMap(youtubeSongArtworkUrls),
-          ...orderedSongs.map((song) => song.thumbnailUrl),
-        ].filter((url): url is string => Boolean(url)),
-      ),
-    ],
-    [orderedSongs],
-  );
+  const cover = usePlaylistCovers(library.songs);
   const suggestions = useMemo(
-    () => getSuggestions(library, playlistId),
-    [library, playlistId],
+    () => getSuggestions(library, playlistId, cover),
+    [library, playlistId, cover],
   );
 
   return (
@@ -109,8 +100,7 @@ function PlaylistDetail({ library, playlist }: { library: MusicLibraryResponse; 
       <MusicCollectionDetailPage
         title={playlist.name}
         description={playlist.description}
-        artworkUrl={cover}
-        artworkFallbacks={coverFallbacks}
+        cover={cover(playlist)}
         backTo="/music/playlists"
         backLabel="Back to playlists"
         songsLabel={`${playlist.entryCount.toLocaleString()} songs`}
@@ -119,7 +109,10 @@ function PlaylistDetail({ library, playlist }: { library: MusicLibraryResponse; 
         {...trackActions}
         onPlayAll={() => playCollection(orderedSongs)}
         emptyTrackLabel="This playlist has no songs yet"
-        actionSlot={<PlaylistRenameAction playlist={playlist} sync={sync} />}
+        actionSlot={<>
+          <PlaylistRenameAction playlist={playlist} sync={sync} />
+          <PlaylistCoverEditor playlist={playlist} />
+        </>}
         afterHeroSlot={<MusicPlaylistOutboundSync state={sync} />}
         suggestions={suggestions}
       />

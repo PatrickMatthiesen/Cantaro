@@ -1,7 +1,7 @@
-import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
+import { PlaylistCover, type MusicLibraryResponse, type MusicLibrarySong } from '@cantaro/client-shared/music';
 import { useEffect, useState, type ReactNode } from 'react';
 import { openCantaroPage } from '../shell/openCantaroPage';
-import { loadCanonicalSong } from './musicService';
+import { loadCanonicalSong, loadPlaylistArtwork } from './musicService';
 import { SongLyrics } from './SongLyrics';
 import { SongSection } from './SongSection';
 import type { UpdateLibrarySong } from './useMusicLibraryState';
@@ -22,7 +22,7 @@ export function SongDetail({ song, playlists, librarySongs, onSelectSong, onUpda
 }) {
   useSongDetails(song, onUpdateSong);
   const [openError, setOpenError] = useState(false);
-  const controller = usePlaylistController(song, playlists, onRefreshLibrary);
+  const controller = usePlaylistController(song, playlists, onRefreshLibrary, librarySongs);
   const openPage = (path: string) => {
     setOpenError(false);
     void openCantaroPage(path).catch(() => setOpenError(true));
@@ -136,7 +136,7 @@ function PlatformLinks({ song }: { song: MusicLibrarySong }) {
     <SongSection title="Listen">
       <div className="flex flex-wrap gap-2">
         {song.platformLinks.map((link) => (
-          <a key={`${link.platform}-${link.url}`} href={link.url} target="_blank" rel="noreferrer" className="min-h-9 border border-border-strong bg-surface px-3 py-2 text-xs font-bold text-content hover:bg-surface-hover hover:text-personal-accent-strong">
+          <a key={`${link.platform}-${link.url}`} href={link.url} target="_blank" rel="noreferrer" className="flex min-h-9 items-center gap-2 border border-border-strong bg-surface px-3 py-2 text-xs font-bold text-content hover:bg-surface-hover hover:text-personal-accent-strong">
             {link.label}
           </a>
         ))}
@@ -220,9 +220,11 @@ function MembershipRow({ membership, controller }: {
   membership: PlaylistMembership;
   controller: PlaylistController;
 }) {
+  const playlist = controller.playlists.find(item => item.id === membership.playlistId);
   const confirming = controller.confirmingRemoval === membership.entryId;
   return (
     <div className="group flex min-h-10 items-center gap-2 px-2 text-sm text-content hover:bg-danger-surface">
+      {playlist && <PlaylistCover cover={controller.cover(playlist)} className="size-8" loadCustom={loadPlaylistArtwork} />}
       <span className="min-w-0 flex-1 truncate">{membership.playlistName} <span className="text-xs text-content-subtle">#{membership.position + 1}</span></span>
       {confirming ? <RemovalConfirmation membership={membership} controller={controller} /> : (
         <button
@@ -259,8 +261,9 @@ function PlaylistPicker({ controller }: { controller: PlaylistController }) {
           type="button"
           disabled={controller.busy !== null}
           onClick={() => void controller.addToPlaylist(playlist)}
-          className="min-h-9 border border-border-strong bg-surface px-3 text-xs font-bold text-content hover:bg-surface-hover hover:text-personal-accent-strong disabled:opacity-50"
+          className="flex min-h-9 items-center gap-2 border border-border-strong bg-surface px-3 text-xs font-bold text-content hover:bg-surface-hover hover:text-personal-accent-strong disabled:opacity-50"
         >
+          <PlaylistCover cover={controller.cover(playlist)} className="size-7" loadCustom={loadPlaylistArtwork} />
           {controller.busy === playlist.id ? 'Adding…' : playlist.name}
         </button>
       ))}

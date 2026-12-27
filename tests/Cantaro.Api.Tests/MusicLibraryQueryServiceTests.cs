@@ -31,6 +31,60 @@ public class MusicLibraryQueryServiceTests
     }
 
     [Fact]
+    public async Task PlaylistArtwork_IsPrivateVersionedAndIndependentOfSync()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var owner = TestUserFactory.Create(701, "owner@example.com");
+        var other = TestUserFactory.Create(702, "other@example.com");
+        db.Users.AddRange(owner, other);
+        var playlist = MakePlaylist(owner.Id, "Local", DateTimeOffset.UtcNow);
+        db.Playlists.Add(playlist);
+        await db.SaveChangesAsync();
+
+        PlaylistArtworkController Controller(int id) => new(db)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, id.ToString())]))
+                }
+            }
+        };
+        var bytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        FormFile Image(string type = "image/png") => new(new MemoryStream(bytes), 0, bytes.Length, "image", "test.png")
+        {
+            Headers = new HeaderDictionary(), ContentType = type
+        };
+        var api = Controller(owner.Id);
+        var stranger = Controller(other.Id);
+        var library = new MusicLibraryQueryService(db);
+        async Task<Guid?> Version() => Assert.Single((await library.GetLibraryAsync(owner.Id, default)).Playlists).CustomArtworkVersion;
+
+        Assert.Null(await Version());
+        Assert.IsType<BadRequestObjectResult>(await api.Upload(playlist.Id, Image("image/jpeg"), default));
+        Assert.IsType<NotFoundResult>(await stranger.Upload(playlist.Id, Image(), default));
+        Assert.IsType<NoContentResult>(await api.Upload(playlist.Id, Image(), default));
+        var version = Assert.IsType<Guid>(await Version());
+        Assert.Empty((await library.GetLibraryAsync(other.Id, default)).Playlists);
+        Assert.IsType<NotFoundResult>(await stranger.Get(playlist.Id, version, default));
+        Assert.IsType<NotFoundResult>(await stranger.Remove(playlist.Id, default));
+        var result = Assert.IsType<FileContentResult>(await api.Get(playlist.Id, version, default));
+        Assert.Equal(bytes, result.FileContents);
+        Assert.Equal("image/png", result.ContentType);
+        Assert.Equal("private, no-store", api.Response.Headers.CacheControl.ToString());
+
+        Assert.IsType<NoContentResult>(await api.Upload(playlist.Id, Image(), default));
+        Assert.NotEqual(version, await Version());
+        Assert.IsType<NotFoundResult>(await api.Get(playlist.Id, version, default));
+        Assert.IsType<NoContentResult>(await api.Remove(playlist.Id, default));
+        Assert.Null(await Version());
+        Assert.Equal(0, (await db.Playlists.AsNoTracking().SingleAsync()).SyncRevision);
+    }
+
+    [Fact]
     public async Task GetLibraryAsync_IsolatesUserAndDedupesResolvedTracks()
     {
         var (db, connection) = await CreateDbAsync();

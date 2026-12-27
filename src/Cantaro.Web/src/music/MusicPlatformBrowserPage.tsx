@@ -11,6 +11,7 @@ import { MusicPageShell } from './MusicPageShell';
 import { MusicPlatformHeader, MusicPlatformPlaylistGrid } from './MusicPlatformBrowser';
 import { MusicPlatformDisconnectReview } from './MusicPlatformDisconnectReview';
 import { platformName } from './musicPresentation';
+import { usePlatformCovers } from './usePlatformCovers';
 import { useMusicPlatformBrowser } from './useMusicPlatformBrowser';
 
 type PlatformUnitConfig = {
@@ -65,6 +66,7 @@ function getPlatformSuggestions(
   platformId: PlaylistSyncService,
   playlists: PlatformPlaylist[],
   selectedPlaylistId: string,
+  cover: ReturnType<typeof usePlatformCovers>,
 ): MusicCollectionSuggestion[] {
   const config = platformConfigById[platformId];
   return playlists
@@ -74,7 +76,7 @@ function getPlatformSuggestions(
       id: playlist.id,
       title: playlist.title,
       detail: `${playlist.itemCount.toLocaleString()} ${config.itemUnit}`,
-      artworkUrl: playlist.thumbnailUrl,
+      cover: cover(playlist),
       route: { type: 'platformPlaylist', platformId },
     }));
 }
@@ -135,16 +137,17 @@ function PlatformPlaylistDetail({
   const hasSelection = selectedPlaylist === playlist;
   const isLoadingTracks = !hasSelection || isLoadingSongs;
   const tracks = useMemo(() => hasSelection ? songs.map((song) => mapPlatformSongToTrack(platformId, song)) : [], [hasSelection, platformId, songs]);
+  const cover = usePlatformCovers(platformId);
   const suggestions = useMemo(
-    () => getPlatformSuggestions(platformId, playlists, playlist.id),
-    [platformId, playlist.id, playlists],
+    () => getPlatformSuggestions(platformId, playlists, playlist.id, cover),
+    [platformId, playlist.id, playlists, cover],
   );
 
   return (
     <MusicCollectionDetailPage
       title={playlist.title}
       description={playlist.description?.trim() === 'null' ? undefined : playlist.description}
-      artworkUrl={playlist.thumbnailUrl}
+      cover={cover(playlist, tracks)}
       artworkExternalUrl={playlist.externalUrl}
       preserveArtworkAspectRatio={config.preserveArtworkAspectRatio}
       backTo="/music/platforms/$platformId"

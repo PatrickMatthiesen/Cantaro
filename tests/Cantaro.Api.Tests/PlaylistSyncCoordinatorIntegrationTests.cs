@@ -11,6 +11,43 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 {
+    [Theory]
+    [InlineData("spotify", 8)]
+    [InlineData("youtube", 7)]
+    public async Task PlaylistArtwork_ImportAndRefreshStayBoundToTheLinkedAccount(string service, int accountId)
+    {
+        await using var scenario = await Scenario.CreateAsync([]);
+        var provider = scenario.Provider(service);
+        provider.ArtworkUrl = "https://images.example/import";
+        var id = await scenario.Coordinator.ImportAsync(new(42, accountId, service + "-owner"), service, "remote", default);
+        var library = new MusicLibraryQueryService(scenario.Db);
+        async Task<MusicLibraryPlaylistServiceDto> ReadLink()
+        {
+            var result = await library.GetLibraryAsync(42, default);
+            return Assert.Single(result.Playlists.Single(p => p.Id == id.ToString()).Services);
+        }
+
+        var imported = await ReadLink();
+        Assert.True(imported.IsCurrentLink);
+        Assert.Equal(service, imported.Service);
+        Assert.Equal("remote", imported.ServicePlaylistId);
+        Assert.Equal(provider.ArtworkUrl, imported.ArtworkUrl);
+        Assert.DoesNotContain("images.example", scenario.Mapping(service).BaselineJson);
+        provider.ArtworkUrl = "https://images.example/updated";
+        await scenario.Coordinator.RunAsync(42, id, service, default);
+        Assert.Equal(provider.ArtworkUrl, (await ReadLink()).ArtworkUrl);
+        Assert.Equal(0, scenario.Writer(service).ReconcileCount);
+
+        var account = await scenario.Db.ConnectedServiceAccounts.SingleAsync(a => a.Id == accountId);
+        account.ExternalAccountId = "different-account";
+        await scenario.SaveAsync();
+        Assert.False((await ReadLink()).IsCurrentLink);
+        Assert.Null((await ReadLink()).ArtworkUrl);
+        scenario.Mapping(service).State = "unlinked";
+        await scenario.SaveAsync();
+        Assert.Empty((await library.GetLibraryAsync(42, default)).Playlists.SelectMany(p => p.Services));
+    }
+
     [Fact]
     public async Task UnchangedPlaylistDoesNotReadAgainAfterFreshnessCheck()
     {
@@ -2289,6 +2326,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 
     private sealed class FakeProvider(string service, Dictionary<string, Guid> trackIds) : IPlaylistSyncProvider
     {
+        public string? ArtworkUrl { get; set; }
         public string PlatformId => service;
         public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(
             PlatformAccountContext account, CancellationToken cancellationToken)
@@ -2335,7 +2373,8 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
                 await PlaylistExportAttemptStore.GuardReadAsync(db,
                     new(account, PlatformId, account.ExpectedExternalAccountId!, 0), playlistId, tracks, cancellationToken);
             }
-            return new PlaylistRemoteSnapshot(playlistId, Name, tracks, Revision ?? $"revision-{ReadCount}", IsComplete);
+            return new PlaylistRemoteSnapshot(playlistId, Name, tracks, Revision ?? $"revision-{ReadCount}", IsComplete)
+                { ArtworkUrl = ArtworkUrl };
         }
 
         public async Task<string?> ResolveAsync(PlatformAccountContext account, PlaylistEntry entry,

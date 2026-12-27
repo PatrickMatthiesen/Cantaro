@@ -1,10 +1,12 @@
-import { MusicPlatformIcon, type PlatformPlaylist } from '@cantaro/client-shared/music';
+import { usePlatformCovers } from './usePlatformCovers';
+import { PlaylistCover, type PlaylistCoverSources, MusicPlatformIcon, type PlatformPlaylist } from '@cantaro/client-shared/music';
 import { MusicPlatformPlaylistSyncAction, MusicPlatformPlaylistSyncError } from './MusicPlatformPlaylistSyncAction';
 import { usePlatformPlaylistSync } from './usePlatformPlaylistSync';
 
 type PlatformId = 'spotify' | 'youtube';
 
 const platformNames = { spotify: 'Spotify', youtube: 'YouTube' };
+const playlistCoverSize = { spotify: 'aspect-square w-full', youtube: 'aspect-video w-full' };
 const platformColors = { spotify: 'text-[#1ed760]', youtube: 'text-[#ff0000]' };
 
 type MusicPlatformHeaderProps = {
@@ -58,7 +60,8 @@ function MusicPlatformActions({ isConnected, needsReconnect, isLoading, onConnec
   );
 }
 
-function MusicPlatformPlaylistCard({ platformId, playlist, onSelect, sync }: {
+function MusicPlatformPlaylistCard({ platformId, playlist, onSelect, sync, cover }: {
+  cover: PlaylistCoverSources;
   sync: ReturnType<typeof usePlatformPlaylistSync>;
   platformId: PlatformId;
   playlist: PlatformPlaylist;
@@ -68,7 +71,7 @@ function MusicPlatformPlaylistCard({ platformId, playlist, onSelect, sync }: {
   return (
     <article className="min-w-0 overflow-hidden bg-surface-subtle">
       <button type="button" onClick={() => onSelect(playlist)} className="group block w-full text-left transition hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2">
-        <MusicPlatformArtwork platformId={platformId} playlist={playlist} />
+        <PlaylistCover cover={cover} contain className={playlistCoverSize[platformId]} />
         <span className="sr-only">Open {playlist.title}</span>
       </button>
       <div className="flex items-center gap-1 px-3 pt-2">
@@ -91,23 +94,13 @@ function MusicPlatformPlaylistCard({ platformId, playlist, onSelect, sync }: {
   );
 }
 
-function MusicPlatformArtwork({ platformId, playlist }: { platformId: PlatformId; playlist: PlatformPlaylist }) {
-  if (playlist.thumbnailUrl) {
-    return <img src={playlist.thumbnailUrl} alt="" loading="lazy" className="block h-auto w-full bg-surface transition group-hover:brightness-110" />;
-  }
-  return (
-    <span className={`flex w-full items-center justify-center bg-surface text-content-muted ${platformId === 'youtube' ? 'aspect-video' : 'aspect-square'}`}>
-      <MusicPlatformIcon platformId={platformId} className="h-10 w-10" />
-    </span>
-  );
-}
-
 export function MusicPlatformPlaylistGrid({ platformId, playlists, onSelect }: {
   platformId: PlatformId;
   playlists: PlatformPlaylist[];
   onSelect: (playlist: PlatformPlaylist) => void;
 }) {
   const sync = usePlatformPlaylistSync(platformId);
+  const cover = usePlatformCovers(platformId);
   if (playlists.length === 0) {
     return <p className="py-6 text-sm font-semibold text-content-muted">No playlists found.</p>;
   }
@@ -115,7 +108,7 @@ export function MusicPlatformPlaylistGrid({ platformId, playlists, onSelect }: {
     <>
       {sync.loadError ? <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-danger-content"><span>{sync.loadError}</span><button type="button" onClick={() => void sync.reload()} className="min-h-11 px-3 font-bold underline focus-visible:outline-2 focus-visible:outline-focus">Retry</button></div> : null}
       <section aria-label={`${platformNames[platformId]} playlists`} className="grid grid-cols-1 items-start gap-4 min-[480px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {playlists.map((playlist) => <MusicPlatformPlaylistCard key={playlist.id} platformId={platformId} playlist={playlist} onSelect={onSelect} sync={sync} />)}
+        {playlists.map((playlist) => <MusicPlatformPlaylistCard key={playlist.id} cover={cover(playlist)} platformId={platformId} playlist={playlist} onSelect={onSelect} sync={sync} />)}
       </section>
     </>
   );

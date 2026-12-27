@@ -1,13 +1,6 @@
 import { platformCatalog, type MusicLibraryPlaylist, type MusicLibrarySong, type PlatformId } from '@cantaro/client-shared/music';
 
-const fallbackArtwork = [
-  'https://images.unsplash.com/photo-1493225457124-a3eb161ffa5f?auto=format&fit=crop&w=640&q=80',
-  'https://images.unsplash.com/photo-1516280440614-37939bbacd81?auto=format&fit=crop&w=640&q=80',
-  'https://images.unsplash.com/photo-1511379938547-c1f69419868d?auto=format&fit=crop&w=640&q=80',
-  'https://images.unsplash.com/photo-1524650359799-842906ca1c06?auto=format&fit=crop&w=640&q=80',
-  'https://images.unsplash.com/photo-1458560871784-56d23406c091?auto=format&fit=crop&w=640&q=80',
-  'https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?auto=format&fit=crop&w=640&q=80',
-];
+export { isYouTubeThumbnailPlaceholder, isYouTubeVideoId, songArtwork } from '@cantaro/client-shared/music';
 
 export function formatDuration(seconds?: number): string {
   if (!seconds) return '0:00';
@@ -86,35 +79,6 @@ export function playlistLastSyncedAt(playlist: MusicLibraryPlaylist): string | n
 
 export function visiblePlatformIds(song: MusicLibrarySong): PlatformId[] {
   return song.sourcePlatforms.filter(isPlatformId);
-}
-
-export function isYouTubeVideoId(value: string): boolean {
-  return /^[A-Za-z0-9_-]{11}$/.test(value);
-}
-
-export function youtubeSongArtworkUrls(song: MusicLibrarySong): string[] {
-  return song.sourceIdentities
-    .filter(({ source, externalId }) => (source === 'youtube' || source === 'youtube-music') && isYouTubeVideoId(externalId))
-    .map(({ externalId }) => `https://i.ytimg.com/vi/${externalId}/mqdefault.jpg`);
-}
-
-export function songArtwork(song: MusicLibrarySong): { artworkUrl?: string; artworkFallbacks?: string[] } {
-  const urls = youtubeSongArtworkUrls(song);
-  if (song.thumbnailUrl) urls.push(song.thumbnailUrl);
-  const [artworkUrl, ...fallbacks] = [...new Set(urls)];
-  return { artworkUrl, artworkFallbacks: fallbacks.length ? fallbacks : undefined };
-}
-
-export function isYouTubeThumbnailPlaceholder(src: string, width: number, height: number): boolean {
-  // YouTube serves a decodable 120×90 placeholder with a 404 for missing medium thumbnails.
-  return width === 120 && height === 90
-    && /^https:\/\/i\.ytimg\.com\/vi\/[A-Za-z0-9_-]{11}\/mqdefault\.jpg$/.test(src);
-}
-
-export function playlistArtwork(playlist: MusicLibraryPlaylist, index = 0): string {
-  const seed = playlist.services.at(0)?.servicePlaylistId ?? playlist.id;
-  const hash = Array.from(seed).reduce((total, char) => total + char.charCodeAt(0), index);
-  return fallbackArtwork[hash % fallbackArtwork.length];
 }
 
 export function songArtist(song: MusicLibrarySong): string {

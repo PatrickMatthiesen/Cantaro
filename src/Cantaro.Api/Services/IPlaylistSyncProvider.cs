@@ -22,6 +22,9 @@ public sealed record PlaylistRemoteSnapshot(
     int UnavailableItemCount = 0)
 {
     [System.Text.Json.Serialization.JsonIgnore]
+    public string? ArtworkUrl { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
     internal IReadOnlySet<Guid>? SpotifyCatalogContinuationLinks { get; init; }
 }
 

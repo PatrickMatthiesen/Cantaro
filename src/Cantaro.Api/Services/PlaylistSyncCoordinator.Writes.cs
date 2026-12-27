@@ -93,6 +93,7 @@ public sealed partial class PlaylistSyncCoordinator
                 }
                 var snapshot = await Provider(account.Service).ReadAsync(context, link.ServicePlaylistId, ct);
                 RequireComplete(snapshot);
+                link.ArtworkUrl = snapshot.ArtworkUrl;
                 reads.Add(new(link, context, snapshot, [], []));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -735,6 +736,7 @@ public sealed partial class PlaylistSyncCoordinator
         }
         if (link.DesiredName is { } expectedName && verified.Name != expectedName)
             throw new PlatformApiException("playlist_verification_failed", "The platform did not retain the approved name. Cantaro will retry.", 502);
+        link.ArtworkUrl = verified.ArtworkUrl;
         ObserveRemoteName(playlist, link, verified.Name);
         link.DesiredName = null;
         link.PendingWriteJson = null;

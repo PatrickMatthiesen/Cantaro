@@ -198,7 +198,7 @@ public sealed class YouTubePlaylistSyncProvider(
             trackMatchesQueued |= await queue.EnqueueNewlyUsableAsync(recovered, matchingOptions.Value.MaximumAutomaticAttempts,
                 cancellationToken);
             return (new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.Revision, raw.IsComplete,
-                raw.UnavailableItemCount), trackMatchesQueued);
+                raw.UnavailableItemCount) { ArtworkUrl = raw.ArtworkUrl }, trackMatchesQueued);
         }, cancellationToken, () => validateProvenance!());
     }
 

@@ -32,6 +32,7 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     public DbSet<TrackObservation> TrackObservations => Set<TrackObservation>();
     public DbSet<TrackMatchQueueItem> TrackMatchQueueItems => Set<TrackMatchQueueItem>();
     public DbSet<TrackResolutionCandidate> TrackResolutionCandidates => Set<TrackResolutionCandidate>();
+    public DbSet<PlaylistArtwork> PlaylistArtworks => Set<PlaylistArtwork>();
     public DbSet<Playlist> Playlists => Set<Playlist>();
     public DbSet<PlaylistEntry> PlaylistEntries => Set<PlaylistEntry>();
     public DbSet<ServicePlaylistMapping> ServicePlaylistMappings => Set<ServicePlaylistMapping>();
@@ -522,6 +523,15 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
             entity.HasOne(e => e.User)
                 .WithMany()
                 .HasForeignKey(e => e.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<PlaylistArtwork>(entity =>
+        {
+            entity.HasKey(e => e.PlaylistId);
+            entity.HasOne<Playlist>().WithMany()
+                .HasForeignKey(e => new { e.PlaylistId, e.UserId })
+                .HasPrincipalKey(e => new { e.Id, e.UserId })
                 .OnDelete(DeleteBehavior.Cascade);
         });
 

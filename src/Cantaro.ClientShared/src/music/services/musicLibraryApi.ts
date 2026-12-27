@@ -63,6 +63,8 @@ export interface MusicLibraryRelatedRecording {
 export interface MusicLibraryPlaylistService {
   service: string;
   servicePlaylistId: string;
+  isCurrentLink?: boolean;
+  artworkUrl?: string | null;
   lastSyncedAt?: string;
   lastSyncStatus?: string;
 }
@@ -73,6 +75,7 @@ export interface MusicLibraryPlaylist {
   description?: string;
   entryCount: number;
   allowDuplicateTracks: boolean;
+  customArtworkVersion?: string | null;
   services: MusicLibraryPlaylistService[];
 }
 
@@ -148,6 +151,20 @@ class MusicLibraryApiClient {
     if (response.status === 404) throw new Error('This song is not available in Cantaro.');
     if (!response.ok) throw new Error('Lyrics could not be loaded right now.');
     return response.json() as Promise<LyricsResult>;
+  }
+
+  async updatePlaylistArtwork(playlistId: string, image: File | null): Promise<void> {
+    const body = new FormData();
+    if (image) body.set('image', image);
+    const response = await fetch('/api/music/library/playlists/' + encodeURIComponent(playlistId) + '/artwork', {
+      credentials: 'include',
+      method: image ? 'PUT' : 'DELETE',
+      body: image ? body : undefined,
+    });
+    if (!response.ok) {
+      const result = await response.json().catch(() => null);
+      throw new Error(result?.error ?? 'Could not update the playlist cover.');
+    }
   }
 
   async addSongToPlaylist(songId: string, playlistId: string): Promise<void> {

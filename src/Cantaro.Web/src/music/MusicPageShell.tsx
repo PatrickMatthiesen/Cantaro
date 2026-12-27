@@ -1,5 +1,7 @@
 import {
   MusicPlatformIcon,
+  PlaylistCover,
+  usePlaylistCovers,
   MusicUiIcon,
   platformCatalog,
   type MusicLibraryResponse,
@@ -9,7 +11,6 @@ import type { ReactNode } from 'react';
 import { PageSideNavigation, type PageNavigationSection } from '../components/PageNavigation';
 import { PageShell } from '../components/PageShell';
 import { useMusicLibraryContext } from './MusicLibraryStateContext';
-import { playlistArtwork } from './musicPresentation';
 
 function createMusicNavigationSections(): PageNavigationSection[] {
   return [
@@ -45,6 +46,7 @@ function createMusicNavigationSections(): PageNavigationSection[] {
 }
 
 function RecentPlaylists({ library }: { library?: MusicLibraryResponse }) {
+  const cover = usePlaylistCovers(library?.songs);
   const playlists = library?.playlists.slice(0, 5) ?? [];
   if (playlists.length === 0) return null;
 
@@ -55,14 +57,14 @@ function RecentPlaylists({ library }: { library?: MusicLibraryResponse }) {
         <Link to="/music/playlists" className="text-xs font-semibold text-content-muted hover:text-personal-accent-strong">View all</Link>
       </div>
       <div className="mt-3 space-y-1">
-        {playlists.map((playlist, index) => (
+        {playlists.map((playlist) => (
           <Link
             key={playlist.id}
             to="/music/playlists/$playlistId"
             params={{ playlistId: playlist.id }}
             className="group flex min-h-11 items-center gap-3 px-1 text-sm font-semibold text-content transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus"
           >
-            <img src={playlistArtwork(playlist, index)} alt="" className="size-8 object-cover" />
+            <PlaylistCover cover={cover(playlist)} className="size-8" />
             <span className="min-w-0 flex-1 truncate group-data-[sidebar=compact]/sidebar:hidden">{playlist.name}</span>
           </Link>
         ))}

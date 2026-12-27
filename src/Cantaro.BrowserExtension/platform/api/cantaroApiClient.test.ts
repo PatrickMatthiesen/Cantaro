@@ -41,6 +41,18 @@ function authService(getAccessToken: AuthService['getAccessToken']): AuthService
 describe('cantaroApiClient', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it('reads private cover bytes from the configured server with the extension account', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('image data', { headers: { 'Content-Type': 'image/png' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createCantaroApiClient(settingsRepository, authService(vi.fn(async () => 'token')));
+    const path = '/api/music/library/playlists/local/artwork/version';
+    const result = await client.request<Blob>(path, { headers: { Accept: 'image/*' } });
+    expect(result.type).toBe('image/png');
+    expect(await result.text()).toBe('image data');
+    expect(fetchMock).toHaveBeenCalledWith('https://cantaro.example.test' + path,
+      expect.objectContaining({ headers: { Accept: 'image/*', Authorization: 'Bearer token' } }));
+  });
+
   it('refreshes once after an unauthorized response', async () => {
     const getAccessToken = vi.fn()
       .mockResolvedValueOnce('stale')

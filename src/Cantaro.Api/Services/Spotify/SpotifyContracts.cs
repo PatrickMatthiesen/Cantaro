@@ -127,7 +127,8 @@ internal sealed record SpotifyCreatedPlaylist(string? Id, string? OwnerId, bool?
 internal sealed record SpotifySyncReadItem(int Position, SpotifyTrackSnapshot? Track);
 internal sealed record SpotifySyncReadSnapshot(
     string Id, string Name, string? SnapshotId, string? OwnerId,
-    bool? IsPublic, bool IsCollaborative, IReadOnlyList<SpotifySyncReadItem> Items, bool IsComplete);
+    bool? IsPublic, bool IsCollaborative, IReadOnlyList<SpotifySyncReadItem> Items, bool IsComplete,
+    string? ArtworkUrl = null);
 
 internal sealed class SpotifyPlaylistWritePage
 {

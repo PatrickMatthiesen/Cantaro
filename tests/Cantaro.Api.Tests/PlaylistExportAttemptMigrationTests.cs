@@ -63,8 +63,18 @@ public sealed class PlaylistExportAttemptMigrationTests
                         if (kind == "foreign-proof") proof = proof with { Scope = proof.Scope! with { ExternalAccountId = "foreign" } };
                         link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(new() { [entry.Id] = proof });
                     }
-                    db.AddRange(playlist, link);
+                    db.Playlists.Add(playlist);
                     await db.SaveChangesAsync();
+                    // This schema predates provider artwork. Seed only its original columns.
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        INSERT INTO "ServicePlaylistMappings" ("Id", "PlaylistId", "UserId", "ConnectedServiceAccountId",
+                            "ExternalAccountId", "Service", "ServicePlaylistId", "SyncMode", "State", "BaselineJson",
+                            "PendingWriteJson", "MatchingProgressJson", "AttemptCount", "CanonicalRevision",
+                            "MatchingProcessedCount", "MatchingTotalCount", "UnresolvedCount")
+                        VALUES ({link.Id}, {link.PlaylistId}, {link.UserId}, {link.ConnectedServiceAccountId},
+                            {link.ExternalAccountId}, {link.Service}, {link.ServicePlaylistId}, {link.SyncMode}, {link.State},
+                            {link.BaselineJson}, {link.PendingWriteJson}, {link.MatchingProgressJson}, 0, 0, 0, 0, 0)
+                        """);
                     await db.Database.ExecuteSqlInterpolatedAsync($"""
                         INSERT INTO "PlaylistEntries" ("Id", "PlaylistId", "TrackId", "Position", "AddedAt")
                         VALUES ({entry.Id}, {playlist.Id}, {track.Id}, {entry.Position}, {entry.AddedAt})
