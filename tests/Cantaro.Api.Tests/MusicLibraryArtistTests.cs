@@ -31,6 +31,70 @@ public partial class MusicLibraryQueryServiceTests
     }
 
     [Fact]
+    public async Task ArtistLookup_KeepsStableLinksFromAnotherCurrentSourceOnTheSameRecording()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(716, "collaboration@example.com");
+        var playlist = MakePlaylist(owner.Id, "My music", now);
+        db.AddRange(owner, playlist);
+        var mbid = Guid.NewGuid().ToString();
+        var song = await AddRecordingAsync(db, "Duet", new ArtistCreditMetadata
+            { Name = "Lead", Provider = "spotify", ExternalId = "lead", MusicBrainzArtistId = mbid },
+            new ArtistCreditMetadata { Name = "Guest" });
+        var id = song.ArtistCredits.Single(c => c.Position == 0).ArtistId;
+        song.ProviderItems.Single().VisibilityState = CatalogVisibility.Withdrawn;
+        CatalogFixture.SetFacts(song, JsonSerializer.Serialize(new ProviderCatalogFacts
+        {
+            Title = "Duet",
+            ArtistCredits = [new() { Name = "Lead", Provider = "musicbrainz", ExternalId = mbid }, new() { Name = "Guest" }]
+        }), "musicbrainz");
+        await CatalogFixture.AddNewItemsAsync(db);
+        db.PlaylistEntries.Add(MakeEntry(playlist, song.Id, null, 0, "cantaro", now));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var service = new MusicLibraryQueryService(db);
+        var page = await service.GetArtistAsync(id, owner.Id, default);
+        Assert.Equal(mbid, Assert.Single(page!.Providers).ExternalId);
+        var credits = Assert.Single((await service.GetLibraryAsync(owner.Id, default)).Songs).ArtistCredits;
+        Assert.Equal(id.ToString(), credits[0].ArtistId);
+        Assert.Null(credits[1].ArtistId);
+    }
+
+    [Fact]
+    public async Task ArtistLookup_RestoresYouTubeDisplayOrderWithoutReassigningMatchingKeys()
+    {
+        var (db, connection) = await CreateDbAsync();
+        await using var _ = connection;
+        await using var __ = db;
+        var now = DateTimeOffset.UtcNow;
+        var owner = TestUserFactory.Create(717, "credits@example.com");
+        var playlist = MakePlaylist(owner.Id, "My music", now);
+        db.AddRange(owner, playlist);
+        const string artist = "Rival x Sabai, Jay Mason";
+        var keys = TrackMetadataParser.Parse("Song", artist, false).ArtistCredits
+            .Select(name => new ArtistCreditMetadata { Name = name }).ToArray();
+        var song = new Track { Id = Guid.NewGuid() };
+        CatalogFixture.SetFacts(song, JsonSerializer.Serialize(new ProviderCatalogFacts
+            { Title = "Song", Artist = artist, ArtistCredits = keys }), "youtube");
+        db.Tracks.Add(song);
+        var source = song.ProviderItems.Single();
+        await new ArtistReconciliationService(db).ReconcileAsync(song, keys, "youtube", now, default,
+            sourceItemId: source.Id, sourceRevision: source.Revision);
+        var jay = song.ArtistCredits.Single(c => c.CreditedName == "jay mason").ArtistId;
+        db.PlaylistEntries.Add(MakeEntry(playlist, song.Id, null, 0, "cantaro", now));
+        await db.SaveChangesAsync();
+        var page = await new MusicLibraryQueryService(db).GetArtistAsync(jay, owner.Id, default);
+        Assert.Equal("Jay Mason", page!.Name);
+        var credits = Assert.Single(page.Songs).ArtistCredits;
+        Assert.Equal(["Rival", "Sabai", "Jay Mason"], credits.Select(c => c.CreditedName));
+        Assert.Equal(" x ", credits[0].JoinPhrase);
+        Assert.Equal(jay.ToString(), credits[2].ArtistId);
+    }
+
+    [Fact]
     public async Task ArtistRoutes_ResolveReconciledIdentityAndScopeLibraryFilter()
     {
         var (db, connection) = await CreateDbAsync();

@@ -17,6 +17,7 @@ export function ArtistName({ credit }: { credit: MusicLibrarySongArtistCredit })
 
 export function ArtistNames({ credits, fallback }: { credits?: MusicLibrarySongArtistCredit[]; fallback?: string }) {
   if (!credits?.length) return fallback || 'Unknown artist';
+  if (fallback && fallback !== 'Unknown artist' && !credits.some((credit) => credit.artistId)) return fallback;
   const ordered = [...credits].sort((a, b) => a.position - b.position);
   return ordered.map((credit, index) => (
     <Fragment key={credit.position}>

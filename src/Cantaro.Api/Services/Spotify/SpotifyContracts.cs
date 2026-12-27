@@ -175,7 +175,7 @@ internal sealed class SpotifyItemResponse
     public int DurationMs { get; init; }
 
     [JsonPropertyName("artists")]
-    public List<SpotifySimplifiedArtistResponse> Artists { get; init; } = [];
+    public List<SpotifyArtistResponse> Artists { get; init; } = [];
 
     [JsonPropertyName("album")]
     public SpotifyAlbumResponse? Album { get; init; }
@@ -187,7 +187,7 @@ internal sealed class SpotifyItemResponse
     public SpotifyExternalIdsResponse? ExternalIds { get; init; }
 }
 
-internal class SpotifySimplifiedArtistResponse
+internal sealed class SpotifyArtistResponse
 {
     [JsonPropertyName("id")]
     public string? Id { get; init; }
@@ -197,10 +197,7 @@ internal class SpotifySimplifiedArtistResponse
 
     [JsonPropertyName("name")]
     public string? Name { get; init; }
-}
 
-internal sealed class SpotifyArtistResponse : SpotifySimplifiedArtistResponse
-{
     [JsonPropertyName("images")]
     public List<SpotifyImageResponse>? Images { get; init; } = [];
 }

@@ -12,7 +12,7 @@ function QueueRow({ track, label, active, onPlay }: { track: MusicQueueTrack; la
         <button type="button" aria-label={`Play queued track ${track.title}`} onClick={onPlay}
           className="absolute inset-0 w-full hover:bg-surface-hover/40 focus-visible:outline-2 focus-visible:outline-focus" />
       ) : null}
-      <MusicArtwork src={track.artworkUrl} fallbacks={track.artworkFallbacks} className="size-11" />
+      <MusicArtwork src={track.artworkUrl} fallbacks={track.artworkFallbacks} className="pointer-events-none size-11" />
       <div className="min-w-0">
         <p className={`text-[0.66rem] font-black tracking-[0.14em] uppercase ${active ? 'text-personal-accent-strong' : 'text-content-muted'}`}>
           {label}

@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createMemoryHistory, createRootRoute, createRouter, Navigate, RouterContextProvider } from '@tanstack/react-router';
 import { musicLibraryApi, type MusicLibraryArtist, type MusicLibrarySong } from '@cantaro/client-shared/music';
 import { ArtistResult } from '../src/music/MusicArtistPage';
+import { ArtistNames } from '../src/music/ArtistNames';
 import { MusicPlaybackProvider } from '../src/music/playback/MusicPlaybackContext';
 import { artistOptions, songsByArtist } from '../src/music/artistFilter';
 import { SongCreditsSection } from '../src/music/SongCreditsSection';
@@ -63,6 +64,14 @@ test('artist header shows artwork and branded profile links without displaying r
   }
   const text = header.replace(/<[^>]+>/g, ' ');
   expect(text).not.toMatch(/\b(ID|guest|abc|mbid|channel|unlinked|Tidal)\b/);
+});
+
+test('unlinked matching keys do not replace the original artist line', () => {
+  const credits = ['jay mason', 'rival', 'sabai'].map((name, position) => ({
+    name, creditedName: name, position, role: 'primary' as const,
+  }));
+  const original = 'Rival x Sabai, Jay Mason';
+  expect(renderToStaticMarkup(<ArtistNames credits={credits} fallback={original} />)).toBe(original);
 });
 
 test('artist route replaces a merged ID with its canonical destination', () => {

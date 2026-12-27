@@ -20,6 +20,8 @@ public sealed class SpotifySearchCacheTests
     public async Task DifferentMatchingWorkersReuseCatalogueResultsEvenDuringCooldownWithoutTokenRequests()
     {
         await using var fixture = await Fixture.CreateAsync();
+        await using var services = fixture.NewServices();
+        var store = new ProviderCatalogStore(services.GetRequiredService<IServiceScopeFactory>(), fixture.Clock);
         var handler = new CatalogHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
         var options = Options.Create(new SpotifyOptions { ClientId = "test-client", ClientSecret = "test-secret" });
@@ -29,7 +31,8 @@ public sealed class SpotifySearchCacheTests
             if (cooldownActive) cooldown.Record(new RetryConditionHeaderValue(TimeSpan.FromHours(24)));
             var api = new SpotifyApiClient(http, options, new SpotifyRetryDelay(), cooldown);
             var tokens = new SpotifyCatalogTokenProvider(api, options, TimeProvider.System, new SpotifyCatalogTokenCache());
-            var provider = new SpotifySearchProvider(api, tokens, searchCache: fixture.Cache());
+            var provider = new SpotifySearchProvider(api, tokens, searchCache: fixture.Cache(),
+                catalogAcquisition: new ProviderCatalogAcquisition(store, api, tokens, fixture.Clock));
             var results = await provider.SearchAsync(new ObservationInput {
                  SourceType = "youtube", ExternalId = Guid.NewGuid().ToString(),
                 Title = "Heaven", Artist = "Rival", DurationSeconds = 253,
@@ -37,7 +40,15 @@ public sealed class SpotifySearchCacheTests
             return Assert.Single(results).ExternalId;
         }
         Assert.Equal("spotify-id", await SearchWithFreshWorker(false));
+        var item = await store.FindAsync("spotify", "spotify-id", default);
+        var artist = Assert.Single(ProviderCatalogPolicy.ReadFacts(item, fixture.Clock.Now)!.ArtistCredits);
+        Assert.Equal("https://images/rival", artist.ArtworkUrl);
+        Assert.Null(artist.RawMetadata);
+        fixture.Clock.Now = fixture.Clock.Now.AddMinutes(1);
         Assert.Equal("spotify-id", await SearchWithFreshWorker(true));
+        var cached = await store.FindAsync("spotify", "spotify-id", default);
+        Assert.Equal(item!.RevalidateAfter, cached!.RevalidateAfter);
+        Assert.Equal(item.Revision, cached.Revision);
         Assert.Equal(1, handler.SearchRequests);
         Assert.Equal(1, handler.TokenRequests);
         Assert.Equal(1, handler.ArtistRequests);

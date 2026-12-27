@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services.Spotify;
@@ -18,6 +19,38 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
         IReadOnlyCollection<(string ExternalId, ProviderCatalogFacts Facts)> verified, CancellationToken ct)
         => RecordVerifiedBatchAsync(SpotifyService.ServiceName, CatalogVerificationMethods.SpotifyApplication,
             verified, [], ct, preserveWithdrawal: true);
+
+    // Artist lookups run after track searches, including cache hits. Patch only
+    // the image on the current credit without renewing or republishing a track.
+    internal async Task RecordSpotifyArtistArtworkAsync(IReadOnlyList<SpotifyTrackSnapshot> tracks, CancellationToken ct)
+    {
+        var enriched = tracks.Where(t => t.ProviderCatalogItemId.HasValue
+            && t.ArtistIdentities.Any(c => c.ArtworkUrl != null)).ToArray();
+        if (enriched.Length == 0) return;
+        var items = await FindManyAsync("spotify", enriched.Select(t => t.Id).ToArray(), ct);
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        foreach (var item in items)
+        {
+            var track = enriched.FirstOrDefault(t => t.ProviderCatalogItemId == item.Id && t.ProviderCatalogRevision == item.Revision);
+            if (track == null || ProviderCatalogPolicy.ReadFacts(item, clock.GetUtcNow()) is not { } facts) continue;
+            JsonNode? updated = null;
+            for (var i = 0; i < facts.ArtistCredits.Count; i++)
+            {
+                var credit = facts.ArtistCredits[i];
+                if (credit.Provider != "spotify" || string.IsNullOrWhiteSpace(credit.ExternalId)) continue;
+                var artist = track.ArtistIdentities.FirstOrDefault(c => c.Provider == "spotify" && c.ExternalId == credit.ExternalId);
+                if (CleanUrl(artist?.ArtworkUrl) is not { } url || url == credit.ArtworkUrl) continue;
+                updated ??= JsonNode.Parse(item.FactsJson)!;
+                updated[nameof(facts.ArtistCredits)]![i]![nameof(credit.ArtworkUrl)] = url;
+            }
+            if (updated == null) continue;
+            var json = updated.ToJsonString();
+            await db.ProviderCatalogItems.Where(c => c.Id == item.Id && c.Revision == item.Revision
+                    && c.VisibilityState == CatalogVisibility.Public && c.FactsJson == item.FactsJson)
+                .ExecuteUpdateAsync(set => set.SetProperty(c => c.FactsJson, json), ct);
+        }
+    }
 
     internal Task<IReadOnlyList<ProviderCatalogItem>> RecordVerifiedBatchAsync(
         string sourceType, string verificationMethod,

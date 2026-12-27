@@ -82,7 +82,7 @@ public partial class MusicLibraryQueryService
     private sealed record ProviderKey(string Provider, string ExternalId);
     private sealed record ReconciledCredit(TrackArtistCredit Row, List<ProviderKey> Keys)
     {
-        public bool Matches(ArtistCreditMetadata credit)
+        public bool Matches(ArtistCreditMetadata credit, bool allowName = true)
         {
             var provider = credit.Provider?.Trim().ToLowerInvariant();
             var externalId = credit.ExternalId?.Trim();
@@ -91,7 +91,7 @@ public partial class MusicLibraryQueryService
             if (!string.IsNullOrEmpty(mbid) && !Keys.Contains(new("musicbrainz", mbid))) return false;
             if (!string.IsNullOrEmpty(provider) && !string.IsNullOrEmpty(externalId))
                 return Keys.Contains(new(provider, externalId));
-            return !string.IsNullOrEmpty(mbid) || credit.Name.Trim() == Row.CreditedName;
+            return !string.IsNullOrEmpty(mbid) || (allowName && credit.Name.Trim() == Row.CreditedName);
         }
     }
 
@@ -126,21 +126,28 @@ public partial class MusicLibraryQueryService
         // selected for title and album display. Never infer identity by name.
         if (track != null && reconciled.Contains(track.Id))
         {
-            var evidence = track.ProviderItems.Where(item => ProviderCatalogPolicy.IsVerified(item, now))
-                .ToDictionary(item => item.Id);
             var preferred = ProviderCatalogPolicy.SharedSource(track, now);
+            var evidence = track.ProviderItems.Where(item => ProviderCatalogPolicy.IsVerified(item, now))
+                .OrderBy(item => item.SourceType, StringComparer.Ordinal).ThenBy(item => item.Id)
+                .Select(item => (Item: item, Facts: item == preferred ? facts : ProviderCatalogPolicy.ReadFacts(item, now)))
+                .ToArray();
             foreach (var accepted in reconciled[track.Id])
             {
                 var row = accepted.Row;
-                if (row.ProviderCatalogItemId is not Guid sourceId || !evidence.TryGetValue(sourceId, out var source)
-                    || row.ProviderCatalogRevision != source.Revision)
-                    continue;
-                var sourceFacts = source == preferred ? facts : ProviderCatalogPolicy.ReadFacts(source, now);
-                if (sourceFacts?.ArtistCredits.ElementAtOrDefault(row.Position) is not { } credit
-                    || string.IsNullOrWhiteSpace(credit.Name) || !accepted.Matches(credit) || (credit.Role != null && credit.Role != row.Role))
-                    continue;
-                credits[row.Position] = MapCredit(credit, row.Position, row);
+                // Another current provider may still prove the same slot after a
+                // withdrawal. Only the reconciled revision can prove it by name.
+                foreach (var (source, sourceFacts) in evidence.OrderByDescending(e => e.Item.Id == row.ProviderCatalogItemId))
+                {
+                    var stamped = source.Id == row.ProviderCatalogItemId && row.ProviderCatalogRevision == source.Revision;
+                    if (sourceFacts?.ArtistCredits.ElementAtOrDefault(row.Position) is not { } credit
+                        || string.IsNullOrWhiteSpace(credit.Name) || !accepted.Matches(credit, allowName: stamped)
+                        || (credit.Role != null && credit.Role != row.Role)) continue;
+                    credits[row.Position] = MapCredit(credit, row.Position, row);
+                    break;
+                }
             }
+            if (credits.Count > 0 && preferred?.SourceType == "youtube" && facts?.Artist is { Length: > 0 } display)
+                return YouTubeDisplayCredits(display, credits.Values.ToList());
         }
         if (credits.Count > 0) return credits.Values.ToList();
         return input?.Metadata.ArtistIdentities.Select((credit, position) => new MusicLibrarySongArtistCreditDto
@@ -148,6 +155,36 @@ public partial class MusicLibraryQueryService
             Name = credit.Name, CreditedName = credit.Name, Role = (credit.Role ?? TrackArtistRole.Primary).ToString().ToLowerInvariant(),
             Position = position
         }).ToList() ?? [];
+    }
+
+    // YouTube matching keys are normalized and sorted. Restore the original
+    // spelling and separators only when the display line accounts for every key.
+    private static List<MusicLibrarySongArtistCreditDto> YouTubeDisplayCredits(
+        string display, List<MusicLibrarySongArtistCreditDto> credits)
+    {
+        var names = TrackMetadataParser.SplitArtistCollaborators(TrackMetadataParser.StripFeaturedArtists(display))
+            .Concat(TrackMetadataParser.ExtractFeaturedArtistNames(display)).ToArray();
+        if (names.Length != credits.Count) return credits;
+        var ordered = new List<MusicLibrarySongArtistCreditDto>();
+        var positions = new List<int>();
+        var start = 0;
+        foreach (var name in names)
+        {
+            var index = display.IndexOf(name, start, StringComparison.Ordinal);
+            var key = TrackTextNormalizer.Normalize(name);
+            var credit = credits.Find(c => c.CreditedName == key);
+            if (index < 0 || credit == null || ordered.Contains(credit)) return credits;
+            ordered.Add(credit);
+            positions.Add(index);
+            start = index + name.Length;
+        }
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            ordered[i].Position = i;
+            ordered[i].Name = ordered[i].CreditedName = names[i];
+            ordered[i].JoinPhrase = i + 1 < ordered.Count ? display[(positions[i] + names[i].Length)..positions[i + 1]] : null;
+        }
+        return ordered;
     }
 
     private static MusicLibrarySongArtistCreditDto MapCredit(ArtistCreditMetadata credit, int position,

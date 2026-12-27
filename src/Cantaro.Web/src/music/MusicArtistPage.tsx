@@ -4,6 +4,7 @@ import { MusicPlatformIcon, MusicUiIcon, musicLibraryApi, type MusicLibraryArtis
 import { ActionButton, actionClassName } from '@cantaro/client-shared/ui';
 import { creditRoles } from './artistFilter';
 import { MusicArtwork } from './MusicArtwork';
+import { useMusicLibraryContext } from './MusicLibraryStateContext';
 import { MusicTrackTable } from './MusicCollectionDetailPage';
 import { MusicPageShell } from './MusicPageShell';
 import { isPlatformId, mapSongToTrack, platformName } from './musicPresentation';
@@ -60,11 +61,28 @@ interface ArtistLookupProps {
   filter?: boolean;
 }
 
+// A merge can invalidate the loaded library while the artist page is open.
+// Reload once when the server confirms the missing filter has owned songs.
+function RefreshArtistLibrary() {
+  const { reload, isLoading } = useMusicLibraryContext();
+  const [attempted, setAttempted] = useState(false);
+  useEffect(() => {
+    void reload().then(() => setAttempted(true));
+  }, [reload]);
+  if (!attempted || isLoading) return <div role="status" aria-label="Refreshing music library" />;
+  return (
+    <div role="alert" className="flex items-center gap-4 py-8 text-danger-content">
+      Could not refresh songs for this artist.
+      <ActionButton tone="secondary" onClick={() => void reload()}>Retry</ActionButton>
+    </div>
+  );
+}
+
 export function ArtistResult({ artistId, artist, filter }: ArtistLookupProps & { artist: MusicLibraryArtist | null }) {
   if (filter) {
-    return artist && artist.id !== artistId
-      ? <Navigate to="/music/songs" search={{ artistId: artist.id }} replace />
-      : <p className="py-6 text-content-muted">No songs by this artist in your library.</p>;
+    if (artist && artist.id !== artistId) return <Navigate to="/music/songs" search={{ artistId: artist.id }} replace />;
+    if (artist?.songs.some((song) => song.playlists.length)) return <RefreshArtistLibrary />;
+    return <p className="py-6 text-content-muted">No songs by this artist in your library.</p>;
   }
   if (!artist) return <h1 className="py-12 text-2xl font-bold text-content">Artist not found</h1>;
   if (artist.id !== artistId) return <Navigate to="/music/artists/$artistId" params={{ artistId: artist.id }} replace />;

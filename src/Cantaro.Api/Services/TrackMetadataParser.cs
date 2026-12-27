@@ -269,7 +269,7 @@ public static partial class TrackMetadataParser
         return NormalizeArtistCredits(credits);
     }
 
-    private static IReadOnlyList<string> SplitArtistCollaborators(string? artist)
+    internal static IReadOnlyList<string> SplitArtistCollaborators(string? artist)
     {
         if (string.IsNullOrWhiteSpace(artist))
         {
