@@ -151,6 +151,15 @@ public sealed class ArtistReconciliationService(ApplicationDbContext dbContext)
                 track.ArtistCredits.Add(existing);
                 dbContext.TrackArtistCredits.Add(existing);
             }
+            // A stable identity can replace a single anonymous credit. A split
+            // collaboration or an artist still credited elsewhere has no unique successor.
+            if (current != null && current.Id != artist.Id
+                && current.TrackCredits.All(c => c.Id == existing.Id) && current.SongCredits.Count == 0
+                && !await dbContext.TrackArtistCredits.AnyAsync(c => c.ArtistId == current.Id && c.Id != existing.Id, cancellationToken)
+                && !await dbContext.SongCredits.AnyAsync(c => c.ArtistId == current.Id, cancellationToken))
+            {
+                current.MergedIntoArtistId = artist.Id;
+            }
             existing.Artist = artist;
             existing.ArtistId = artist.Id;
             if (incoming.Role != null) existing.Role = role;

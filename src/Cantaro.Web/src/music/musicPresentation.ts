@@ -1,4 +1,5 @@
-import { platformCatalog, type MusicLibraryPlaylist, type MusicLibrarySong, type PlatformId } from '@cantaro/client-shared/music';
+import type { MusicCollectionTrack } from './MusicCollectionDetailPage';
+import { platformCatalog, songArtwork, type MusicLibraryPlaylist, type MusicLibrarySong, type PlatformId } from '@cantaro/client-shared/music';
 
 export { isYouTubeThumbnailPlaceholder, isYouTubeVideoId, songArtwork } from '@cantaro/client-shared/music';
 
@@ -77,10 +78,24 @@ export function playlistLastSyncedAt(playlist: MusicLibraryPlaylist): string | n
   return latestTimestamp(playlist.services.map((service) => service.lastSyncedAt));
 }
 
-export function visiblePlatformIds(song: MusicLibrarySong): PlatformId[] {
+function visiblePlatformIds(song: MusicLibrarySong): PlatformId[] {
   return song.sourcePlatforms.filter(isPlatformId);
 }
 
 export function songArtist(song: MusicLibrarySong): string {
   return song.artist || 'Unknown artist';
+}
+
+export function mapSongToTrack(song: MusicLibrarySong): MusicCollectionTrack {
+  return {
+    id: song.id,
+    detailSongId: song.id,
+    title: song.title,
+    artist: songArtist(song),
+    artistCredits: song.artistCredits,
+    albums: song.albums,
+    ...songArtwork(song),
+    durationSeconds: song.durationSeconds,
+    platformIds: visiblePlatformIds(song),
+  };
 }

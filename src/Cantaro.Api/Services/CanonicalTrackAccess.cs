@@ -7,9 +7,13 @@ internal static class CanonicalTrackAccess
 {
     // Read access covers owned tracks and their immediate canonical relationships only.
     // Observation metadata must still be scoped separately to the requesting user's entries.
-    public static IQueryable<Guid> GetAccessibleTrackIds(ApplicationDbContext dbContext, int userId)
+    public static IQueryable<Guid> GetAccessibleTrackIds(ApplicationDbContext dbContext, int userId, bool musicOnly = false)
     {
-        var owned = dbContext.PlaylistEntries
+        var entries = dbContext.PlaylistEntries.AsQueryable();
+        if (musicOnly)
+            entries = entries.Where(entry => entry.TrackObservation == null
+                || entry.TrackObservation.MatchStatus != TrackMatchingStatuses.NotMusic);
+        var owned = entries
             .Where(entry => entry.TrackId != null && entry.Playlist != null && entry.Playlist.UserId == userId)
             .Select(entry => entry.TrackId!.Value);
         var sameComposition = dbContext.SongTracks

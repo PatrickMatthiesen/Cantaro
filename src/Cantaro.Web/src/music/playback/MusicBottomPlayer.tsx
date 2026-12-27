@@ -1,6 +1,7 @@
 import { Pause, Play, SkipBack, SkipForward, Square } from 'lucide-react';
 import { useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { formatDuration } from '../musicPresentation';
+import { ArtistNames } from '../ArtistNames';
 import { MusicArtwork } from '../MusicArtwork';
 import { useMusicPlayback } from './musicPlaybackContextValue';
 import {
@@ -201,7 +202,8 @@ function ActiveMusicPlayer({ track, source, index }: {
           <div className="min-w-0">
             <p className="truncate text-sm font-bold">{track.title}</p>
             <p className="truncate text-xs text-content-muted">
-              {[track.artist, source?.label].filter(Boolean).join(' · ')}
+              <ArtistNames credits={track.artistCredits} fallback={track.artist} />
+              {source?.label ? ` · ${source.label}` : null}
             </p>
           </div>
         </div>

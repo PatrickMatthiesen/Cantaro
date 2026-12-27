@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { PlaylistCover, type PlaylistCoverSources, MusicPlatformIcon, type PlatformId } from '@cantaro/client-shared/music';
+import { ArtistNames } from './ArtistNames';
+import { PlaylistCover, type PlaylistCoverSources, MusicPlatformIcon, type MusicLibrarySongArtistCredit, type PlatformId } from '@cantaro/client-shared/music';
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { MusicRelativeTime } from './MusicRelativeTime';
 import { MusicArtwork } from './MusicArtwork';
@@ -13,6 +14,8 @@ export interface MusicCollectionTrack {
   detailSongId?: string;
   title: string;
   artist?: string;
+  artistCredits?: MusicLibrarySongArtistCredit[];
+  creditRoles?: string[];
   albums?: string[];
   artworkUrl?: string;
   artworkFallbacks?: string[];
@@ -241,44 +244,25 @@ function MoreTrackActions({
 }
 
 function TrackIdentity({ track, artist }: { track: MusicCollectionTrack; artist: string }) {
-  const content = (
-    <>
+  const title = <>{track.title}<NowPlayingBadge isPlaying={track.isPlaying} /></>;
+  const titleStyle = 'block truncate font-black text-content hover:text-accent-strong focus-visible:outline-2 focus-visible:outline-focus';
+  return (
+    <div className="relative flex min-w-0 items-center gap-2.5 sm:gap-3">
       <TrackArtwork track={track} />
       <span className="min-w-0 flex-1">
-        {track.externalUrl && !track.detailSongId ? (
-          <a
-            href={track.externalUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="block truncate font-black text-content hover:text-accent-strong focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-          >
-            {track.title}
-            <span className="sr-only"> — open on music platform</span>
-            <NowPlayingBadge isPlaying={track.isPlaying} />
+        {track.detailSongId ? (
+          <Link to="/music/songs/$songId" params={{ songId: track.detailSongId }} className={`${titleStyle} after:absolute after:inset-0`}>{title}</Link>
+        ) : track.externalUrl ? (
+          <a href={track.externalUrl} target="_blank" rel="noopener noreferrer" className={titleStyle}>
+            {title}<span className="sr-only"> — open on music platform</span>
           </a>
-        ) : (
-          <span className="block truncate font-black text-content">
-            {track.title}
-            <NowPlayingBadge isPlaying={track.isPlaying} />
-          </span>
-        )}
-        <span className="block truncate text-xs font-semibold text-content-muted xl:hidden">{artist}</span>
+        ) : <span className="block truncate font-black text-content">{title}</span>}
+        {track.creditRoles?.length ? <span className="block text-xs text-content-muted">{track.creditRoles.join(' · ')}</span> : null}
+        <span className="block text-xs font-semibold wrap-anywhere text-content-muted xl:hidden">
+          <ArtistNames credits={track.artistCredits} fallback={artist} />
+        </span>
       </span>
-    </>
-  );
-
-  if (!track.detailSongId) {
-    return <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">{content}</div>;
-  }
-
-  return (
-    <Link
-      to="/music/songs/$songId"
-      params={{ songId: track.detailSongId }}
-      className="group/identity flex min-w-0 items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-focus sm:gap-3"
-    >
-      {content}
-    </Link>
+    </div>
   );
 }
 
@@ -348,7 +332,7 @@ const TrackRow = memo(function TrackRow({
     >
       <TrackNumber track={track} index={index} onPlayTrack={onPlayTrack} />
       <TrackIdentity track={track} artist={artist} />
-      <span className="truncate font-medium max-xl:hidden">{artist}</span>
+      <span className="font-medium wrap-anywhere max-xl:hidden"><ArtistNames credits={track.artistCredits} fallback={artist} /></span>
       {showAlbums ? (
         <span className="truncate font-medium max-xl:hidden" title={albums}>
           <TrackAlbums track={track} albums={albums} />

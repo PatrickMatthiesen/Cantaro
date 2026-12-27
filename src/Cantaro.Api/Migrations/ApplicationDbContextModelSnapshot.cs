@@ -155,6 +155,9 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasDefaultValueSql("CURRENT_TIMESTAMP");
 
+                    b.Property<Guid?>("MergedIntoArtistId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("text");
@@ -168,6 +171,8 @@ namespace Cantaro.Api.Migrations
                         .HasDefaultValueSql("CURRENT_TIMESTAMP");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("MergedIntoArtistId");
 
                     b.ToTable("Artists");
                 });
@@ -2768,6 +2773,14 @@ namespace Cantaro.Api.Migrations
                         .HasForeignKey("MediaLibraryEntryId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.Artist", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.Artist", null)
+                        .WithMany()
+                        .HasForeignKey("MergedIntoArtistId")
+                        .OnDelete(DeleteBehavior.Restrict);
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.ArtistProviderLink", b =>

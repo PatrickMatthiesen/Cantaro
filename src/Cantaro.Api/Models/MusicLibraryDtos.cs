@@ -31,6 +31,11 @@ public sealed class MusicLibrarySongDto
     public List<MusicLibraryRelatedRecordingDto> RelatedRecordings { get; set; } = [];
 }
 
+public sealed record MusicLibraryArtistDto(Guid Id, string Name, string? ArtworkUrl,
+    List<MusicLibraryArtistProviderDto> Providers, List<MusicLibrarySongDto> Songs);
+
+public sealed record MusicLibraryArtistProviderDto(string Provider, string ExternalId, string? ProfileUrl);
+
 public sealed class MusicLibrarySongArtistCreditDto
 {
     public string? ArtistId { get; set; }
@@ -38,6 +43,7 @@ public sealed class MusicLibrarySongArtistCreditDto
     public required string CreditedName { get; set; }
     public required string Role { get; set; }
     public int Position { get; set; }
+    public string? JoinPhrase { get; set; }
     public string? MusicBrainzArtistId { get; set; }
 }
 
@@ -63,6 +69,7 @@ public sealed class MusicLibraryRelatedRecordingDto
     public string? Artist { get; set; }
     public string? ThumbnailUrl { get; set; }
     public int? DurationSeconds { get; set; }
+    public List<MusicLibrarySongArtistCreditDto> ArtistCredits { get; set; } = [];
     public required List<string> RelationshipLabels { get; set; }
     public required List<string> VersionLabels { get; set; }
     public bool InLibrary { get; set; }

@@ -1,7 +1,10 @@
+import type { MusicLibrarySongArtistCredit } from '@cantaro/client-shared/music';
+
 export interface PlaybackTrack {
   id: string;
   title: string;
   artist?: string;
+  artistCredits?: MusicLibrarySongArtistCredit[];
   artworkUrl?: string;
   artworkFallbacks?: string[];
   durationSeconds?: number;

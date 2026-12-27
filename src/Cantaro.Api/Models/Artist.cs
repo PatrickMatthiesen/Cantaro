@@ -7,6 +7,7 @@ namespace Cantaro.Api.Models;
 public sealed class Artist
 {
     public Guid Id { get; set; }
+    public Guid? MergedIntoArtistId { get; set; }
     public required string Name { get; set; }
     public string? SortName { get; set; }
     public DateTimeOffset CreatedAt { get; set; }

@@ -6,12 +6,13 @@ import {
   MusicUiIcon,
   type MusicLibraryPlaylist,
   type MusicLibraryResponse,
-  type MusicLibrarySong,
 } from '@cantaro/client-shared/music';
-import { actionClassName } from '@cantaro/client-shared/ui';
-import { Link } from '@tanstack/react-router';
+import { SelectField, actionClassName } from '@cantaro/client-shared/ui';
+import { Link, useNavigate } from '@tanstack/react-router';
 import { useMemo } from 'react';
-import { MusicTrackTable, type MusicCollectionTrack } from './MusicCollectionDetailPage';
+import { artistOptions, songsByArtist } from './artistFilter';
+import { ArtistLookup } from './MusicArtistPage';
+import { MusicTrackTable } from './MusicCollectionDetailPage';
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { useLibraryPlayback } from './playback/useLibraryPlayback';
 import { MusicEmptyPanel } from './MusicEmptyPanel';
@@ -19,23 +20,8 @@ import { MusicPageShell } from './MusicPageShell';
 import {
   isPlatformId,
   platformName,
-  songArtist,
-  songArtwork,
-  visiblePlatformIds,
+  mapSongToTrack,
 } from './musicPresentation';
-
-function mapSongToTrack(song: MusicLibrarySong): MusicCollectionTrack {
-  return {
-    id: song.id,
-    detailSongId: song.id,
-    title: song.title,
-    artist: songArtist(song),
-    albums: song.albums,
-    ...songArtwork(song),
-    durationSeconds: song.durationSeconds,
-    platformIds: visiblePlatformIds(song),
-  };
-}
 
 function PlaylistArtworkLink({ playlist, cover }: { playlist: MusicLibraryPlaylist; cover: PlaylistCoverSources }) {
   return (
@@ -108,8 +94,10 @@ function PlaylistStrip({ library }: { library: MusicLibraryResponse }) {
   );
 }
 
-export function MusicHomeDashboard({ library }: { library: MusicLibraryResponse }) {
-  const tracks = useMemo(() => library.songs.map(mapSongToTrack), [library.songs]);
+export function MusicHomeDashboard({ library, artistId }: { library: MusicLibraryResponse; artistId?: string }) {
+  const navigate = useNavigate();
+  const options = useMemo(() => artistOptions(library.songs), [library.songs]);
+  const tracks = useMemo(() => songsByArtist(library.songs, artistId).map(mapSongToTrack), [library.songs, artistId]);
   const { hasQueue, queueProps, trackActions } = useLibraryPlayback(library.songs);
 
   return (
@@ -137,18 +125,32 @@ export function MusicHomeDashboard({ library }: { library: MusicLibraryResponse 
         {hasQueue ? <MusicUpNextPanel {...queueProps} /> : null}
 
         <section className="py-8" aria-labelledby="song-library-title">
-          <div className="mb-5 flex items-end justify-between gap-4">
-            <div>
-              <h2 id="song-library-title" className="text-xl font-bold text-content">All songs</h2>
-              <p className="mt-1 text-sm text-content-muted">Open a song for sources, lyrics, playlist appearances, and archive metadata.</p>
-            </div>
+          <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
+            <h2 id="song-library-title" className="text-xl font-bold text-content">
+              {artistId ? `Songs (${tracks.length.toLocaleString()})` : 'All songs'}
+            </h2>
+            {options.length || artistId ? (
+              <SelectField
+                label="Artist"
+                value={artistId ?? ''}
+                containerClassName="w-full sm:max-w-xs"
+                onChange={(event) => void navigate({ to: '/music/songs', search: { artistId: event.target.value || undefined } })}
+              >
+                <option value="">All artists</option>
+                {artistId && !tracks.length ? <option value={artistId}>Artist unavailable</option> : null}
+                {options.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+              </SelectField>
+            ) : null}
           </div>
           {tracks.length > 0 ? (
             <MusicTrackTable
+              key={artistId}
               tracks={tracks}
               emptyTrackLabel="No songs found"
               {...trackActions}
             />
+          ) : artistId ? (
+            <ArtistLookup key={artistId} artistId={artistId} filter />
           ) : (
             <MusicEmptyPanel title="No songs yet" detail={`Connect a platform or import a playlist to begin building Cantaro's canonical music archive.`} />
           )}
