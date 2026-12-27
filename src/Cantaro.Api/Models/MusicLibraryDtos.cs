@@ -90,7 +90,7 @@ public sealed class MusicLibraryPlaylistDto
 public sealed class MusicLibraryPlaylistServiceDto
 {
     public required string Service { get; set; }
-    public bool IsCurrentLink { get; set; }
+    public string? ArtworkAccountKey { get; set; }
     public string? ArtworkUrl { get; set; }
     public required string ServicePlaylistId { get; set; }
     public DateTimeOffset? LastSyncedAt { get; set; }

@@ -73,8 +73,8 @@ test('custom artwork edits only target the authenticated local cover endpoint', 
 });
 
 test('linked platform directory, detail and library share fallback sources only for the current account', () => {
-  const remote = { id: 'one', thumbnailUrl: 'https://example.test/expired' };
-  const linked = { ...playlist, services: [{ ...playlist.services[0], isCurrentLink: true }] };
+  const remote = { id: 'one', thumbnailUrl: 'https://example.test/expired', artworkAccountKey: 'current' };
+  const linked = { ...playlist, services: [{ ...playlist.services[0], artworkAccountKey: 'current' }] };
   const cover = indexPlaylistCovers([song(0, 'a'), song(1, 'b')]);
   const platform = indexPlatformCovers('spotify', [linked], cover);
   const local = cover(linked);
@@ -86,9 +86,18 @@ test('linked platform directory, detail and library share fallback sources only 
     expect(selectCover(sources, failed)).toEqual([local.custom!]);
     expect(selectCover(sources, new Set([...failed, local.custom!]))).toEqual(local.songs.flat());
   }
-  for (const unlinked of [indexPlatformCovers('youtube', [linked], cover), indexPlatformCovers('spotify', [playlist], cover)]) {
-    const sources = unlinked(remote);
+  const exhausted = new Set([...failed, local.custom!, ...local.songs.flat()]);
+  expect(selectCover(detail, exhausted)).toEqual(['https://example.test/remote']);
+  exhausted.add('https://example.test/remote');
+  expect(selectCover(detail, exhausted)).toEqual(selectCover(directory, exhausted));
+  for (const sources of [
+    indexPlatformCovers('youtube', [linked], cover)(remote),
+    indexPlatformCovers('spotify', [playlist], cover)(remote),
+    platform({ ...remote, artworkAccountKey: 'other' }),
+    platform({ ...remote, artworkAccountKey: undefined }),
+  ]) {
     expect(sources.custom).toBeUndefined();
+    expect(sources.providers).toEqual([remote.thumbnailUrl]);
     expect(sources.songs).toEqual([]);
     expect(sources.id).not.toBe(local.id);
   }

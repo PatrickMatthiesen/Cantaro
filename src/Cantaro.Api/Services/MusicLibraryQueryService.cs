@@ -42,7 +42,8 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         var accounts = await _dbContext.ConnectedServiceAccounts
             .Where(item => item.UserId == userId && item.ConnectionState != "disconnected")
             .Select(item => new { item.Id, item.ExternalAccountId })
-            .ToDictionaryAsync(item => item.Id, item => item.ExternalAccountId, cancellationToken);
+            .ToDictionaryAsync(item => item.Id, item => (item.ExternalAccountId,
+                PlatformPlaylistDto.AccountKey(item.Id, item.ExternalAccountId)), cancellationToken);
         var playlistDtos = playlists.Select(playlist =>
             MapPlaylist(playlist, versions.GetValueOrDefault(playlist.Id), accounts)).ToList();
         var songDtos = playlists
@@ -68,7 +69,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
     }
 
     private static MusicLibraryPlaylistDto MapPlaylist(Playlist playlist, Guid? version,
-        IReadOnlyDictionary<int, string> accounts)
+        IReadOnlyDictionary<int, (string ExternalId, string Key)> accounts)
     {
         return new MusicLibraryPlaylistDto
         {
@@ -83,13 +84,14 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
                 .OrderBy(mapping => mapping.Service)
                 .Select(mapping =>
                 {
+                    var account = accounts.GetValueOrDefault(mapping.ConnectedServiceAccountId);
                     var current = mapping.State == "active" && mapping.UserId == playlist.UserId
-                        && accounts.GetValueOrDefault(mapping.ConnectedServiceAccountId) == mapping.ExternalAccountId;
+                        && account.Key != null && account.ExternalId == mapping.ExternalAccountId;
                     return new MusicLibraryPlaylistServiceDto
                     {
                         Service = mapping.Service,
                         ServicePlaylistId = mapping.ServicePlaylistId,
-                        IsCurrentLink = current,
+                        ArtworkAccountKey = current ? account.Key : null,
                         ArtworkUrl = current ? mapping.ArtworkUrl : null,
                         LastSyncedAt = mapping.LastSyncedAt,
                         LastSyncStatus = mapping.LastSyncStatus

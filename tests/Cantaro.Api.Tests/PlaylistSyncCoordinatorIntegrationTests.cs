@@ -28,7 +28,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         }
 
         var imported = await ReadLink();
-        Assert.True(imported.IsCurrentLink);
+        Assert.Equal(PlatformPlaylistDto.AccountKey(accountId, service + "-owner"), imported.ArtworkAccountKey);
         Assert.Equal(service, imported.Service);
         Assert.Equal("remote", imported.ServicePlaylistId);
         Assert.Equal(provider.ArtworkUrl, imported.ArtworkUrl);
@@ -41,7 +41,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var account = await scenario.Db.ConnectedServiceAccounts.SingleAsync(a => a.Id == accountId);
         account.ExternalAccountId = "different-account";
         await scenario.SaveAsync();
-        Assert.False((await ReadLink()).IsCurrentLink);
+        Assert.Null((await ReadLink()).ArtworkAccountKey);
         Assert.Null((await ReadLink()).ArtworkUrl);
         scenario.Mapping(service).State = "unlinked";
         await scenario.SaveAsync();

@@ -63,7 +63,7 @@ export interface MusicLibraryRelatedRecording {
 export interface MusicLibraryPlaylistService {
   service: string;
   servicePlaylistId: string;
-  isCurrentLink?: boolean;
+  artworkAccountKey?: string | null;
   artworkUrl?: string | null;
   lastSyncedAt?: string;
   lastSyncStatus?: string;

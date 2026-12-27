@@ -8,6 +8,7 @@ export interface PlaylistCoverSources {
   providers: string[];
   custom?: string;
   songs: string[][];
+  platformArtwork?: string[];
 }
 
 function remoteImages(urls: (string | null | undefined)[]) {
@@ -15,21 +16,24 @@ function remoteImages(urls: (string | null | undefined)[]) {
 }
 
 export function indexPlatformCovers(platform: string, playlists: MusicLibraryPlaylist[], cover: ReturnType<typeof indexPlaylistCovers>) {
-  const links = new Map<string, MusicLibraryPlaylist>();
+  const links = new Map<string, { playlist: MusicLibraryPlaylist; account: string }>();
   for (const playlist of playlists) {
     for (const service of playlist.services) {
-      if (service.service === platform && service.isCurrentLink) links.set(service.servicePlaylistId, playlist);
+      if (service.service === platform && service.artworkAccountKey) {
+        links.set(service.servicePlaylistId, { playlist, account: service.artworkAccountKey });
+      }
     }
   }
 
-  return (playlist: Pick<PlatformPlaylist, 'id' | 'thumbnailUrl'>, tracks: { artworkUrl?: string }[] = []): PlaylistCoverSources => {
+  return (playlist: Pick<PlatformPlaylist, 'id' | 'thumbnailUrl' | 'artworkAccountKey'>, tracks?: { artworkUrl?: string }[]): PlaylistCoverSources => {
     const linked = links.get(playlist.id);
-    const local = linked && cover(linked);
+    const local = linked && linked.account === playlist.artworkAccountKey ? cover(linked.playlist) : undefined;
     return {
       id: local?.id ?? `${platform}:${playlist.id}`,
       providers: remoteImages([playlist.thumbnailUrl, ...(local?.providers ?? [])]),
       custom: local?.custom,
-      songs: local?.songs.length ? local.songs : tracks.map(track => remoteImages([track.artworkUrl])),
+      songs: local?.songs ?? [],
+      platformArtwork: tracks && remoteImages(tracks.map(track => track.artworkUrl)),
     };
   };
 }
@@ -92,6 +96,9 @@ export function selectCover(cover: PlaylistCoverSources, failed: ReadonlySet<str
     if (tiles.size === 4) break;
   }
   if (tiles.size) return [...tiles];
+  // Keep the library mosaic intact while any of its images still work.
+  const platformTiles = cover.platformArtwork?.filter(url => !failed.has(url)).slice(0, 4);
+  if (platformTiles?.length) return platformTiles;
   const generated = generatedCover(cover.id);
   return failed.has(generated) ? [] : [generated];
 }

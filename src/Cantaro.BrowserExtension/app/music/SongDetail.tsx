@@ -136,7 +136,7 @@ function PlatformLinks({ song }: { song: MusicLibrarySong }) {
     <SongSection title="Listen">
       <div className="flex flex-wrap gap-2">
         {song.platformLinks.map((link) => (
-          <a key={`${link.platform}-${link.url}`} href={link.url} target="_blank" rel="noreferrer" className="flex min-h-9 items-center gap-2 border border-border-strong bg-surface px-3 py-2 text-xs font-bold text-content hover:bg-surface-hover hover:text-personal-accent-strong">
+          <a key={`${link.platform}-${link.url}`} href={link.url} target="_blank" rel="noreferrer" className="min-h-9 border border-border-strong bg-surface px-3 py-2 text-xs font-bold text-content hover:bg-surface-hover hover:text-personal-accent-strong">
             {link.label}
           </a>
         ))}
