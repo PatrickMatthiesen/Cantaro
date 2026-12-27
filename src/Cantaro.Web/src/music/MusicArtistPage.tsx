@@ -1,43 +1,39 @@
 import { Link, Navigate } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
-import { MusicUiIcon, musicLibraryApi, type MusicLibraryArtist } from '@cantaro/client-shared/music';
+import { MusicPlatformIcon, MusicUiIcon, musicLibraryApi, type MusicLibraryArtist } from '@cantaro/client-shared/music';
 import { ActionButton, actionClassName } from '@cantaro/client-shared/ui';
 import { creditRoles } from './artistFilter';
 import { MusicArtwork } from './MusicArtwork';
 import { MusicTrackTable } from './MusicCollectionDetailPage';
 import { MusicPageShell } from './MusicPageShell';
-import { mapSongToTrack, platformName } from './musicPresentation';
+import { isPlatformId, mapSongToTrack, platformName } from './musicPresentation';
 import { useLibraryPlayback } from './playback/useLibraryPlayback';
 
 function ArtistHeader({ artist }: { artist: MusicLibraryArtist }) {
   const inLibrary = artist.songs.some((song) => song.playlists.length);
+  const profiles = artist.providers.flatMap(({ provider, profileUrl }) => profileUrl ? [{ provider, profileUrl }] : []);
   return (
     <header className="flex flex-wrap items-center gap-6 border-b border-border-subtle py-8 sm:gap-9">
       <MusicArtwork src={artist.artworkUrl ?? undefined} className="size-32 rounded-full sm:size-48" />
       <div className="min-w-0 flex-1 basis-64">
         <h1 className="text-3xl font-black tracking-tight wrap-anywhere text-content sm:text-5xl">{artist.name}</h1>
-        <dl className="mt-5 grid gap-2 text-sm text-content-muted">
-          <div className="flex flex-wrap gap-x-3">
-            <dt>Cantaro ID</dt>
-            <dd className="font-mono break-all">{artist.id}</dd>
+        {inLibrary || profiles.length > 0 ? (
+          <div className="mt-6 flex flex-wrap gap-3">
+            {inLibrary ? (
+              <Link to="/music/songs" search={{ artistId: artist.id }} className={actionClassName({ tone: 'personal' })}>
+                View in Songs
+              </Link>
+            ) : null}
+            {profiles.map(({ provider, profileUrl }) => (
+              <a key={provider} href={profileUrl} target="_blank" rel="noreferrer" className={actionClassName()}>
+                {provider === 'musicbrainz' || isPlatformId(provider) ? (
+                  <MusicPlatformIcon platformId={provider} className="size-5 shrink-0" />
+                ) : null}
+                {provider === 'musicbrainz' ? 'MusicBrainz' : platformName(provider)}
+                <MusicUiIcon name="externalLink" className="size-4 shrink-0 text-content-muted" />
+              </a>
+            ))}
           </div>
-          {artist.providers.map(({ provider, externalId, profileUrl }) => (
-            <div key={provider} className="flex flex-wrap gap-x-3">
-              <dt>{provider === 'musicbrainz' ? 'MusicBrainz' : platformName(provider)} ID</dt>
-              <dd className="min-w-0 font-mono break-all">
-                {profileUrl ? (
-                  <a href={profileUrl} target="_blank" rel="noreferrer" className="text-personal-accent-strong hover:underline">
-                    {externalId}<MusicUiIcon name="externalLink" className="ml-1 inline size-4" />
-                  </a>
-                ) : externalId}
-              </dd>
-            </div>
-          ))}
-        </dl>
-        {inLibrary ? (
-          <Link to="/music/songs" search={{ artistId: artist.id }} className={actionClassName({ tone: 'secondary', className: 'mt-6' })}>
-            View in Songs
-          </Link>
         ) : null}
       </div>
     </header>

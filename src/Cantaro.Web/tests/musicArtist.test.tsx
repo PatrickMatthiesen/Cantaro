@@ -44,12 +44,25 @@ test('artist detail, song rows and credits preserve order, spelling and separate
   expect(html).not.toContain('target="_blank"');
 });
 
-test('verified artist metadata renders the provider identity and artwork', () => {
-  const html = renderArtist({ ...artist, artworkUrl: 'https://images.example/artist',
-    providers: [{ provider: 'spotify', externalId: 'abc', profileUrl: 'https://open.spotify.com/artist/abc' }] });
+test('artist header shows artwork and branded profile links without displaying raw IDs', () => {
+  const providers = [
+    { provider: 'spotify', externalId: 'abc', profileUrl: 'https://open.spotify.com/artist/abc' },
+    { provider: 'musicbrainz', externalId: 'mbid', profileUrl: 'https://musicbrainz.org/artist/mbid' },
+    { provider: 'youtube', externalId: 'channel', profileUrl: 'https://www.youtube.com/channel/channel' },
+    { provider: 'tidal', externalId: 'unlinked', profileUrl: null },
+  ];
+  const html = renderArtist({ ...artist, artworkUrl: 'https://images.example/artist', providers });
   expect(html).toContain('src="https://images.example/artist"');
-  expect(html).toContain('href="https://open.spotify.com/artist/abc"');
-  expect(html).toContain('Spotify ID');
+  const header = html.split('</header>')[0];
+  const profiles = header.match(/<a [^>]*target="_blank"[^>]*>.*?<\/a>/g) ?? [];
+  expect(profiles).toHaveLength(3);
+  for (const [index, name] of ['Spotify', 'MusicBrainz', 'YouTube'].entries()) {
+    expect(profiles[index]).toContain(`href="${providers[index].profileUrl}"`);
+    expect(profiles[index]).toContain(`</svg>${name}<svg`);
+    expect(profiles[index]).toContain('rel="noreferrer"');
+  }
+  const text = header.replace(/<[^>]+>/g, ' ');
+  expect(text).not.toMatch(/\b(ID|guest|abc|mbid|channel|unlinked|Tidal)\b/);
 });
 
 test('artist route replaces a merged ID with its canonical destination', () => {
