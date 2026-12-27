@@ -99,6 +99,7 @@ export function MusicHomeDashboard({ library, artistId }: { library: MusicLibrar
   const options = useMemo(() => artistOptions(library.songs), [library.songs]);
   const tracks = useMemo(() => songsByArtist(library.songs, artistId).map(mapSongToTrack), [library.songs, artistId]);
   const { hasQueue, queueProps, trackActions } = useLibraryPlayback(library.songs);
+  const table = <MusicTrackTable tracks={tracks} emptyTrackLabel="No songs found" {...trackActions} />;
 
   return (
     <MusicPageShell library={library}>
@@ -142,16 +143,9 @@ export function MusicHomeDashboard({ library, artistId }: { library: MusicLibrar
               </SelectField>
             ) : null}
           </div>
-          {tracks.length > 0 ? (
-            <MusicTrackTable
-              key={artistId}
-              tracks={tracks}
-              emptyTrackLabel="No songs found"
-              {...trackActions}
-            />
-          ) : artistId ? (
-            <ArtistLookup key={artistId} artistId={artistId} filter />
-          ) : (
+          {artistId ? (
+            <ArtistLookup key={artistId} artistId={artistId} filteredTracks={tracks}>{table}</ArtistLookup>
+          ) : tracks.length ? table : (
             <MusicEmptyPanel title="No songs yet" detail={`Connect a platform or import a playlist to begin building Cantaro's canonical music archive.`} />
           )}
         </section>

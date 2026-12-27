@@ -81,10 +81,10 @@ test('artist route replaces a merged ID with its canonical destination', () => {
 });
 
 test('a saved filter follows a merge while unknown IDs stay filtered', () => {
-  const result = ArtistResult({ artistId: 'old', artist, filter: true });
+  const result = ArtistResult({ artistId: 'old', artist, filteredTracks: [song] });
   expect(result.type).toBe(Navigate);
   expect(result.props).toMatchObject({ to: '/music/songs', search: { artistId: 'guest' }, replace: true });
-  expect(renderToStaticMarkup(<ArtistResult artistId="unknown" artist={null} filter />)).toContain('No songs');
+  expect(renderToStaticMarkup(<ArtistResult artistId="unknown" artist={null} filteredTracks={[]} />)).toContain('No songs');
 });
 
 test('artist route handles an unknown identity without treating server errors as a missing artist', async () => {
@@ -105,11 +105,11 @@ test('artist route handles an unknown identity without treating server errors as
 });
 
 test('filter uses all artist IDs, distinguishes namesakes and never guesses from display text', () => {
-  const namesake = { ...song, id: 'track:other', artistCredits: [{ ...song.artistCredits[0], artistId: 'someone' }] };
+  const namesake = { ...song, id: 'track:other', title: 'Solo', artistCredits: [{ ...song.artistCredits[0], artistId: 'someone' }] };
   const songs = [song, namesake, { ...song, artist: 'Guest', artistCredits: [] }];
   expect(songsByArtist(songs, 'guest')).toEqual([song]);
   expect(songsByArtist(songs, 'lead')).toEqual([song]);
   expect(songsByArtist(songs, 'unknown')).toEqual([]);
   expect(songsByArtist(songs)).toEqual(songs);
-  expect(artistOptions(songs).map((option) => option.label)).toEqual(['Guest · guest', 'Guest · someone', 'Lead']);
+  expect(artistOptions(songs).map((option) => option.label)).toEqual(['Guest · Duet', 'Guest · Solo', 'Lead']);
 });

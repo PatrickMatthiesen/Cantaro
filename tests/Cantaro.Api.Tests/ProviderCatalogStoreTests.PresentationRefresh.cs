@@ -58,7 +58,7 @@ public sealed class ProviderCatalogStorePresentationRefreshTests
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         await db.Database.EnsureCreatedAsync();
         var store = new ProviderCatalogStore(services.GetRequiredService<IServiceScopeFactory>(), clock);
-        ProviderCatalogFacts Facts(string artwork, int duration = 180, string artistId = "artist-id") => new()
+        ProviderCatalogFacts Facts(string artwork, int duration = 180, string artistId = "artist-id", bool includeImage = true) => new()
         {
             Title = "Song", Artist = "Artist", DurationSeconds = duration, Albums = ["Album"],
             Isrc = "USABC1234567", ThumbnailUrl = $"https://example.com/{artwork}",
@@ -66,7 +66,7 @@ public sealed class ProviderCatalogStorePresentationRefreshTests
             ArtistCredits = [new ArtistCreditMetadata
             {
                 Name = "Artist", Provider = "spotify", ExternalId = artistId,
-                ProfileUrl = $"https://example.com/artist/{artwork}", ArtworkUrl = $"https://example.com/image/{artwork}"
+                ProfileUrl = $"https://example.com/artist/{artwork}", ArtworkUrl = includeImage ? $"https://example.com/image/{artwork}" : null
             }],
             ProviderDate = clock.GetUtcNow().AddYears(-3)
         };
@@ -109,6 +109,12 @@ public sealed class ProviderCatalogStorePresentationRefreshTests
             ProviderCatalogPolicy.ReadFacts(refreshed, clock.GetUtcNow())?.ThumbnailUrl);
         Assert.Equal(TimeSpan.FromDays(1), refreshed.RevalidateAfter - refreshed.VerifiedAt);
 
+        clock.SetUtcNow(refreshed.RevalidateAfter!.Value);
+        var simplified = await VerifyAsync(Facts("new", includeImage: false));
+        Assert.Equal(refreshed.Revision, simplified.Revision);
+        Assert.Equal(refreshed.FactsJson, simplified.FactsJson);
+        Assert.Equal(TimeSpan.FromDays(7), simplified.RevalidateAfter - simplified.VerifiedAt);
+
         // Change identity after the refresh has read and compared the old payload.
         // The write must compare again and must not miss either identity change.
         beforeComparison.Run = async () => { await VerifyAsync(Facts("racing", duration: 181)); };
@@ -119,8 +125,9 @@ public sealed class ProviderCatalogStorePresentationRefreshTests
         Assert.False(ProviderCatalogPolicy.IsVerified(raced, clock.GetUtcNow()));
         Assert.True(ProviderRecordingAssociations.ConflictsWithCatalogRevision(receiptSource, raced));
 
-        var changedCredit = await VerifyAsync(Facts("later", artistId: "different-artist"));
+        var changedCredit = await VerifyAsync(Facts("later", artistId: "different-artist", includeImage: false));
         Assert.Equal(raced.Revision + 1, changedCredit.Revision);
+        Assert.Null(Assert.Single(ProviderCatalogPolicy.ReadFacts(changedCredit, clock.GetUtcNow())!.ArtistCredits).ArtworkUrl);
         Assert.Equal(associationRevision, changedCredit.AssociationRevision);
 
         await db.ProviderCatalogItems.ExecuteUpdateAsync(update => update
@@ -135,8 +142,9 @@ public sealed class ProviderCatalogStorePresentationRefreshTests
         var withdrawn = await store.FindAsync("spotify", externalId, default);
         Assert.Equal(CatalogVisibility.Withdrawn, withdrawn!.VisibilityState);
         Assert.Equal(changedProvenance.Revision + 1, withdrawn.Revision);
-        var restored = await VerifyAsync(Facts("exact"));
+        var restored = await VerifyAsync(Facts("later", artistId: "different-artist", includeImage: false));
         Assert.Equal(withdrawn.Revision + 1, restored.Revision);
+        Assert.Null(Assert.Single(ProviderCatalogPolicy.ReadFacts(restored, clock.GetUtcNow())!.ArtistCredits).ArtworkUrl);
         Assert.False(ProviderCatalogPolicy.IsVerified(restored, clock.GetUtcNow()));
     }
 

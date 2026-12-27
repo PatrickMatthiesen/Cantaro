@@ -171,7 +171,7 @@ public partial class MusicLibraryQueryService
         foreach (var name in names)
         {
             var index = display.IndexOf(name, start, StringComparison.Ordinal);
-            var key = TrackTextNormalizer.Normalize(name);
+            var key = TrackMetadataParser.NormalizeArtistCredit(name);
             var credit = credits.Find(c => c.CreditedName == key);
             if (index < 0 || credit == null || ordered.Contains(credit)) return credits;
             ordered.Add(credit);

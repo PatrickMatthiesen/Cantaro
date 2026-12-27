@@ -73,7 +73,7 @@ public partial class MusicLibraryQueryServiceTests
         var owner = TestUserFactory.Create(717, "credits@example.com");
         var playlist = MakePlaylist(owner.Id, "My music", now);
         db.AddRange(owner, playlist);
-        const string artist = "Rival x Sabai, Jay Mason";
+        const string artist = "Rival x Sabai, Jay Mason, (G)I-DLE";
         var keys = TrackMetadataParser.Parse("Song", artist, false).ArtistCredits
             .Select(name => new ArtistCreditMetadata { Name = name }).ToArray();
         var song = new Track { Id = Guid.NewGuid() };
@@ -89,7 +89,7 @@ public partial class MusicLibraryQueryServiceTests
         var page = await new MusicLibraryQueryService(db).GetArtistAsync(jay, owner.Id, default);
         Assert.Equal("Jay Mason", page!.Name);
         var credits = Assert.Single(page.Songs).ArtistCredits;
-        Assert.Equal(["Rival", "Sabai", "Jay Mason"], credits.Select(c => c.CreditedName));
+        Assert.Equal(["Rival", "Sabai", "Jay Mason", "(G)I-DLE"], credits.Select(c => c.CreditedName));
         Assert.Equal(" x ", credits[0].JoinPhrase);
         Assert.Equal(jay.ToString(), credits[2].ArtistId);
     }

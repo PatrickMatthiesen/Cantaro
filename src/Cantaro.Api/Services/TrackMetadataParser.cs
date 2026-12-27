@@ -218,12 +218,14 @@ public static partial class TrackMetadataParser
             .Replace('（', '(')
             .Replace('）', ')');
 
+    internal static string NormalizeArtistCredit(string value) =>
+        TrackTextNormalizer.Normalize(Regex.Replace(value, @"\(([\p{L}\p{Nd}])\)(?=[\p{L}\p{Nd}])", "$1 "));
+
     internal static IReadOnlyList<string> NormalizeArtistCredits(IEnumerable<string?> credits)
     {
         return credits
             .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => Regex.Replace(value!, @"\(([\p{L}\p{Nd}])\)(?=[\p{L}\p{Nd}])", "$1 "))
-            .Select(TrackTextNormalizer.Normalize)
+            .Select(value => NormalizeArtistCredit(value!))
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(value => value, StringComparer.Ordinal)

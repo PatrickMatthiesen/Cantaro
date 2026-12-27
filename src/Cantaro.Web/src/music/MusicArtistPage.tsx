@@ -1,5 +1,5 @@
 import { Link, Navigate } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import { MusicPlatformIcon, MusicUiIcon, musicLibraryApi, type MusicLibraryArtist } from '@cantaro/client-shared/music';
 import { ActionButton, actionClassName } from '@cantaro/client-shared/ui';
 import { creditRoles } from './artistFilter';
@@ -58,11 +58,12 @@ function ArtistDetail({ artist }: { artist: MusicLibraryArtist }) {
 
 interface ArtistLookupProps {
   artistId: string;
-  filter?: boolean;
+  filteredTracks?: { id: string }[];
+  children?: ReactElement;
 }
 
 // A merge can invalidate the loaded library while the artist page is open.
-// Reload once when the server confirms the missing filter has owned songs.
+// Reload once when the artist's current library memberships differ from the cache.
 function RefreshArtistLibrary() {
   const { reload, isLoading } = useMusicLibraryContext();
   const [attempted, setAttempted] = useState(false);
@@ -78,10 +79,14 @@ function RefreshArtistLibrary() {
   );
 }
 
-export function ArtistResult({ artistId, artist, filter }: ArtistLookupProps & { artist: MusicLibraryArtist | null }) {
-  if (filter) {
+export function ArtistResult({ artistId, artist, filteredTracks, children }: ArtistLookupProps & { artist: MusicLibraryArtist | null }) {
+  if (filteredTracks) {
     if (artist && artist.id !== artistId) return <Navigate to="/music/songs" search={{ artistId: artist.id }} replace />;
-    if (artist?.songs.some((song) => song.playlists.length)) return <RefreshArtistLibrary />;
+    const owned = new Set(artist?.songs.filter((song) => song.playlists.length).map((song) => song.id));
+    if (owned.size !== filteredTracks.length || filteredTracks.some((track) => !owned.has(track.id))) {
+      return <RefreshArtistLibrary />;
+    }
+    if (owned.size && children) return children;
     return <p className="py-6 text-content-muted">No songs by this artist in your library.</p>;
   }
   if (!artist) return <h1 className="py-12 text-2xl font-bold text-content">Artist not found</h1>;
@@ -89,7 +94,7 @@ export function ArtistResult({ artistId, artist, filter }: ArtistLookupProps & {
   return <ArtistDetail artist={artist} />;
 }
 
-export function ArtistLookup({ artistId, filter }: ArtistLookupProps) {
+export function ArtistLookup({ artistId, filteredTracks, children }: ArtistLookupProps) {
   const [artist, setArtist] = useState<MusicLibraryArtist | null | 'error'>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -99,7 +104,7 @@ export function ArtistLookup({ artistId, filter }: ArtistLookupProps) {
       () => { if (!controller.signal.aborted) setArtist('error'); },
     );
     return () => controller.abort();
-  }, [artistId, attempt]);
+  }, [artistId, attempt, filteredTracks]);
 
   if (artist === undefined) {
     return <div role="status" aria-label="Loading artist" className="my-8 h-48 animate-pulse bg-surface-subtle" />;
@@ -112,7 +117,7 @@ export function ArtistLookup({ artistId, filter }: ArtistLookupProps) {
       </div>
     );
   }
-  return <ArtistResult artistId={artistId} artist={artist} filter={filter} />;
+  return <ArtistResult artistId={artistId} artist={artist} filteredTracks={filteredTracks}>{children}</ArtistResult>;
 }
 
 export function MusicArtistPage({ artistId }: { artistId: string }) {
