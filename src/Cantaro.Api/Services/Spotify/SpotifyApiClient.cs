@@ -321,7 +321,8 @@ public sealed class SpotifyApiClient
                         items[index] = items[index] with { Track = enriched[index] };
                 }
                 return new SpotifySyncReadSnapshot(playlistId, playlist.Name, playlist.SnapshotId,
-                    playlist.Owner?.Id, playlist.IsPublic, playlist.IsCollaborative, items, !incomplete && stable);
+                    playlist.Owner?.Id, playlist.IsPublic, playlist.IsCollaborative, items, !incomplete && stable,
+                    after.Images?.FirstOrDefault()?.Url);
             }
             offset += PageSize;
         }

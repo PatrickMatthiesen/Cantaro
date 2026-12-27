@@ -208,6 +208,7 @@ public sealed class PlaylistLinkLifecycleService(
             var retainReadProvenance = existing.ServicePlaylistId == servicePlaylistId
                 && existing.ConnectedServiceAccountId == account.Id
                 && existing.ExternalAccountId == account.ExternalAccountId;
+            link.ArtworkUrl = null;
             link.ServicePlaylistId = servicePlaylistId;
             link.State = "paused";
             link.InitialMode = initialMode;
@@ -572,6 +573,7 @@ public sealed class PlaylistLinkLifecycleService(
                 link.ServicePlaylistId, ct);
         }
 
+        link.ArtworkUrl = null;
         link.State = "unlinked";
         link.NextAttemptAt = null;
         link.InitialMode = null;
@@ -665,6 +667,7 @@ public sealed class PlaylistLinkLifecycleService(
                     "Reconnect the original linked account before deleting its playlist.", 409);
             await Provider(service).DeleteAsync(new(userId, account.Id, account.ExternalAccountId),
                 link.ServicePlaylistId, ct);
+            link.ArtworkUrl = null;
             link.State = "unlinked";
             link.NextAttemptAt = null;
             await db.SaveChangesAsync(ct);

@@ -2,6 +2,8 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import {
   MusicPlatformIcon,
   MusicUiIcon,
+  PlaylistCover,
+  type PlaylistCoverSources,
   platformCatalog,
   platformManager,
   syncApi,
@@ -13,16 +15,13 @@ import { GlassCard, StatusBadge } from '@cantaro/client-shared/ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MusicPageShell } from './MusicPageShell';
 import { writePlaylistSyncActivityFocus } from './playlistSyncProgress';
+import { usePlatformCovers } from './usePlatformCovers';
 import { useConnectedMusicPlatforms } from './useConnectedMusicPlatforms';
 
 const platformById = new Map(platformCatalog.map((platform) => [platform.id, platform]));
 
 function getSyncErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
-}
-
-function playlistArtwork(playlist: PlatformPlaylist): string | null {
-  return playlist.thumbnailUrl || null;
 }
 
 function toggleSetValue(previous: Set<string>, value: string): Set<string> {
@@ -197,28 +196,14 @@ function EmptyPlaylistsState() {
   );
 }
 
-function PlaylistArtworkThumbnail({ playlist, sourcePlatformId }: { playlist: PlatformPlaylist; sourcePlatformId: PlatformId }) {
-  const artwork = playlistArtwork(playlist);
-
-  if (artwork) {
-    return <img src={artwork} alt="" className="h-11 w-11 object-cover" />;
-  }
-
-  return (
-    <span className="flex h-11 w-11 items-center justify-center">
-      <MusicPlatformIcon platformId={sourcePlatformId} className="h-9 w-9 text-content" />
-    </span>
-  );
-}
-
 function PlaylistPickerRow({
   playlist,
-  sourcePlatformId,
+  cover,
   isSelected,
   onTogglePlaylist,
 }: {
   playlist: PlatformPlaylist;
-  sourcePlatformId: PlatformId;
+  cover: PlaylistCoverSources;
   isSelected: boolean;
   onTogglePlaylist: (playlistId: string) => void;
 }) {
@@ -233,7 +218,7 @@ function PlaylistPickerRow({
       <span className={`flex h-5 w-5 items-center justify-center border ${isSelected ? 'border-personal-accent bg-personal-accent text-personal-accent-content' : 'border-border-strong bg-surface text-transparent'}`}>
         <MusicUiIcon name="squareCheck" className="h-3.5 w-3.5" />
       </span>
-      <PlaylistArtworkThumbnail playlist={playlist} sourcePlatformId={sourcePlatformId} />
+      <PlaylistCover cover={cover} className="size-11" />
       <span className="min-w-0">
         <span className="block truncate text-sm font-black text-content">{playlist.title}</span>
         <span className="block text-xs font-semibold text-content-muted">{playlist.itemCount.toLocaleString()} songs</span>
@@ -257,6 +242,7 @@ function PlaylistPicker({
   onTogglePlaylist: (playlistId: string) => void;
   onSelectAll: () => void;
 }) {
+  const cover = usePlatformCovers(sourcePlatformId);
   return (
     <GlassCard className="p-4">
       <PlaylistPickerHeader
@@ -277,7 +263,7 @@ function PlaylistPicker({
             <PlaylistPickerRow
               key={playlist.id}
               playlist={playlist}
-              sourcePlatformId={sourcePlatformId}
+              cover={cover(playlist)}
               isSelected={isSelected}
               onTogglePlaylist={onTogglePlaylist}
             />

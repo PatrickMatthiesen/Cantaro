@@ -1,4 +1,4 @@
-import type { MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
+import { usePlaylistCovers, type MusicLibraryResponse, type MusicLibrarySong } from '@cantaro/client-shared/music';
 import { useState } from 'react';
 import { addSongToPlaylist, removePlaylistEntry } from './musicService';
 
@@ -9,7 +9,9 @@ export function usePlaylistController(
   song: MusicLibrarySong,
   playlists: MusicLibraryResponse['playlists'],
   refreshLibrary: () => Promise<void>,
+  librarySongs: MusicLibrarySong[],
 ) {
+  const cover = usePlaylistCovers(librarySongs);
   const memberships = song.playlists;
   const [busy, setBusy] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
@@ -54,6 +56,8 @@ export function usePlaylistController(
   };
 
   return {
+    cover,
+    playlists,
     memberships,
     busy,
     showPicker,

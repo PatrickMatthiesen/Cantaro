@@ -36,7 +36,16 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
             .Select(entry => entry.TrackId!.Value).Distinct().ToArray();
         var anchors = await OwnedCandidateAnchorInput.LoadAsync(_dbContext, userId, trackIds, cancellationToken);
         var detached = await OwnedDetachedTrackInput.LoadAsync(_dbContext, userId, trackIds, now, cancellationToken);
-        var playlistDtos = playlists.Select(MapPlaylist).ToList();
+        var versions = await _dbContext.PlaylistArtworks.Where(item => item.UserId == userId)
+            .Select(item => new { item.PlaylistId, item.Version })
+            .ToDictionaryAsync(item => item.PlaylistId, item => (Guid?)item.Version, cancellationToken);
+        var accounts = await _dbContext.ConnectedServiceAccounts
+            .Where(item => item.UserId == userId && item.ConnectionState != "disconnected")
+            .Select(item => new { item.Id, item.ExternalAccountId })
+            .ToDictionaryAsync(item => item.Id, item => (item.ExternalAccountId,
+                PlatformPlaylistDto.AccountKey(item.Id, item.ExternalAccountId)), cancellationToken);
+        var playlistDtos = playlists.Select(playlist =>
+            MapPlaylist(playlist, versions.GetValueOrDefault(playlist.Id), accounts)).ToList();
         var songDtos = playlists
             .SelectMany(playlist => playlist.Entries
                 .Where(IsMusicEntry)
@@ -59,24 +68,34 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         };
     }
 
-    private static MusicLibraryPlaylistDto MapPlaylist(Playlist playlist)
+    private static MusicLibraryPlaylistDto MapPlaylist(Playlist playlist, Guid? version,
+        IReadOnlyDictionary<int, (string ExternalId, string Key)> accounts)
     {
         return new MusicLibraryPlaylistDto
         {
             Id = playlist.Id.ToString(),
             Name = playlist.Name,
             Description = playlist.Description,
+            CustomArtworkVersion = version,
             EntryCount = playlist.Entries.Count(IsMusicEntry),
             AllowDuplicateTracks = playlist.AllowDuplicateTracks,
             Services = playlist.ServiceMappings
                 .Where(mapping => mapping.State != "unlinked" && !mapping.ServicePlaylistId.StartsWith("pending:", StringComparison.Ordinal))
                 .OrderBy(mapping => mapping.Service)
-                .Select(mapping => new MusicLibraryPlaylistServiceDto
+                .Select(mapping =>
                 {
-                    Service = mapping.Service,
-                    ServicePlaylistId = mapping.ServicePlaylistId,
-                    LastSyncedAt = mapping.LastSyncedAt,
-                    LastSyncStatus = mapping.LastSyncStatus
+                    var account = accounts.GetValueOrDefault(mapping.ConnectedServiceAccountId);
+                    var current = mapping.State == "active" && mapping.UserId == playlist.UserId
+                        && account.Key != null && account.ExternalId == mapping.ExternalAccountId;
+                    return new MusicLibraryPlaylistServiceDto
+                    {
+                        Service = mapping.Service,
+                        ServicePlaylistId = mapping.ServicePlaylistId,
+                        ArtworkAccountKey = current ? account.Key : null,
+                        ArtworkUrl = current ? mapping.ArtworkUrl : null,
+                        LastSyncedAt = mapping.LastSyncedAt,
+                        LastSyncStatus = mapping.LastSyncStatus
+                    };
                 })
                 .ToList()
         };

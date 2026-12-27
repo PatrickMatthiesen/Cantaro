@@ -132,6 +132,7 @@ public sealed class SpotifyPlaylistSyncProvider(
             }
             return new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.SnapshotId, raw.IsComplete)
             {
+                ArtworkUrl = raw.ArtworkUrl,
                 SpotifyCatalogContinuationLinks = continuations
             };
         }, cancellationToken, () => validateProvenance!());

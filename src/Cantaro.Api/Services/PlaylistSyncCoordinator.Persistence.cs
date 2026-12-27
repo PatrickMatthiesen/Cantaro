@@ -381,6 +381,7 @@ public sealed partial class PlaylistSyncCoordinator
         // A bare 404 may mean lost access. Retain the identity and ask the user; never cascade deletion.
         if (exception is PlatformApiException { StatusCode: 404 })
         {
+            link.ArtworkUrl = null;
             link.State = "missing";
             link.LastError = "The linked playlist is missing or inaccessible. Check the platform before removing this link.";
             link.NextAttemptAt = null;

@@ -81,6 +81,7 @@ public sealed class MusicLibraryPlaylistDto
     public required string Id { get; set; }
     public required string Name { get; set; }
     public string? Description { get; set; }
+    public Guid? CustomArtworkVersion { get; set; }
     public int EntryCount { get; set; }
     public bool AllowDuplicateTracks { get; set; }
     public required List<MusicLibraryPlaylistServiceDto> Services { get; set; }
@@ -89,6 +90,8 @@ public sealed class MusicLibraryPlaylistDto
 public sealed class MusicLibraryPlaylistServiceDto
 {
     public required string Service { get; set; }
+    public string? ArtworkAccountKey { get; set; }
+    public string? ArtworkUrl { get; set; }
     public required string ServicePlaylistId { get; set; }
     public DateTimeOffset? LastSyncedAt { get; set; }
     public string? LastSyncStatus { get; set; }

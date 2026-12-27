@@ -164,6 +164,9 @@ export function createCantaroApiClient(
       token = await authService.getAccessToken(settings.baseUrl, true);
       if (token) response = await send(token);
     }
+    if (response.ok && new Headers(init.headers).get('Accept') === 'image/*') {
+      return await response.blob() as T;
+    }
     const payload = await responsePayload(response);
     if (!response.ok) {
       throw new ApiError(

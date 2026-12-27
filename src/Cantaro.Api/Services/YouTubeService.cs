@@ -253,7 +253,8 @@ public class YouTubeService : IYouTubePlaylistClient
         string? ThumbnailUrl, int? DurationSeconds, int Position, bool IsAvailable,
         string? Description = null, Guid? ProviderCatalogItemId = null);
     internal sealed record SyncReadSnapshot(string Id, string Name, string? Revision,
-        IReadOnlyList<SyncReadItem> Items, bool IsComplete, int UnavailableItemCount, PlaylistReadAccount Account);
+        IReadOnlyList<SyncReadItem> Items, bool IsComplete, int UnavailableItemCount, PlaylistReadAccount Account,
+        string? ArtworkUrl = null);
 
     internal async Task ValidateSyncAccountAsync(
         PlatformAccountContext accountContext, CancellationToken cancellationToken)
@@ -360,7 +361,8 @@ public class YouTubeService : IYouTubePlaylistClient
             || after.ContentDetails?.ItemCount != before.ContentDetails?.ItemCount)
             complete = false;
         return new SyncReadSnapshot(playlistId, before.Snippet.Title, before.ETag, items, complete,
-            unavailableItemCount, readAccount);
+            unavailableItemCount, readAccount, before.Snippet.Thumbnails?.High?.Url
+                ?? before.Snippet.Thumbnails?.Medium?.Url ?? before.Snippet.Thumbnails?.Default__?.Url);
     }
 
     internal static bool IsPlaylistItemUnavailable(

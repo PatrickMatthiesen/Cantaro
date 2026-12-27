@@ -97,6 +97,7 @@ public sealed partial class PlaylistSyncCoordinator(
         {
             await SaveItemsAsync(playlist, target, ct, confirmedEntries);
             link.PendingWriteJson = null;
+            link.ArtworkUrl = remote.ArtworkUrl;
             link.BaselineName = remote.Name;
             link.InitialMode = null;
             link.NextAttemptAt = clock.GetUtcNow();
@@ -363,6 +364,7 @@ public sealed partial class PlaylistSyncCoordinator(
                 "Restore two-way YouTube sync and disable duplicates to resume playlist recovery.", 409);
         var snapshot = await Provider(link.Service).ReadAsync(account, link.ServicePlaylistId, ct);
         RequireComplete(snapshot, allowDeferredSpotify: link.Service == "spotify" && snapshot.Id == link.ServicePlaylistId);
+        link.ArtworkUrl = snapshot.ArtworkUrl;
         var incoming = await ReadKnownTracksAsync(snapshot, link.Service, ct);
         if (link.Service == "youtube" && baseline?.ProtectedYouTubeObservations is { Count: > 0 } guarded)
             await ResumeProtectedMatchesAsync(playlist, link, snapshot, guarded, ct);

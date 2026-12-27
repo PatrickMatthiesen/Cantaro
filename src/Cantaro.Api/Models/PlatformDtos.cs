@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace Cantaro.Api.Models;
 
 public class ConnectedAccountDto
@@ -13,6 +16,11 @@ public class ConnectedAccountDto
 
 public class PlatformPlaylistDto
 {
+    // Compare separately cached responses without including the provider account ID in every playlist.
+    internal static string AccountKey(int accountId, string externalId) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{accountId}:{externalId}")));
+
+    public string? ArtworkAccountKey { get; set; }
     public required string Id { get; set; }
     public required string Title { get; set; }
     public string? Description { get; set; }

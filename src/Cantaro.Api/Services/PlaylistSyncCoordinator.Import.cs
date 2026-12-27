@@ -54,6 +54,7 @@ public sealed partial class PlaylistSyncCoordinator
             Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = account.UserId,
             ConnectedServiceAccountId = connected.Id, ExternalAccountId = connected.ExternalAccountId,
             Service = service, ServicePlaylistId = remoteId, SyncMode = "bidirectional", State = "active",
+            ArtworkUrl = snapshot.ArtworkUrl,
             BaselineName = snapshot.Name,
             LastSyncedAt = now, LastSyncStatus = "success"
         };

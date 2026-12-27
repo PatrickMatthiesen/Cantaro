@@ -210,3 +210,37 @@ it('displays lyrics for an observation-backed library song', async () => {
   expect(container.textContent).toContain('The first verse');
   expect(container.querySelector('[aria-label="Add to another playlist"]')).toBeNull();
 });
+
+it('uses authenticated custom artwork after a provider failure and releases the blob on fallback', async () => {
+  const provider = 'https://example.test/provider';
+  const thumbnail = 'https://example.test/album';
+  const current = { ...song, playlists: [favorites], thumbnailUrl: thumbnail };
+  const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:private');
+  const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  const request = vi.spyOn(cantaroApiClient, 'request').mockImplementation(async path => {
+    if (path === '/api/music/library') return {
+      ...library, songs: [current], playlists: [{
+        ...library.playlists[0], customArtworkVersion: 'version',
+        services: [{ service: 'spotify', servicePlaylistId: 'remote', artworkUrl: provider }],
+      }, library.playlists[1]],
+    };
+    if (path === '/api/music/library/songs/track-id') return current;
+    if (path === '/api/music/tracks/track-id/lyrics') return lyrics;
+    if (path === '/api/music/library/playlists/favorites/artwork/version') return new Blob(['image']);
+    throw new Error('Unexpected request');
+  });
+  await renderMusic();
+  await clickButton('Test song');
+  const findImage = (src: string) => container.querySelector('img[src="' + src + '"]');
+  expect(create).not.toHaveBeenCalled();
+  expect(findImage(provider)).not.toBeNull();
+  await act(async () => findImage(provider)?.dispatchEvent(new window.Event('error')));
+  expect(request).toHaveBeenCalledWith('/api/music/library/playlists/favorites/artwork/version',
+    expect.objectContaining({ headers: { Accept: 'image/*' } }));
+  expect(findImage('blob:private')).not.toBeNull();
+  await act(async () => findImage('blob:private')?.dispatchEvent(new window.Event('error')));
+  expect(revoke).toHaveBeenCalledWith('blob:private');
+  expect(findImage(thumbnail)).not.toBeNull();
+  await clickButton('Add to another playlist');
+  expect(container.querySelector('button img[src^="data:image/svg+xml"]')).not.toBeNull();
+});

@@ -1,6 +1,10 @@
 import type { LyricsResult, MusicLibraryResponse, MusicLibrarySong } from '@cantaro/client-shared/music';
 import { cantaroApiClient } from '../../platform/api/cantaroApiClient';
 
+export function loadPlaylistArtwork(path: string, signal: AbortSignal): Promise<Blob> {
+  return cantaroApiClient.request(path, { headers: { Accept: 'image/*' }, signal });
+}
+
 export async function loadMusicLibrary(): Promise<MusicLibraryResponse> {
   return cantaroApiClient.request('/api/music/library');
 }

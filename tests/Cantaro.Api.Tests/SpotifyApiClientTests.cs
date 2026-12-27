@@ -16,7 +16,7 @@ public sealed class SpotifyApiClientTests
     [Fact]
     public async Task SyncReadSnapshot_PreservesUnavailablePositionsAndMarksIncomplete()
     {
-        const string details = """{"id":"playlist1","name":"Road songs","snapshot_id":"rev1","owner":{"id":"owner1"}}""";
+        const string details = """{"id":"playlist1","name":"Road songs","snapshot_id":"rev1","images":[{"url":"https://images.example/cover"}],"owner":{"id":"owner1"}}""";
         var handler = new StubHandler(
         [
             Json(HttpStatusCode.OK, details),
@@ -36,6 +36,7 @@ public sealed class SpotifyApiClientTests
 
         Assert.False(result.IsComplete);
         Assert.Equal("rev1", result.SnapshotId);
+        Assert.Equal("https://images.example/cover", result.ArtworkUrl);
         Assert.Equal([0, 1, 2], result.Items.Select(item => item.Position));
         Assert.Equal("track1", result.Items[0].Track?.Id);
         Assert.Null(result.Items[1].Track);

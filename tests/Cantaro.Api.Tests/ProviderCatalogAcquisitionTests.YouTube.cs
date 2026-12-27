@@ -33,7 +33,8 @@ public sealed partial class ProviderCatalogAcquisitionTests
             PlaylistAddedAt = DateTimeOffset.UtcNow.AddDays(-2).ToString("O")
         };
 
-        await fixture.YouTubeService(db, handler).GetSyncReadSnapshotAsync(account, "playlist", default);
+        var snapshot = await fixture.YouTubeService(db, handler).GetSyncReadSnapshotAsync(account, "playlist", default);
+        Assert.Equal("https://images.example/private-playlist", snapshot.ArtworkUrl);
 
         var item = await fixture.Store.FindAsync("youtube", "video", default);
         Assert.NotNull(item);
@@ -398,7 +399,8 @@ public sealed partial class ProviderCatalogAcquisitionTests
             var path = request.RequestUri!.AbsolutePath;
             object response;
             if (path.EndsWith("/playlists", StringComparison.Ordinal))
-                response = new { items = new[] { new { id = "playlist", etag = "revision", snippet = new { title = "Playlist" },
+                response = new { items = new[] { new { id = "playlist", etag = "revision", snippet = new { title = "Playlist",
+                    thumbnails = new { medium = new { url = "https://images.example/private-playlist" } } },
                     contentDetails = new { itemCount = 1 } } } };
             else if (path.EndsWith("/playlistItems", StringComparison.Ordinal))
                 response = new { items = new[] { new { id = "playlist-item", snippet = new { title = Title, position = 0,

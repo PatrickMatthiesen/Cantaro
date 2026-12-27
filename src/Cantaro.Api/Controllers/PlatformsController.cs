@@ -269,9 +269,18 @@ public class PlatformsController : ControllerBase
                 return BadRequest(new { error = $"Connect {platformId} before loading playlists." });
             }
 
-            var playlists = await platform.GetPlaylistsAsync(
-                new PlatformAccountContext(userId, account.Id),
-                cancellationToken);
+            var context = new PlatformAccountContext(userId, account.Id, account.ExternalAccountId);
+            var playlists = await platform.GetPlaylistsAsync(context, cancellationToken);
+            // A reconnect can replace the provider identity in the same row during the read.
+            var current = await platform.GetConnectedAccountAsync(userId, cancellationToken);
+            if (current?.ConnectionState != "connected" || current.Id != context.ConnectedServiceAccountId
+                || current.ExternalAccountId != context.ExpectedExternalAccountId)
+            {
+                return Conflict(new { error = "The connected account changed. Reload the playlists." });
+            }
+
+            var key = PlatformPlaylistDto.AccountKey(account.Id, account.ExternalAccountId);
+            foreach (var playlist in playlists) playlist.ArtworkAccountKey = key;
             return Ok(playlists);
         }
         catch (PlatformApiException ex)

@@ -1,11 +1,12 @@
-import { MusicPlatformIcon, MusicUiIcon, type MusicLibraryResponse } from '@cantaro/client-shared/music';
+import { PlaylistCover, usePlaylistCovers, MusicPlatformIcon, MusicUiIcon, type MusicLibraryResponse } from '@cantaro/client-shared/music';
 import { actionClassName } from '@cantaro/client-shared/ui';
 import { Link } from '@tanstack/react-router';
 import { MusicEmptyPanel } from './MusicEmptyPanel';
 import { MusicPageShell } from './MusicPageShell';
-import { formatTimestamp, isPlatformId, platformName, playlistArtwork, playlistLastSyncedAt } from './musicPresentation';
+import { formatTimestamp, isPlatformId, platformName, playlistLastSyncedAt } from './musicPresentation';
 
 export function MusicPlaylistsDirectory({ library }: { library: MusicLibraryResponse }) {
+  const cover = usePlaylistCovers(library.songs);
   const syncedPlaylistCount = library.playlists.filter((playlist) => playlist.services.length > 0).length;
   const connectedPlatformCount = new Set(library.playlists.flatMap((playlist) => playlist.services.map((service) => service.service))).size;
 
@@ -32,7 +33,7 @@ export function MusicPlaylistsDirectory({ library }: { library: MusicLibraryResp
 
         {library.playlists.length > 0 ? (
           <ul className="grid grid-cols-2 gap-x-4 gap-y-7 py-7 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5">
-            {library.playlists.map((playlist, index) => {
+            {library.playlists.map((playlist) => {
               const lastSyncedAt = playlistLastSyncedAt(playlist) ?? undefined;
               return (
                 <li key={playlist.id} className="min-w-0">
@@ -42,7 +43,7 @@ export function MusicPlaylistsDirectory({ library }: { library: MusicLibraryResp
                     className="group block focus-visible:outline-2 focus-visible:outline-focus"
                   >
                     <span className="relative block aspect-square overflow-hidden bg-surface-subtle">
-                      <img src={playlistArtwork(playlist, index)} alt="" className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.025] motion-reduce:transition-none" />
+                      <PlaylistCover cover={cover(playlist)} className="size-full transition-transform duration-200 group-hover:scale-[1.025] motion-reduce:transition-none" />
                       <span className="absolute inset-x-0 bottom-0 bg-linear-to-t from-black/90 via-black/62 to-transparent px-3 pt-10 pb-3 text-white">
                         <strong className="block truncate text-base font-bold">{playlist.name}</strong>
                         <span className="mt-1 block text-xs text-white/78">{playlist.entryCount.toLocaleString()} songs</span>

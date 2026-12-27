@@ -20,7 +20,7 @@ public sealed class ProfileController(
     IAvatarStore avatarStore,
     ILogger<ProfileController> logger) : ControllerBase
 {
-    private const long MaxAvatarBytes = 1024 * 1024;
+    private const long MaxAvatarBytes = UploadedImage.MaxBytes;
     private const string AvatarContentType = "image/webp";
     private const string JpegContentType = "image/jpeg";
     private const string PngContentType = "image/png";
@@ -105,7 +105,7 @@ public sealed class ProfileController(
 
         await using var content = new MemoryStream((int)avatar.Length);
         await avatar.CopyToAsync(content, cancellationToken);
-        var contentType = ResolveAvatarContentType(content.GetBuffer().AsSpan(0, (int)content.Length));
+        var contentType = UploadedImage.ContentType(content.GetBuffer().AsSpan(0, (int)content.Length));
         if (contentType is null || !string.Equals(avatar.ContentType, contentType, StringComparison.OrdinalIgnoreCase))
         {
             return BadRequest(new { error = "Avatar must be a valid WebP, JPEG, or PNG image." });
@@ -168,7 +168,7 @@ public sealed class ProfileController(
             return StatusCode(StatusCodes.Status304NotModified);
         }
 
-        return File(avatar.Content, ResolveAvatarContentType(avatar.Content) ?? AvatarContentType);
+        return File(avatar.Content, UploadedImage.ContentType(avatar.Content) ?? AvatarContentType);
     }
 
     [HttpDelete("avatar")]
@@ -386,36 +386,6 @@ public sealed class ProfileController(
     {
         var localPart = email?.Split('@', 2)[0].Trim();
         return string.IsNullOrWhiteSpace(localPart) ? "Cantaro listener" : localPart;
-    }
-
-    private static string? ResolveAvatarContentType(ReadOnlySpan<byte> bytes)
-    {
-        if (bytes.Length >= 12
-            && bytes[..4].SequenceEqual("RIFF"u8)
-            && bytes.Slice(8, 4).SequenceEqual("WEBP"u8))
-        {
-            return AvatarContentType;
-        }
-
-        if (bytes.Length >= 3
-            && bytes[0] == 0xFF
-            && bytes[1] == 0xD8
-            && bytes[2] == 0xFF)
-        {
-            return JpegContentType;
-        }
-
-        return bytes.Length >= 8
-            && bytes[0] == 0x89
-            && bytes[1] == 0x50
-            && bytes[2] == 0x4E
-            && bytes[3] == 0x47
-            && bytes[4] == 0x0D
-            && bytes[5] == 0x0A
-            && bytes[6] == 0x1A
-            && bytes[7] == 0x0A
-                ? PngContentType
-                : null;
     }
 
     private static string AvatarFileExtension(string contentType) => contentType.ToLowerInvariant() switch

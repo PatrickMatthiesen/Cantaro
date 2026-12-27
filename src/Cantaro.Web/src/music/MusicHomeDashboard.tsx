@@ -1,5 +1,8 @@
 import {
   MusicPlatformIcon,
+  PlaylistCover,
+  usePlaylistCovers,
+  type PlaylistCoverSources,
   MusicUiIcon,
   type MusicLibraryPlaylist,
   type MusicLibraryResponse,
@@ -16,7 +19,6 @@ import { MusicPageShell } from './MusicPageShell';
 import {
   isPlatformId,
   platformName,
-  playlistArtwork,
   songArtist,
   songArtwork,
   visiblePlatformIds,
@@ -35,17 +37,16 @@ function mapSongToTrack(song: MusicLibrarySong): MusicCollectionTrack {
   };
 }
 
-function PlaylistArtworkLink({ playlist, index }: { playlist: MusicLibraryPlaylist; index: number }) {
+function PlaylistArtworkLink({ playlist, cover }: { playlist: MusicLibraryPlaylist; cover: PlaylistCoverSources }) {
   return (
     <Link
       to="/music/playlists/$playlistId"
       params={{ playlistId: playlist.id }}
       className="group relative aspect-[4/3] min-w-0 overflow-hidden bg-surface-subtle focus-visible:outline-2 focus-visible:outline-focus"
     >
-      <img
-        src={playlistArtwork(playlist, index)}
-        alt=""
-        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.025] motion-reduce:transition-none"
+      <PlaylistCover
+        cover={cover}
+        className="size-full transition-transform duration-200 group-hover:scale-[1.025] motion-reduce:transition-none"
       />
       <span className="absolute inset-x-0 bottom-0 bg-linear-to-t from-black/90 via-black/65 to-transparent px-4 pt-12 pb-4 text-white">
         <strong className="block truncate text-base font-bold">{playlist.name}</strong>
@@ -87,7 +88,9 @@ function ArchiveSummary({ library }: { library: MusicLibraryResponse }) {
   );
 }
 
-function PlaylistStrip({ playlists }: { playlists: MusicLibraryPlaylist[] }) {
+function PlaylistStrip({ library }: { library: MusicLibraryResponse }) {
+  const { playlists } = library;
+  const cover = usePlaylistCovers(library.songs);
   if (playlists.length === 0) return null;
   return (
     <section className="border-b border-border-subtle py-8" aria-labelledby="recent-playlists-title">
@@ -99,7 +102,7 @@ function PlaylistStrip({ playlists }: { playlists: MusicLibraryPlaylist[] }) {
         <Link to="/music/playlists" className="text-sm font-semibold text-content-muted hover:text-personal-accent-strong">View all</Link>
       </div>
       <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {playlists.slice(0, 5).map((playlist, index) => <PlaylistArtworkLink key={playlist.id} playlist={playlist} index={index} />)}
+        {playlists.slice(0, 5).map(playlist => <PlaylistArtworkLink key={playlist.id} playlist={playlist} cover={cover(playlist)} />)}
       </div>
     </section>
   );
@@ -130,7 +133,7 @@ export function MusicHomeDashboard({ library }: { library: MusicLibraryResponse 
         </header>
 
         <ArchiveSummary library={library} />
-        <PlaylistStrip playlists={library.playlists} />
+        <PlaylistStrip library={library} />
         {hasQueue ? <MusicUpNextPanel {...queueProps} /> : null}
 
         <section className="py-8" aria-labelledby="song-library-title">

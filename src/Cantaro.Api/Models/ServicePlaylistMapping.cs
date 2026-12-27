@@ -26,6 +26,7 @@ public class ServicePlaylistMapping
     public string? MatchingProgressJson { get; set; }
     public int MatchingProcessedCount { get; set; }
     public int MatchingTotalCount { get; set; }
+    public string? ArtworkUrl { get; set; }
     public string? BaselineName { get; set; }
     public string? PendingName { get; set; }
     public string? RejectedName { get; set; }

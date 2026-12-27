@@ -18,7 +18,7 @@ namespace Cantaro.Api.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.15")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -1630,6 +1630,28 @@ namespace Cantaro.Api.Migrations
                     b.ToTable("Playlists");
                 });
 
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistArtwork", b =>
+                {
+                    b.Property<Guid>("PlaylistId")
+                        .HasColumnType("uuid");
+
+                    b.Property<byte[]>("Content")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("Version")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("PlaylistId");
+
+                    b.HasIndex("PlaylistId", "UserId");
+
+                    b.ToTable("PlaylistArtworks");
+                });
+
             modelBuilder.Entity("Cantaro.Api.Models.PlaylistEntry", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1799,6 +1821,9 @@ namespace Cantaro.Api.Migrations
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
+
+                    b.Property<string>("ArtworkUrl")
+                        .HasColumnType("text");
 
                     b.Property<int>("AttemptCount")
                         .HasColumnType("integer");
@@ -3061,6 +3086,16 @@ namespace Cantaro.Api.Migrations
                         .IsRequired();
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistArtwork", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.Playlist", null)
+                        .WithMany()
+                        .HasForeignKey("PlaylistId", "UserId")
+                        .HasPrincipalKey("Id", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Cantaro.Api.Models.PlaylistEntry", b =>

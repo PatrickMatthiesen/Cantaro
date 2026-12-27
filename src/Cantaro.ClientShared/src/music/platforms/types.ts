@@ -37,6 +37,7 @@ export interface PlatformSong {
 
 export interface PlatformPlaylist {
     id: string;
+    artworkAccountKey?: string | null;
     title: string;
     description?: string;
     thumbnailUrl?: string;

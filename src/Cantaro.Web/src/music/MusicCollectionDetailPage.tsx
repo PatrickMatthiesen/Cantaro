@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { MusicPlatformIcon, type PlatformId } from '@cantaro/client-shared/music';
+import { PlaylistCover, type PlaylistCoverSources, MusicPlatformIcon, type PlatformId } from '@cantaro/client-shared/music';
 import { MusicUpNextPanel } from './MusicUpNextPanel';
 import { MusicRelativeTime } from './MusicRelativeTime';
 import { MusicArtwork } from './MusicArtwork';
@@ -30,7 +30,7 @@ export interface MusicCollectionSuggestion {
   id: string;
   title: string;
   detail: string;
-  artworkUrl?: string;
+  cover: PlaylistCoverSources;
   route:
     | { type: 'libraryPlaylist' }
     | { type: 'platformPlaylist'; platformId: string };
@@ -39,8 +39,7 @@ export interface MusicCollectionSuggestion {
 interface MusicCollectionDetailPageProps {
   title: string;
   description?: string;
-  artworkUrl?: string;
-  artworkFallbacks?: string[];
+  cover: PlaylistCoverSources;
   artworkExternalUrl?: string;
   preserveArtworkAspectRatio?: boolean;
   backTo: '/music/playlists' | '/music/platforms/$platformId';
@@ -66,50 +65,21 @@ interface MusicCollectionDetailPageProps {
   onPlayQueuedTrack?: (index: number) => void;
 }
 
-function CollectionArtwork({
-  artworkUrl,
-  artworkFallbacks,
-  artworkExternalUrl,
-  preserveArtworkAspectRatio,
-  title,
-}: {
-  artworkUrl?: string;
-  artworkFallbacks?: string[];
-  artworkExternalUrl?: string;
-  preserveArtworkAspectRatio?: boolean;
-  title: string;
-}) {
-  if (artworkUrl) {
-    const artwork = (
-      <MusicArtwork
-        src={artworkUrl}
-        fallbacks={artworkFallbacks}
-        className="aspect-square w-full"
-        contain={preserveArtworkAspectRatio}
-      />
-    );
-
-    return artworkExternalUrl ? (
-      <a
-        href={artworkExternalUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-        aria-label={`Open ${title} on its music platform`}
-      >
-        {artwork}
-      </a>
-    ) : artwork;
-  }
-
-  return (
-    <div
-      className="flex aspect-square w-full items-center justify-center bg-surface-subtle text-5xl font-black text-personal-accent-strong"
-      aria-hidden
+function CollectionArtwork({ cover, artworkExternalUrl, preserveArtworkAspectRatio, title }: Pick<
+  MusicCollectionDetailPageProps, 'cover' | 'artworkExternalUrl' | 'preserveArtworkAspectRatio' | 'title'
+>) {
+  const artwork = <PlaylistCover cover={cover} className="aspect-square w-full" contain={preserveArtworkAspectRatio} />;
+  return artworkExternalUrl ? (
+    <a
+      href={artworkExternalUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      aria-label={`Open ${title} on its music platform`}
     >
-      {title.charAt(0)}
-    </div>
-  );
+      {artwork}
+    </a>
+  ) : artwork;
 }
 
 function PlayIcon() {
@@ -511,14 +481,6 @@ export function MusicTrackTable({
   );
 }
 
-function SuggestionThumb({ suggestion }: { suggestion: MusicCollectionSuggestion }) {
-  if (suggestion.artworkUrl) {
-    return <img src={suggestion.artworkUrl} alt="" className="h-12 w-12 object-cover" />;
-  }
-
-  return <div className="h-12 w-12 bg-surface-subtle" aria-hidden />;
-}
-
 function SuggestionLink({
   suggestion,
   children,
@@ -554,7 +516,7 @@ function SuggestionLink({
 function SuggestionContent({ suggestion }: { suggestion: MusicCollectionSuggestion }) {
   return (
     <>
-      <SuggestionThumb suggestion={suggestion} />
+      <PlaylistCover cover={suggestion.cover} className="size-12" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-black text-content">{suggestion.title}</p>
         <p className="truncate text-xs font-semibold text-content-muted">{suggestion.detail}</p>
@@ -684,8 +646,7 @@ function CollectionHero(props: CollectionHeroProps) {
     <section className="border-y border-border-subtle bg-surface-subtle px-3 py-3 sm:px-4 sm:py-4">
       <div className="grid grid-cols-[112px_minmax(0,1fr)] items-start gap-3 sm:gap-4 md:grid-cols-[180px_minmax(0,1fr)] md:gap-5">
         <CollectionArtwork
-          artworkUrl={props.artworkUrl}
-          artworkFallbacks={props.artworkFallbacks}
+          cover={props.cover}
           artworkExternalUrl={props.artworkExternalUrl}
           preserveArtworkAspectRatio={props.preserveArtworkAspectRatio}
           title={props.title}
@@ -712,7 +673,7 @@ function MobileSuggestions({ suggestions }: Pick<MusicCollectionDetailPageProps,
             suggestion={suggestion}
             className="group relative overflow-hidden bg-surface-subtle transition hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus"
           >
-            {suggestion.artworkUrl ? <img src={suggestion.artworkUrl} alt="" className="h-24 w-full object-cover" /> : null}
+            <PlaylistCover cover={suggestion.cover} className="h-24 w-full" />
             <div className="p-3">
               <p className="truncate text-sm font-black text-content">{suggestion.title}</p>
               <p className="truncate text-xs font-semibold text-content-muted">{suggestion.detail}</p>
@@ -741,8 +702,7 @@ export function MusicCollectionDetailPage(props: MusicCollectionDetailPageProps)
           <CollectionHero
             title={props.title}
             description={props.description}
-            artworkUrl={props.artworkUrl}
-            artworkFallbacks={props.artworkFallbacks}
+            cover={props.cover}
             artworkExternalUrl={props.artworkExternalUrl}
             preserveArtworkAspectRatio={props.preserveArtworkAspectRatio}
             ownerLabel={props.ownerLabel}
