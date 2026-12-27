@@ -27,7 +27,16 @@ export interface MusicLibrarySong {
   relatedRecordings?: MusicLibraryRelatedRecording[];
 }
 
+export interface MusicLibraryArtist {
+  id: string;
+  name: string;
+  artworkUrl?: string | null;
+  providers: { provider: string; externalId: string; profileUrl?: string | null }[];
+  songs: MusicLibrarySong[];
+}
+
 export interface MusicLibrarySongArtistCredit {
+  joinPhrase?: string | null;
   artistId?: string | null;
   name: string;
   creditedName: string;
@@ -55,6 +64,7 @@ export interface MusicLibraryRelatedRecording {
   artist?: string;
   thumbnailUrl?: string;
   durationSeconds?: number;
+  artistCredits?: MusicLibrarySongArtistCredit[];
   relationshipLabels: string[];
   versionLabels: string[];
   inLibrary: boolean;
@@ -128,6 +138,16 @@ class MusicLibraryApiClient {
       throw new Error(error.error || 'Failed to load music library');
     }
 
+    return response.json();
+  }
+
+  async getArtist(artistId: string, signal?: AbortSignal): Promise<MusicLibraryArtist | null> {
+    const response = await fetch(`/api/music/library/artists/${encodeURIComponent(artistId)}`, {
+      credentials: 'include',
+      signal,
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error('Failed to load artist details');
     return response.json();
   }
 

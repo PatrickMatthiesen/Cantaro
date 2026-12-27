@@ -16,7 +16,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public class MusicLibraryQueryServiceTests
+public partial class MusicLibraryQueryServiceTests
 {
     private static async Task<(ApplicationDbContext Db, SqliteConnection Connection)> CreateDbAsync()
     {

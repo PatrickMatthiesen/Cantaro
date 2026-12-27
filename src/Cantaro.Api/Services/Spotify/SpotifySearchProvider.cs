@@ -202,7 +202,11 @@ public sealed partial class SpotifySearchProvider(
                 {
                     var token = await tokenProvider.GetAccessTokenAsync(optional.Token);
                     if (token is not null)
+                    {
                         tracks = await apiClient.EnrichArtistMetadataAsync(token, tracks, cancellationToken);
+                        if (catalogAcquisition is not null)
+                            await catalogAcquisition.RecordSpotifyArtistArtworkAsync(tracks, cancellationToken);
+                    }
                 }
             }
             catch (Exception ex) when (SpotifyApiClient.IsOptionalArtistFailure(ex, cancellationToken))

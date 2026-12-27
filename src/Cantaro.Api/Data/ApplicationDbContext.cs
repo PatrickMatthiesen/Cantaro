@@ -364,6 +364,9 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
 
+            entity.HasOne<Artist>().WithMany().HasForeignKey(e => e.MergedIntoArtistId)
+                .OnDelete(DeleteBehavior.Restrict);
+
             // Provider links identify artists. Names are intentionally nonunique.
         });
 

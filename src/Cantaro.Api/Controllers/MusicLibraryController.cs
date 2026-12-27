@@ -42,6 +42,21 @@ public class MusicLibraryController(
         return song is null ? NotFound() : Ok(song);
     }
 
+    [HttpGet("artists/{artistId:guid}")]
+    public async Task<ActionResult<MusicLibraryArtistDto>> GetArtist(Guid artistId, CancellationToken cancellationToken)
+    {
+        var artist = await _musicLibraryQueryService.GetArtistAsync(artistId, GetCurrentUserId(), cancellationToken);
+        return artist is null ? NotFound() : Ok(artist);
+    }
+
+    [HttpGet("songs")]
+    public async Task<ActionResult<List<MusicLibrarySongDto>>> GetSongsByArtist(
+        [FromQuery] Guid artistId, CancellationToken cancellationToken)
+    {
+        var artist = await _musicLibraryQueryService.GetArtistAsync(artistId, GetCurrentUserId(), cancellationToken);
+        return artist is null ? NotFound() : Ok(artist.Songs.Where(song => song.Playlists.Count > 0).ToList());
+    }
+
     [HttpGet("songs/{trackId:guid}")]
     public async Task<ActionResult<MusicLibrarySongDto>> GetSong(Guid trackId, CancellationToken cancellationToken)
     {

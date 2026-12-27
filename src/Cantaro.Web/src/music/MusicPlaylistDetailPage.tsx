@@ -3,7 +3,7 @@ import { usePlaylistCovers, type MusicLibraryPlaylist, type MusicLibraryResponse
 import { MusicCollectionDetailPage, type MusicCollectionSuggestion, type MusicCollectionTrack } from './MusicCollectionDetailPage';
 import { MusicEmptyPanel } from './MusicEmptyPanel';
 import { MusicPageShell } from './MusicPageShell';
-import { songArtist, songArtwork, visiblePlatformIds } from './musicPresentation';
+import { mapSongToTrack } from './musicPresentation';
 import { MusicPlaylistOutboundSync } from './MusicPlaylistOutboundSync';
 import { PlaylistCoverEditor } from './PlaylistCoverEditor';
 import { MusicPlaylistRename } from './MusicPlaylistRename';
@@ -20,16 +20,9 @@ function getPlaylistSongs(library: MusicLibraryResponse, playlistId: string) {
 
 function mapSongToCollectionTrack(song: MusicLibrarySong, entryId: string): MusicCollectionTrack {
   return {
-    id: song.id,
+    ...mapSongToTrack(song),
     entryId,
-    detailSongId: song.id,
-    title: song.title,
-    artist: songArtist(song),
-    albums: song.albums,
-    ...songArtwork(song),
-    durationSeconds: song.durationSeconds,
     addedLabel: song.playlists[0]?.playlistName,
-    platformIds: visiblePlatformIds(song),
   };
 }
 

@@ -420,6 +420,7 @@ public sealed class SpotifyApiClient
                 {
                     Name = a.Name!, Provider = SpotifyService.ServiceName, ExternalId = a.Id,
                     ProfileUrl = a.ExternalUrls?.Spotify,
+                    ArtworkUrl = a.Images?.FirstOrDefault(image => !string.IsNullOrWhiteSpace(image?.Url))?.Url,
                     RawMetadata = JsonSerializer.Serialize(a, JsonOptions)
                 }).ToArray()
         };

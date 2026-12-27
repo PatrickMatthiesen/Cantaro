@@ -28,6 +28,7 @@ import { Route as MusicPlatformsRouteImport } from './routes/music.platforms'
 import { Route as MusicPlaylistsRouteImport } from './routes/music.playlists'
 import { Route as MusicSongsRouteImport } from './routes/music.songs'
 import { Route as MediaLibraryIndexRouteImport } from './routes/media.library.index'
+import { Route as MusicArtistsArtistIdRouteImport } from './routes/music.artists.$artistId'
 import { Route as MusicPlatformsIndexRouteImport } from './routes/music.platforms.index'
 import { Route as MusicPlatformsPlatformIdRouteImport } from './routes/music.platforms.$platformId'
 import { Route as MusicPlatformsSyncRouteImport } from './routes/music.platforms.sync'
@@ -135,6 +136,11 @@ const MediaLibraryIndexRoute = MediaLibraryIndexRouteImport.update({
   path: '/',
   getParentRoute: () => MediaLibraryRoute,
 } as any)
+const MusicArtistsArtistIdRoute = MusicArtistsArtistIdRouteImport.update({
+  id: '/artists/$artistId',
+  path: '/artists/$artistId',
+  getParentRoute: () => MusicRoute,
+} as any)
 const MusicPlatformsIndexRoute = MusicPlatformsIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -216,6 +222,7 @@ export interface FileRoutesByFullPath {
   '/music/songs': typeof MusicSongsRouteWithChildren
   '/media/': typeof MediaIndexRoute
   '/music/': typeof MusicIndexRoute
+  '/music/artists/$artistId': typeof MusicArtistsArtistIdRoute
   '/music/platforms/$platformId': typeof MusicPlatformsPlatformIdRouteWithChildren
   '/music/platforms/sync': typeof MusicPlatformsSyncRoute
   '/music/playlists/$playlistId': typeof MusicPlaylistsPlaylistIdRoute
@@ -242,6 +249,7 @@ export interface FileRoutesByTo {
   '/music/matching': typeof MusicMatchingRoute
   '/media': typeof MediaIndexRoute
   '/music': typeof MusicIndexRoute
+  '/music/artists/$artistId': typeof MusicArtistsArtistIdRoute
   '/music/platforms/sync': typeof MusicPlatformsSyncRoute
   '/music/playlists/$playlistId': typeof MusicPlaylistsPlaylistIdRoute
   '/music/songs/$songId': typeof MusicSongsSongIdRoute
@@ -274,6 +282,7 @@ export interface FileRoutesById {
   '/music/songs': typeof MusicSongsRouteWithChildren
   '/media/': typeof MediaIndexRoute
   '/music/': typeof MusicIndexRoute
+  '/music/artists/$artistId': typeof MusicArtistsArtistIdRoute
   '/music/platforms/$platformId': typeof MusicPlatformsPlatformIdRouteWithChildren
   '/music/platforms/sync': typeof MusicPlatformsSyncRoute
   '/music/playlists/$playlistId': typeof MusicPlaylistsPlaylistIdRoute
@@ -308,6 +317,7 @@ export interface FileRouteTypes {
     | '/music/songs'
     | '/media/'
     | '/music/'
+    | '/music/artists/$artistId'
     | '/music/platforms/$platformId'
     | '/music/platforms/sync'
     | '/music/playlists/$playlistId'
@@ -334,6 +344,7 @@ export interface FileRouteTypes {
     | '/music/matching'
     | '/media'
     | '/music'
+    | '/music/artists/$artistId'
     | '/music/platforms/sync'
     | '/music/playlists/$playlistId'
     | '/music/songs/$songId'
@@ -365,6 +376,7 @@ export interface FileRouteTypes {
     | '/music/songs'
     | '/media/'
     | '/music/'
+    | '/music/artists/$artistId'
     | '/music/platforms/$platformId'
     | '/music/platforms/sync'
     | '/music/playlists/$playlistId'
@@ -524,6 +536,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/media/library/'
       preLoaderRoute: typeof MediaLibraryIndexRouteImport
       parentRoute: typeof MediaLibraryRoute
+    }
+    '/music/artists/$artistId': {
+      id: '/music/artists/$artistId'
+      path: '/artists/$artistId'
+      fullPath: '/music/artists/$artistId'
+      preLoaderRoute: typeof MusicArtistsArtistIdRouteImport
+      parentRoute: typeof MusicRoute
     }
     '/music/platforms/': {
       id: '/music/platforms/'
@@ -705,6 +724,7 @@ interface MusicRouteChildren {
   MusicPlaylistsRoute: typeof MusicPlaylistsRouteWithChildren
   MusicSongsRoute: typeof MusicSongsRouteWithChildren
   MusicIndexRoute: typeof MusicIndexRoute
+  MusicArtistsArtistIdRoute: typeof MusicArtistsArtistIdRoute
 }
 
 const MusicRouteChildren: MusicRouteChildren = {
@@ -713,6 +733,7 @@ const MusicRouteChildren: MusicRouteChildren = {
   MusicPlaylistsRoute: MusicPlaylistsRouteWithChildren,
   MusicSongsRoute: MusicSongsRouteWithChildren,
   MusicIndexRoute: MusicIndexRoute,
+  MusicArtistsArtistIdRoute: MusicArtistsArtistIdRoute,
 }
 
 const MusicRouteWithChildren = MusicRoute._addFileChildren(MusicRouteChildren)

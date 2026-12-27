@@ -90,6 +90,9 @@ public sealed class ProviderCatalogAcquisition(
         return verified;
     }
 
+    internal Task RecordSpotifyArtistArtworkAsync(IReadOnlyList<SpotifyTrackSnapshot> tracks, CancellationToken ct)
+        => store.RecordSpotifyArtistArtworkAsync(tracks, ct);
+
     internal async Task<SpotifySearchValidation> ValidateSpotifySearchSnapshotsAsync(
         IReadOnlyList<SpotifyTrackSnapshot> snapshots, CancellationToken ct)
     {

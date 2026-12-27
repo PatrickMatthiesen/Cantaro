@@ -70,7 +70,7 @@ public sealed class CantaroSearchService(
                 {
                     Status = SearchGroupStatuses.Unavailable,
                     Items = [],
-                    Message = "Artist search will be available when artist detail pages are implemented."
+                    Message = "Artist search is not available yet."
                 },
                 Playlists = playlists,
                 Media = media

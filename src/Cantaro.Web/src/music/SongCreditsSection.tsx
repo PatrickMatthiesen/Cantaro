@@ -1,13 +1,8 @@
+import { creditRoles } from './artistFilter';
+import { ArtistName } from './ArtistNames';
 import { ChevronDown } from 'lucide-react';
-import type { MusicLibrarySong, MusicLibrarySongArtistCredit } from '@cantaro/client-shared/music';
+import type { MusicLibrarySong } from '@cantaro/client-shared/music';
 import { platformName } from './musicPresentation';
-
-const creditRoles: Record<MusicLibrarySongArtistCredit['role'], string> = {
-  primary: 'Artist',
-  featured: 'Featured artist',
-  producer: 'Producer',
-  remixer: 'Remixer',
-};
 
 function SongIdentifiers({ song }: { song: MusicLibrarySong }) {
   const identifiers = [
@@ -50,7 +45,7 @@ export function SongCreditsSection({ song }: { song: MusicLibrarySong }) {
         <ul className="mt-5 flex flex-wrap gap-x-8 gap-y-5">
           {credits.map((credit) => (
             <li key={`${credit.artistId}:${credit.role}:${credit.position}`} className="min-w-0 max-w-full">
-              <p className="break-words text-base font-semibold text-content">{credit.creditedName || credit.name}</p>
+              <p className="break-words text-base font-semibold text-content"><ArtistName credit={credit} /></p>
               <p className="mt-1 text-sm text-content-muted">{creditRoles[credit.role]}</p>
             </li>
           ))}

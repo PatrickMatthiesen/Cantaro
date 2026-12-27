@@ -101,6 +101,7 @@ export function playbackTrackFromSong(song: MusicLibrarySong, resolvers: Record<
     id: song.id,
     title: song.title,
     artist: song.artist,
+    artistCredits: song.artistCredits,
     ...songArtwork(song),
     durationSeconds: song.durationSeconds,
     sources,

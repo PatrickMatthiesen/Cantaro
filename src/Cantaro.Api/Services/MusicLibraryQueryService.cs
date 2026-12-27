@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Cantaro.Api.Services;
 
-public class MusicLibraryQueryService(ApplicationDbContext dbContext)
+public partial class MusicLibraryQueryService(ApplicationDbContext dbContext)
 {
     private readonly ApplicationDbContext _dbContext = dbContext;
     private static DateTimeOffset UtcNow => DateTimeOffset.UtcNow;
@@ -23,9 +23,6 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
                 .ThenInclude(entry => entry.Track)
                     .ThenInclude(track => track!.ProviderItems.Where(item => publicSourceIds.Contains(item.Id)))
             .Include(playlist => playlist.Entries)
-                .ThenInclude(entry => entry.Track)
-                    .ThenInclude(track => track!.ArtistCredits)
-            .Include(playlist => playlist.Entries)
                 .ThenInclude(entry => entry.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem)
             .Where(playlist => playlist.UserId == userId)
             .OrderBy(playlist => playlist.Name)
@@ -34,6 +31,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         var trackIds = playlists.SelectMany(playlist => playlist.Entries)
             .Where(entry => entry.TrackId != null && IsMusicEntry(entry))
             .Select(entry => entry.TrackId!.Value).Distinct().ToArray();
+        var credits = await LoadArtistCreditsAsync(trackIds, cancellationToken);
         var anchors = await OwnedCandidateAnchorInput.LoadAsync(_dbContext, userId, trackIds, cancellationToken);
         var detached = await OwnedDetachedTrackInput.LoadAsync(_dbContext, userId, trackIds, now, cancellationToken);
         var versions = await _dbContext.PlaylistArtworks.Where(item => item.UserId == userId)
@@ -51,7 +49,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
                 .Where(IsMusicEntry)
                 .Select(entry => new MusicLibraryEntryContext(playlist, entry)))
             .GroupBy(item => GetSongStableId(item.Entry))
-            .Select(group => MapSong(group.Key, group, userId, now, anchors, detached))
+            .Select(group => MapSong(group.Key, group, userId, now, anchors, detached, credits))
             .OrderBy(song => song.Title)
             .ThenBy(song => song.Artist)
             .ToList();
@@ -155,8 +153,6 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
             .Include(entry => entry.Playlist)
             .Include(entry => entry.Track)
                 .ThenInclude(track => track!.ProviderItems.Where(item => publicSourceIds.Contains(item.Id)))
-            .Include(entry => entry.Track)
-                .ThenInclude(track => track!.ArtistCredits)
             .Include(entry => entry.TrackObservation)
                 .ThenInclude(observation => observation!.ProviderCatalogItem)
             .ToListAsync(cancellationToken);
@@ -166,17 +162,19 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         }
 
         Guid[] trackIds = match.TrackId is Guid id ? [id] : [];
+        var credits = await LoadArtistCreditsAsync(trackIds, cancellationToken);
         var anchors = await OwnedCandidateAnchorInput.LoadAsync(_dbContext, userId, trackIds, cancellationToken);
         var detached = await OwnedDetachedTrackInput.LoadAsync(_dbContext, userId, trackIds, now, cancellationToken);
         var contexts = entries.Select(entry => new MusicLibraryEntryContext(entry.Playlist!, entry)).ToList();
-        var song = MapSong(GetSongStableId(entries[0]), contexts, userId, now, anchors, detached);
+        var song = MapSong(GetSongStableId(entries[0]), contexts, userId, now, anchors, detached, credits);
         return song.SourceIdentities.Any(identity => identity.Source == youtube && identity.ExternalId == externalId)
             ? song
             : null;
     }
 
     private static MusicLibrarySongDto MapSong(string songId, IEnumerable<MusicLibraryEntryContext> group, int userId, DateTimeOffset now,
-        IReadOnlyDictionary<Guid, ObservationInput> anchors, ILookup<Guid, ObservationInput> detached)
+        IReadOnlyDictionary<Guid, ObservationInput> anchors, ILookup<Guid, ObservationInput> detached,
+        ILookup<Guid, ReconciledCredit> credits)
     {
         var groupItems = group as IReadOnlyList<MusicLibraryEntryContext> ?? group.ToList();
         var entries = OrderOwnedEntries(groupItems.Select(item => item.Entry)).ToList();
@@ -195,7 +193,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
             Id = songId,
             Title = metadata.Title,
             Artist = metadata.Artist,
-            ArtistCredits = BuildArtistCredits(track, source?.Id, facts, inputs.FirstOrDefault()),
+            ArtistCredits = BuildArtistCredits(track, now, facts, inputs.FirstOrDefault(), credits),
             Albums = metadata.Albums,
             ThumbnailUrl = metadata.ThumbnailUrl,
             DurationSeconds = metadata.DurationSeconds,
@@ -224,7 +222,6 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         var track = await _dbContext.Tracks.AsNoTracking()
             .AsSplitQuery()
             .Include(x => x.ProviderItems)
-            .Include(x => x.ArtistCredits)
             .FirstOrDefaultAsync(x => x.Id == trackId && accessibleTrackIds.Contains(x.Id), cancellationToken);
         if (track is null) return null;
         var now = UtcNow;
@@ -236,9 +233,19 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         var entries = OrderOwnedEntries(ownedEntries).ToList();
         var anchors = await OwnedCandidateAnchorInput.LoadAsync(_dbContext, userId, [trackId], cancellationToken);
         var detached = entries.Count == 0 ? [] : await OwnedDetachedTrackInput.LoadAsync(_dbContext, userId, trackId, now, cancellationToken);
+        var credits = await LoadArtistCreditsAsync([trackId], cancellationToken);
+        var song = MapCanonicalSong(track, entries, userId, now, detached, anchors.GetValueOrDefault(trackId), credits);
+        song.RelatedRecordings = await GetRelatedRecordingsAsync(trackId, accessibleTrackIds, userId, cancellationToken);
+        return song;
+    }
+
+    private static MusicLibrarySongDto MapCanonicalSong(Track track, List<PlaylistEntry> entries, int userId,
+        DateTimeOffset now, IEnumerable<ObservationInput> detached, ObservationInput? anchor,
+        ILookup<Guid, ReconciledCredit> credits)
+    {
         var source = ProviderCatalogPolicy.SharedSource(track, now);
         var facts = ProviderCatalogPolicy.ReadFacts(source, now);
-        var inputs = GetDisplayInputs(entries, userId, now, detached, anchors.GetValueOrDefault(trackId));
+        var inputs = GetDisplayInputs(entries, userId, now, detached, anchor);
         var displayMetadata = BuildSongMetadata(track, entries, inputs, facts, userId);
         var memberships = entries
             .Select(x => new MusicLibrarySongPlaylistDto { EntryId = x.Id.ToString(), PlaylistId = x.PlaylistId.ToString(), PlaylistName = x.Playlist!.Name, Position = x.Position })
@@ -248,14 +255,13 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         {
             Id = $"track:{track.Id}", Title = displayMetadata.Title,
             Artist = displayMetadata.Artist,
-            ArtistCredits = BuildArtistCredits(track, source?.Id, facts, inputs.FirstOrDefault()),
+            ArtistCredits = BuildArtistCredits(track, now, facts, inputs.FirstOrDefault(), credits),
             Albums = displayMetadata.Albums,
             ThumbnailUrl = displayMetadata.ThumbnailUrl,
             DurationSeconds = displayMetadata.DurationSeconds,
             MatchStatus = null, SourcePlatforms = identities.Select(x => x.Source).Distinct().Order().ToList(),
             SourceIdentities = identities, PlatformLinks = BuildPlatformLinks(identities), Playlists = memberships,
-            VersionLabels = displayMetadata.VersionFlags is null ? [] : GetVersionLabels(displayMetadata.VersionFlags.Value),
-            RelatedRecordings = await GetRelatedRecordingsAsync(trackId, accessibleTrackIds, userId, cancellationToken)
+            VersionLabels = displayMetadata.VersionFlags is null ? [] : GetVersionLabels(displayMetadata.VersionFlags.Value)
         };
     }
 
@@ -291,6 +297,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
             .Include(candidate => candidate.ProviderItems)
             .ToListAsync(cancellationToken);
 
+        var credits = await LoadArtistCreditsAsync(tracks.Select(t => t.Id), cancellationToken);
         var anchors = await OwnedCandidateAnchorInput.LoadAsync(_dbContext, userId, tracks.Select(t => t.Id), cancellationToken);
         var now = UtcNow;
         var detached = await OwnedDetachedTrackInput.LoadAsync(_dbContext, userId,
@@ -299,7 +306,8 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         {
             var entries = OrderOwnedEntries(entriesByTrack[candidate.Id]).ToList();
             var inputs = GetDisplayInputs(entries, userId, now, detached[candidate.Id], anchors.GetValueOrDefault(candidate.Id));
-            var displayMetadata = BuildSongMetadata(candidate, entries, inputs, ProviderCatalogPolicy.SharedFacts(candidate, now), userId);
+            var facts = ProviderCatalogPolicy.SharedFacts(candidate, now);
+            var displayMetadata = BuildSongMetadata(candidate, entries, inputs, facts, userId);
             var labels = relations
                 .Where(relation => relation.FromTrackId == candidate.Id || relation.ToTrackId == candidate.Id)
                 .Select(relation => DescribeRelation(relation, trackId))
@@ -310,6 +318,7 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
                 Id = $"track:{candidate.Id}",
                 Title = displayMetadata.Title,
                 Artist = displayMetadata.Artist,
+                ArtistCredits = BuildArtistCredits(candidate, now, facts, inputs.FirstOrDefault(), credits),
                 ThumbnailUrl = displayMetadata.ThumbnailUrl,
                 DurationSeconds = displayMetadata.DurationSeconds,
                 RelationshipLabels = labels,
@@ -514,26 +523,6 @@ public class MusicLibraryQueryService(ApplicationDbContext dbContext)
         Source = identity.Source,
         ExternalId = identity.ExternalId
     };
-
-    private static List<MusicLibrarySongArtistCreditDto> BuildArtistCredits(
-        Track? track, Guid? publicSourceId, ProviderCatalogFacts? facts, ObservationInput? input)
-    {
-        if (facts?.ArtistCredits.Count > 0)
-        {
-            return facts.ArtistCredits.Select((credit, position) => new MusicLibrarySongArtistCreditDto
-            {
-                Name = credit.Name, CreditedName = credit.Name, Role = (credit.Role?.ToString() ?? "primary").ToLowerInvariant(),
-                Position = position, MusicBrainzArtistId = credit.MusicBrainzArtistId,
-                ArtistId = track?.ArtistCredits.FirstOrDefault(row => row.ProviderCatalogItemId == publicSourceId
-                    && row.Position == position && row.CreditedName == credit.Name
-                    && row.Role == (credit.Role ?? TrackArtistRole.Primary))?.ArtistId.ToString()
-            }).ToList();
-        }
-        return input?.Metadata.ArtistIdentities.Select((credit, position) => new MusicLibrarySongArtistCreditDto
-        {
-            Name = credit.Name, CreditedName = credit.Name, Role = (credit.Role?.ToString() ?? "primary").ToLowerInvariant(), Position = position
-        }).ToList() ?? [];
-    }
 
     private static IOrderedEnumerable<PlaylistEntry> OrderOwnedEntries(IEnumerable<PlaylistEntry> entries) =>
         entries.OrderBy(entry => entry.Position)

@@ -17,6 +17,7 @@ import { formatDuration, isPlatformId, platformName, songArtist, songArtwork } f
 import { MusicArtwork } from './MusicArtwork';
 import { requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
 import { canAddSongToPlaylist, withoutPlaylistEntry } from './musicPlaylistMemberships';
+import { ArtistNames } from './ArtistNames';
 import { SongCreditsSection } from './SongCreditsSection';
 import { useMusicPlayback } from './playback/musicPlaybackContextValue';
 import { playbackTrackFromSong } from './playback/playbackSources';
@@ -177,7 +178,7 @@ function SongDetailHero({
           <h1 className="mt-4 max-w-[22ch] text-3xl leading-[1.06] font-black tracking-[-0.03em] text-balance sm:text-4xl xl:text-5xl">
             {song.title}
           </h1>
-          <p className="mt-3 text-lg font-semibold text-immersive-content-muted sm:text-xl">{songArtist(song)}</p>
+          <p className="mt-3 text-lg font-semibold text-immersive-content-muted sm:text-xl"><ArtistNames credits={song.artistCredits} fallback={songArtist(song)} /></p>
           {song.versionLabels?.length ? <p className="mt-3 text-sm text-immersive-content-muted">{song.versionLabels.join(' · ')}</p> : null}
           <SongMetrics song={song} appearances={appearances} />
           <SongHeroActions song={song} metadata={metadata} />
@@ -457,17 +458,15 @@ function RelatedSongsSection({ song, loading, error }: { song: MusicLibrarySong;
       <SectionHeader title="Related recordings" />
       {loading ? <p className="mt-5 py-4 text-content-muted" role="status">Loading related recordings…</p> : error ? <p className="mt-5 py-4 text-warning-content">Related recordings are unavailable while song details cannot load.</p> : relatedSongs.length ? <ul className="mt-5 divide-y divide-border-subtle border-t border-border-subtle">
         {relatedSongs.map((relatedSong) => (
-          <li key={relatedSong.id}>
-            <Link to="/music/songs/$songId" params={{ songId: relatedSong.id }} className="flex items-center gap-3 py-4 focus-visible:outline-2 focus-visible:outline-focus">
-              <RelatedArtwork recording={relatedSong} />
-              <span className="min-w-0 flex-1">
-                <strong className="block text-sm text-content">{relatedSong.title}</strong>
-                <span className="block text-xs text-content-muted">{relatedSong.artist || 'Unknown artist'}{relatedSong.versionLabels.length ? ` · ${relatedSong.versionLabels.join(', ')}` : ''}</span>
-                <span className="mt-1 block text-xs text-content-muted">{relatedSong.relationshipLabels.join(' · ')}{relatedSong.inLibrary ? ' · In your library' : ''}</span>
-              </span>
-              {relatedSong.durationSeconds ? <span className="hidden shrink-0 font-mono text-xs text-content-muted sm:block">{formatDuration(relatedSong.durationSeconds)}</span> : null}
-              <MusicUiIcon name="arrowRight" className="size-4 shrink-0 text-content-subtle" />
-            </Link>
+          <li key={relatedSong.id} className="relative flex items-center gap-3 py-4">
+            <RelatedArtwork recording={relatedSong} />
+            <span className="min-w-0 flex-1">
+              <Link to="/music/songs/$songId" params={{ songId: relatedSong.id }} className="block text-sm font-bold text-content after:absolute after:inset-0 focus-visible:outline-2 focus-visible:outline-focus">{relatedSong.title}</Link>
+              <span className="block text-xs text-content-muted"><ArtistNames credits={relatedSong.artistCredits} fallback={relatedSong.artist} />{relatedSong.versionLabels.length ? ` · ${relatedSong.versionLabels.join(', ')}` : ''}</span>
+              <span className="mt-1 block text-xs text-content-muted">{relatedSong.relationshipLabels.join(' · ')}{relatedSong.inLibrary ? ' · In your library' : ''}</span>
+            </span>
+            {relatedSong.durationSeconds ? <span className="hidden shrink-0 font-mono text-xs text-content-muted sm:block">{formatDuration(relatedSong.durationSeconds)}</span> : null}
+            <MusicUiIcon name="arrowRight" className="size-4 shrink-0 text-content-subtle" />
           </li>
         ))}
       </ul> : <p className="mt-5 py-4 text-content-muted">No related recordings are known for this {song.id.startsWith('observation:') ? 'unmatched observation' : 'recording'}.</p>}

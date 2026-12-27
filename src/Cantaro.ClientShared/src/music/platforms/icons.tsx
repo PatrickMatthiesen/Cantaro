@@ -1,4 +1,5 @@
 import { useId, type ElementType, type SVGProps } from 'react';
+import MusicBrainz from '@thesvg/react/musicbrainz';
 import Spotify from '@thesvg/react/spotify';
 import YouTubeMusic from '@thesvg/react/youtube-music';
 import {
@@ -74,7 +75,10 @@ function TidalIcon({ className, ...props }: SVGProps<SVGSVGElement>) {
   );
 }
 
-const platformIconById: Record<PlatformId, SvgIconComponent> = {
+type MusicIconId = PlatformId | 'musicbrainz';
+
+const platformIconById: Record<MusicIconId, SvgIconComponent> = {
+  musicbrainz: MusicBrainz,
   youtube: YouTubeMusic,
   spotify: Spotify,
   apple: AppleMusicIcon,
@@ -169,7 +173,7 @@ export function MusicPlatformIcon({
   className = 'h-5 w-5',
   title,
 }: {
-  platformId: PlatformId;
+  platformId: MusicIconId;
   className?: string;
   title?: string;
 }) {

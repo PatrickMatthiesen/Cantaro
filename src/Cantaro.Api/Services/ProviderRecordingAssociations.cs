@@ -365,17 +365,8 @@ internal sealed class ProviderRecordingAssociations(ApplicationDbContext db, Tra
         {
             await new ArtistReconciliationService(db).ReconcileAsync(track, facts.ArtistCredits,
                 item.SourceType, Now, ct, facts.Artist, item.Id, item.Revision);
-            foreach (var credit in db.TrackArtistCredits.Local.Where(row => row.TrackId == track.Id
-                && facts.ArtistCredits.Select((verifiedCredit, position) => (verifiedCredit, position))
-                    .Any(verified => verified.position == row.Position
-                        && verified.verifiedCredit.Name == row.CreditedName
-                        && (verified.verifiedCredit.Role ?? TrackArtistRole.Primary) == row.Role)))
-            {
-                credit.ProviderCatalogItemId = item.Id;
-                credit.ProviderCatalogItem = item;
-                credit.ProviderCatalogRevision = item.Revision;
-                credit.SourceCreditPosition = credit.Position;
-            }
+            // ReconcileAsync stamps only accepted credits. Re-matching by name and
+            // position here would also publish rejected identity conflicts.
             foreach (var link in db.ArtistProviderLinks.Local.Where(row => row.Provider == item.SourceType
                          && facts.ArtistCredits.Any(credit => credit.ExternalId == row.ExternalId)))
             {

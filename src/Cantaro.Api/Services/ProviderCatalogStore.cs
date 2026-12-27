@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Cantaro.Api.Services.Spotify;
@@ -18,6 +19,45 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
         IReadOnlyCollection<(string ExternalId, ProviderCatalogFacts Facts)> verified, CancellationToken ct)
         => RecordVerifiedBatchAsync(SpotifyService.ServiceName, CatalogVerificationMethods.SpotifyApplication,
             verified, [], ct, preserveWithdrawal: true);
+
+    // Artist lookups run after track searches, including cache hits. Patch only
+    // the image on the current credit without renewing or republishing a track.
+    internal async Task RecordSpotifyArtistArtworkAsync(IReadOnlyList<SpotifyTrackSnapshot> tracks, CancellationToken ct)
+    {
+        var enriched = tracks.Where(t => t.ProviderCatalogItemId.HasValue
+            && t.ArtistIdentities.Any(c => c.ArtworkUrl != null)).ToArray();
+        if (enriched.Length == 0) return;
+        var items = await FindManyAsync("spotify", enriched.Select(t => t.Id).ToArray(), ct);
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        foreach (var item in items)
+        {
+            var track = enriched.FirstOrDefault(t => t.ProviderCatalogItemId == item.Id && t.ProviderCatalogRevision == item.Revision);
+            if (track == null || ProviderCatalogPolicy.ReadFacts(item, clock.GetUtcNow()) is not { } facts) continue;
+            var json = WithSpotifyArtwork(item.FactsJson, facts.ArtistCredits, track.ArtistIdentities, fillMissingOnly: false);
+            if (json == item.FactsJson) continue;
+            await db.ProviderCatalogItems.Where(c => c.Id == item.Id && c.Revision == item.Revision
+                    && c.VisibilityState == CatalogVisibility.Public && c.FactsJson == item.FactsJson)
+                .ExecuteUpdateAsync(set => set.SetProperty(c => c.FactsJson, json), ct);
+        }
+    }
+
+    private static string WithSpotifyArtwork(string json, IReadOnlyList<ArtistCreditMetadata> credits,
+        IReadOnlyList<ArtistCreditMetadata> images, bool fillMissingOnly)
+    {
+        JsonNode? updated = null;
+        for (var i = 0; i < credits.Count; i++)
+        {
+            var credit = credits[i];
+            if (credit.Provider != "spotify" || string.IsNullOrWhiteSpace(credit.ExternalId)
+                || (fillMissingOnly && !string.IsNullOrWhiteSpace(credit.ArtworkUrl))) continue;
+            var artist = images.FirstOrDefault(c => c.Provider == "spotify" && c.ExternalId == credit.ExternalId);
+            if (CleanUrl(artist?.ArtworkUrl) is not { } url || url == credit.ArtworkUrl) continue;
+            updated ??= JsonNode.Parse(json)!;
+            updated[nameof(ProviderCatalogFacts.ArtistCredits)]![i]![nameof(credit.ArtworkUrl)] = url;
+        }
+        return updated?.ToJsonString() ?? json;
+    }
 
     internal Task<IReadOnlyList<ProviderCatalogItem>> RecordVerifiedBatchAsync(
         string sourceType, string verificationMethod,
@@ -84,7 +124,6 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
         CancellationToken ct)
     {
         var args = new List<object?> { sourceType, verificationMethod, TimestampParameter(now, sqlite) };
-        var revalidationSql = RevalidationSql(args, now, sqlite);
         var values = new List<string>(batch.Length);
         var comparisons = new List<string>(batch.Length);
         foreach (var item in batch)
@@ -99,8 +138,12 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
 
             var comparisonOffset = args.Count;
             args.Add(previous);
-            args.Add(ProviderCatalogFacts.HaveSameSpotifyRecordingEvidence(previous, item.FactsJson));
-            comparisons.Add($"({{{offset + 1}}}, {{{offset + 2}}}, {{{comparisonOffset}}}, {{{comparisonOffset + 1}}})");
+            var unchanged = ProviderCatalogFacts.HaveSameSpotifyRecordingEvidence(previous, item.FactsJson);
+            args.Add(unchanged);
+            args.Add(unchanged ? WithSpotifyArtwork(item.FactsJson,
+                JsonSerializer.Deserialize<ProviderCatalogFacts>(item.FactsJson)!.ArtistCredits,
+                JsonSerializer.Deserialize<ProviderCatalogFacts>(previous)!.ArtistCredits, fillMissingOnly: true) : item.FactsJson);
+            comparisons.Add($"({{{offset + 1}}}, {{{offset + 2}}}, {{{comparisonOffset}}}, {{{comparisonOffset + 1}}}, {{{comparisonOffset + 2}}})");
         }
 
         const string provenanceChanged = """
@@ -109,16 +152,22 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
                 OR existing."VerificationMethod" <> EXCLUDED."VerificationMethod")
             """;
         const string matchingComparison = """
-            SELECT 1 FROM compared
+            FROM compared
             WHERE compared.external_id = EXCLUDED."ExternalId"
                 AND compared.current_facts = EXCLUDED."FactsJson"
                 AND compared.previous_facts = existing."FactsJson"
             """;
         var comparisonCte = comparisons.Count == 0 ? "" : """
-            WITH compared(external_id, current_facts, previous_facts, unchanged) AS (VALUES
+            WITH compared(external_id, current_facts, previous_facts, unchanged, merged_facts) AS (VALUES
             """ + " " + string.Join(", ", comparisons) + ")\n";
-        var compared = comparisons.Count == 0 ? "FALSE" : $"EXISTS ({matchingComparison})";
-        var sameEvidence = comparisons.Count == 0 ? "FALSE" : $"EXISTS ({matchingComparison} AND compared.unchanged)";
+        var compared = comparisons.Count == 0 ? "FALSE" : $"EXISTS (SELECT 1 {matchingComparison})";
+        var sameEvidence = comparisons.Count == 0 ? "FALSE" : $"EXISTS (SELECT 1 {matchingComparison} AND compared.unchanged)";
+        // A simplified track response omits artist images. Only carry them
+        // forward if the row still has the exact public provenance we compared.
+        var storedFacts = comparisons.Count == 0 ? "EXCLUDED.\"FactsJson\"" : $$"""
+            COALESCE((SELECT compared.merged_facts {{matchingComparison}} AND NOT {{provenanceChanged}}), EXCLUDED."FactsJson")
+            """;
+        var revalidationSql = RevalidationSql(args, now, sqlite, storedFacts);
         // Other providers keep their existing facts revision and association revalidation flow.
         var comparisonGuard = sourceType == SpotifyService.ServiceName
             ? $"""({provenanceChanged} OR existing."FactsJson" = EXCLUDED."FactsJson" OR {compared})"""
@@ -137,7 +186,7 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
                         THEN existing."Revision" + 1
                         ELSE existing."Revision"
                     END,
-                    "FactsJson" = EXCLUDED."FactsJson",
+                    "FactsJson" = {{storedFacts}},
                     "NormalizedTitle" = EXCLUDED."NormalizedTitle",
                     "NormalizedArtist" = EXCLUDED."NormalizedArtist",
                     "NormalizedIsrc" = EXCLUDED."NormalizedIsrc",
@@ -155,7 +204,7 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
 
     private static object TimestampParameter(DateTimeOffset value, bool sqlite) => sqlite ? value.UtcTicks : value;
 
-    private static string RevalidationSql(List<object?> parameters, DateTimeOffset now, bool sqlite)
+    private static string RevalidationSql(List<object?> parameters, DateTimeOffset now, bool sqlite, string storedFacts)
     {
         // Compute the next interval from the row being updated, atomically with the facts comparison.
         // SQLite stores these timestamps as UTC ticks. PostgreSQL stores them as timestamptz.
@@ -182,7 +231,7 @@ public sealed class ProviderCatalogStore(IServiceScopeFactory scopes, TimeProvid
 
         return $$"""
             CASE
-                WHEN existing."FactsJson" <> EXCLUDED."FactsJson"
+                WHEN existing."FactsJson" <> {{storedFacts}}
                     OR existing."VisibilityState" <> EXCLUDED."VisibilityState" THEN {{firstDeadline}}
                 WHEN existing."VerificationMethod" IS NULL
                     OR existing."VerificationMethod" <> EXCLUDED."VerificationMethod"
