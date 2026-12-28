@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "sideEffects": ["*.css"],
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "exports": {
     "./auth": "./src/auth/index.ts",
     "./auth/blurred-email": "./src/auth/BlurredEmail.tsx",
