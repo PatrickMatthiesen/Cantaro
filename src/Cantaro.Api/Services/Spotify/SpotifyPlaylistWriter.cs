@@ -348,8 +348,11 @@ public sealed class SpotifyPlaylistWriter(
         PlaylistRemoteSnapshot expected,
         int? resumeOffset,
         Func<int, string, Task> checkpoint,
-        CancellationToken cancellationToken)
-        => ReconcileCoreAsync(account, playlistId, trackIds, expected, resumeOffset, checkpoint, cancellationToken);
+        CancellationToken cancellationToken,
+        Func<int?, Task>? beforeSend,
+        Func<Task>? onRejected)
+        => ReconcileCoreAsync(account, playlistId, trackIds, expected, resumeOffset, checkpoint, cancellationToken,
+            beforeSend, onRejected);
 
     private Task ReconcileCoreAsync(
         PlatformAccountContext account,
@@ -358,7 +361,9 @@ public sealed class SpotifyPlaylistWriter(
         PlaylistRemoteSnapshot expected,
         int? resumeOffset,
         Func<int, string, Task>? checkpoint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<int?, Task>? beforeSend = null,
+        Func<Task>? onRejected = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         ValidateId(playlistId, "playlist");
@@ -396,6 +401,7 @@ public sealed class SpotifyPlaylistWriter(
                 var keepPrefix = currentIds.Length < trackIds.Count
                     && currentIds.SequenceEqual(trackIds.Take(currentIds.Length), StringComparer.Ordinal);
                 var written = resumeOffset ?? (keepPrefix ? currentIds.Length : 0);
+                var previous = expected.Revision!;
                 if (resumeOffset is null && !keepPrefix)
                 {
                     if (!string.IsNullOrWhiteSpace(account.ExpectedExternalAccountId)
@@ -403,29 +409,42 @@ public sealed class SpotifyPlaylistWriter(
                     {
                         var additions = trackIds.Skip(position).Take(trackIds.Count - currentIds.Length).ToArray();
                         var successor = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, additions, ct,
-                            async sendCt =>
-                            {
-                                await ReadActiveAccountAsync(account, connectedAccount.TokenVersion, sendCt);
-                                mutationStarted = true;
-                            }, position);
-                        RequireSuccessor(expected.Revision!, successor);
+                            sendCt => StartMutationAsync(sendCt, trackIds.Count, checkAccount: true), position, onRejected);
                         // The insertion reaches the full target in one request.
-                        if (checkpoint is not null) await checkpoint(trackIds.Count, successor);
+                        await AcceptBatchAsync(trackIds.Count, successor);
                         return;
                     }
 
                     var firstBatch = trackIds.Take(WriteBatchSize).ToArray();
-                    mutationStarted = true;
-                    var snapshot = await apiClient.ReplacePlaylistItemsAsync(accessToken, playlistId, firstBatch, ct);
+                    var snapshot = await apiClient.ReplacePlaylistItemsAsync(accessToken, playlistId, firstBatch, ct,
+                        sendCt => StartBatchAsync(sendCt, null), onRejected);
                     written = firstBatch.Length;
-                    if (checkpoint is not null) await checkpoint(written, snapshot);
+                    await AcceptBatchAsync(written, snapshot);
                 }
                 foreach (var batch in trackIds.Skip(written).Chunk(WriteBatchSize))
                 {
+                    var end = written + batch.Length;
+                    var snapshot = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct,
+                        sendCt => StartBatchAsync(sendCt, end), onRejected: onRejected);
+                    written = end;
+                    await AcceptBatchAsync(written, snapshot);
+                }
+
+                Task StartBatchAsync(CancellationToken sendCt, int? appendOffset)
+                    => StartMutationAsync(sendCt, appendOffset, beforeSend is not null);
+
+                async Task StartMutationAsync(CancellationToken sendCt, int? appendOffset, bool checkAccount)
+                {
+                    if (checkAccount) await ReadActiveAccountAsync(account, connectedAccount.TokenVersion, sendCt);
+                    if (beforeSend is not null) await beforeSend(appendOffset);
                     mutationStarted = true;
-                    var snapshot = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct);
-                    written += batch.Length;
-                    if (checkpoint is not null) await checkpoint(written, snapshot);
+                }
+
+                async Task AcceptBatchAsync(int offset, string successor)
+                {
+                    RequireSuccessor(previous, successor);
+                    if (checkpoint is not null) await checkpoint(offset, successor);
+                    previous = successor;
                 }
             },
             cancellationToken,

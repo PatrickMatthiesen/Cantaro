@@ -9,8 +9,10 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class YouTubePlaylistWriterTests
 {
-    [Fact]
-    public async Task ReconcileAsync_RechecksOnlyTheOriginalMoveAndDeleteOccurrencesAfterFreshCapture()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReconcileAsync_AdditionsRequireFullPreflightAlongsideMovesAndDeletes(bool addsVideo)
     {
         await using var db = CreateOpaqueMembershipDb();
         var tail = Enumerable.Repeat("tail", 97).ToArray();
@@ -26,19 +28,29 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal(3, wire.Calls.Count(call => call == "items"));
         wire.Calls.Clear();
         wire.Videos.Clear();
-        string[] desired = ["c", "a", "b", "new", .. tail];
+        string[] desired = addsVideo ? ["c", "a", "b", "new", .. tail] : ["c", "a", "b", .. tail];
 
         await writer.ReconcileAsync(Account, "owned", desired, expected, default);
 
-        Assert.Equal(["targets", "videos", "metadata", "delete", "move", "insert"], wire.Calls);
-        Assert.Equal(["item-2", "item-3"], wire.Targets);
-        Assert.Equal(["a", "c"], wire.Videos);
+        if (addsVideo)
+        {
+            Assert.Equal(["metadata", "items", "items", "items", "videos", "metadata", "delete", "move", "insert"], wire.Calls);
+            Assert.Empty(wire.Targets);
+            Assert.Equal(["a", "b", "c", "tail"], wire.Videos);
+            Assert.Equal([("new", 3)], wire.Inserts);
+        }
+        else
+        {
+            Assert.Equal(["targets", "videos", "metadata", "delete", "move"], wire.Calls);
+            Assert.Equal(["item-2", "item-3"], wire.Targets);
+            Assert.Equal(["a", "c"], wire.Videos);
+            Assert.Empty(wire.Inserts);
+        }
         Assert.Equal("item-2", wire.Deleted);
         Assert.Equal([("item-3", 0)], wire.Moves);
-        Assert.Equal([("new", 3)], wire.Inserts);
         var verified = await provider.CaptureAsync(Account, "owned", default);
         Assert.Equal(desired, verified.Membership.Tracks.Select(track => track.ExternalId));
-        Assert.Equal(["item-3", "item-0", "item-1", "inserted-0"],
+        Assert.Equal(addsVideo ? ["item-3", "item-0", "item-1", "inserted-0"] : ["item-3", "item-0", "item-1", "item-4"],
             verified.Membership.Tracks.Take(4).Select(track => track.RemoteItemId));
     }
 
@@ -87,7 +99,7 @@ public sealed partial class YouTubePlaylistWriterTests
     [InlineData(null, null)]
     [InlineData("owner", "destination_unavailable")]
     [InlineData("count", "remote_changed")]
-    public async Task ReconcileAsync_RecentAppendOnlyChecksOwnedMetadata(string? drift, string? code)
+    public async Task ReconcileAsync_RecentAppendChecksMembershipAndOwnedMetadata(string? drift, string? code)
     {
         await using var db = CreateOpaqueMembershipDb();
         var wire = new EditWire(["a", "b", "a"]);
@@ -100,7 +112,7 @@ public sealed partial class YouTubePlaylistWriterTests
         if (code is null)
         {
             await write();
-            Assert.Equal(["metadata", "insert"], wire.Calls);
+            Assert.Equal(["metadata", "items", "videos", "metadata", "insert"], wire.Calls);
             Assert.Equal([("new", 3)], wire.Inserts);
         }
         else
@@ -108,6 +120,29 @@ public sealed partial class YouTubePlaylistWriterTests
             Assert.Equal(code, (await Assert.ThrowsAsync<PlatformApiException>(write)).Code);
             Assert.Equal(["metadata"], wire.Calls);
         }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ReconcileAsync_RejectsAnAdditionAlreadyInsertedWithoutMetadataChange(bool withMoveAndDelete, bool duplicate)
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var wire = new EditWire(withMoveAndDelete ? ["a", "b", "c", "c"] : ["a", "b"]);
+        var writer = await CreateWireWriterAsync(db, wire);
+        var expected = wire.Capture();
+        var addition = duplicate ? "a" : "new";
+        wire.ReplaceSlotWithoutMetadataChange(1, addition);
+        string[] desired = withMoveAndDelete ? ["c", "a", "b", addition] : ["a", "b", addition];
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            writer.ReconcileAsync(Account, "owned", desired, expected, default));
+
+        Assert.Equal("remote_changed", failure.Code);
+        Assert.Empty(wire.Inserts);
+        Assert.Empty(wire.Moves);
+        Assert.Null(wire.Deleted);
     }
 
     [Theory]

@@ -194,6 +194,42 @@ public sealed partial class PlaylistAppendRecoveryTests
         await AssertStableBatchAsync(scope, provider, clock, recovered, held: true);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Sync_YouTubeRestartDistinguishesAnUnsentInsertFromAnUnknownResponse(bool requestStarted)
+    {
+        await using var scope = await Scope.CreateAsync("youtube", relational: true);
+        var (provider, ids) = await SeedYouTubeBatchAsync(scope, held: true, count: 3);
+        var clock = BatchClock();
+        provider.InterruptBeforeNextRequest = !requestStarted;
+
+        var interrupted = await RunFreshSyncAsync(scope, provider, clock);
+
+        var saved = Assert.IsType<PlaylistSyncBaseline>(PlaylistSyncBaseline.Parse(interrupted.PendingWriteJson));
+        var append = Assert.IsType<PlaylistAppendCheckpoint>(saved.TrackWrite!.Append);
+        Assert.Equal(!requestStarted, append.BetweenInserts);
+        Assert.Single(append.InsertedItemIds!);
+        Assert.Equal(ids[..1], provider.Remote.Tracks.Skip(provider.Original.Tracks.Count).Select(slot => slot.ExternalId));
+        clock.Advance(Assert.IsType<DateTimeOffset>(interrupted.NextAttemptAt) - clock.GetUtcNow());
+
+        var recovered = await RunFreshSyncAsync(scope, provider, clock, scheduled: true);
+
+        if (requestStarted)
+        {
+            Assert.Equal(("error", PlaylistSyncIssue.WriteUncertain), (recovered.LastSyncStatus, recovered.LastSyncIssueCode));
+            Assert.Equal(interrupted.PendingWriteJson, recovered.PendingWriteJson);
+            Assert.Single(provider.Batches);
+            Assert.Equal(ids[..2], provider.AttemptedInserts);
+            return;
+        }
+        Assert.Equal(2, provider.Batches.Count);
+        AssertBatch(provider.Batches[1], ids[1..], 2);
+        Assert.Equal(ids, provider.AttemptedInserts);
+        await AssertAcceptedBatchStateAsync(scope, provider, recovered, held: true);
+        await AssertStableBatchAsync(scope, provider, clock, recovered, held: true);
+    }
+
     private static FakeTimeProvider BatchClock()
         => new(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
 
@@ -326,6 +362,7 @@ public sealed partial class PlaylistAppendRecoveryTests
         public (int Captures, int Materializations, int WriterPreflights) Reads => (_captures, _materializations, _preflights);
         public string? RejectInsertFor { get; set; }
         public string? LoseResponseOn { get; set; }
+        public bool? InterruptBeforeNextRequest { get; set; }
         public bool ReturnStaleConfirmation { get; set; }
         public List<Batch> Batches { get; } = [];
         public List<string> AttemptedInserts { get; } = [];
@@ -382,7 +419,21 @@ public sealed partial class PlaylistAppendRecoveryTests
             Batches.Add(batch);
             foreach (var id in ids)
             {
+                if (batch.Checkpoints.Count > 0)
+                {
+                    if (InterruptBeforeNextRequest is true)
+                    {
+                        InterruptBeforeNextRequest = null;
+                        throw new HttpRequestException("Stopped between requests.");
+                    }
+                    await beforeSend(ct);
+                }
                 AttemptedInserts.Add(id);
+                if (batch.Checkpoints.Count > 0 && InterruptBeforeNextRequest is false)
+                {
+                    InterruptBeforeNextRequest = null;
+                    throw new HttpRequestException("The next insert may have reached YouTube.");
+                }
                 if (id == RejectInsertFor)
                 {
                     RejectInsertFor = null;

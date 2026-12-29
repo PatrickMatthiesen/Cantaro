@@ -118,7 +118,11 @@ internal static class PlaylistAppendPlan
         PlaylistAppendCheckpoint append, PlaylistRemoteSnapshot after)
     {
         var originalIds = append.SlotIds.ToHashSet(StringComparer.Ordinal);
-        var requestedIds = pending.Items.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
+        var confirmed = append.InsertedItemIds ?? (append.Confirmation is { } id ? [id] : []);
+        // A crash between requests leaves an exact confirmed prefix. Even if
+        // a later song appeared independently, Cantaro never sent it.
+        var requestedCount = append.BetweenInserts ? confirmed.Length : pending.Items.Count;
+        var requestedIds = pending.Items.Take(requestedCount).Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
         var originalPosition = 0;
         var independentAddition = false;
         foreach (var slot in after.Tracks)
@@ -138,10 +142,9 @@ internal static class PlaylistAppendPlan
         }
         if (originalPosition != write.Before.Length) return null;
 
-        var confirmed = append.InsertedItemIds ?? (append.Confirmation is { } id ? [id] : []);
         var matches = after.Tracks.ToLookup(slot => slot.ExternalId, StringComparer.Ordinal);
-        var observed = new List<PlaylistRemoteTrack>(pending.Items.Count);
-        for (var index = 0; index < pending.Items.Count; index++)
+        var observed = new List<PlaylistRemoteTrack>(requestedCount);
+        for (var index = 0; index < requestedCount; index++)
         {
             var candidates = matches[pending.Items[index].ExternalId!];
             if (!candidates.Any())
@@ -162,7 +165,7 @@ internal static class PlaylistAppendPlan
 
         // An absent next item after a timeout may still appear on a later read.
         if (observed.Count == 0
-            || observed.Count == confirmed.Length && observed.Count < pending.Items.Count && !append.Rejected) return null;
+            || observed.Count == confirmed.Length && observed.Count < requestedCount && !append.Rejected) return null;
         return observed;
     }
 
@@ -243,6 +246,8 @@ internal static class PlaylistAppendPlan
 
     private static bool ValidConfirmation(string service, PlaylistSyncBaseline pending, PlaylistAppendCheckpoint append)
     {
+        if (append.BetweenInserts && (append.Rejected || append.InsertedItemIds is not { Length: > 0 } prefix
+            || prefix.Length >= pending.Items.Count)) return false;
         if (append.InsertedItemIds is { } inserted)
             return service == "youtube" && append.Confirmation is null && inserted.Length <= pending.Items.Count
                 && HasStableSlots(append.SlotIds.Concat(inserted));

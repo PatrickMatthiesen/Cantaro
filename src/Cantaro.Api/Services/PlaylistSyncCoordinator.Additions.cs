@@ -170,9 +170,19 @@ public sealed partial class PlaylistSyncCoordinator
         var prepared = false;
         async Task BeforeSendAsync(CancellationToken token)
         {
+            if (prepared)
+            {
+                if (pending.TrackWrite is not { Append: { BetweenInserts: true } next } write)
+                    throw PlaylistWritePreflight.RemoteChanged();
+                // Clear the safe restart point under the same lease and source
+                // checks before another insert can reach YouTube.
+                var sending = pending with { TrackWrite = write with { Append = next with { BetweenInserts = false } } };
+                await InstallIntentAsync(playlist, read, revision, sending, token, link.PendingWriteJson);
+                pending = sending;
+                return;
+            }
             // HTTP preflight can take long enough to change either the entry
             // or its permission. Recheck both before committing the intent.
-            if (prepared) throw PlaylistWritePreflight.RemoteChanged();
             var current = await SourceWriteScope(playlist, read, revision, earlierIntent)
                 .AsNoTracking().Include(item => item.ConnectedServiceAccount).SingleOrDefaultAsync(token)
                 ?? throw PlaylistWritePreflight.RemoteChanged();
@@ -202,10 +212,10 @@ public sealed partial class PlaylistSyncCoordinator
             var write = pending.TrackWrite!;
             var append = write.Append!;
             var inserted = append.InsertedItemIds;
-            if (!prepared || string.IsNullOrWhiteSpace(id) || completed != (inserted?.Length ?? 0) + 1)
+            if (!prepared || append.BetweenInserts || string.IsNullOrWhiteSpace(id) || completed != (inserted?.Length ?? 0) + 1)
                 throw new PlatformApiException("playlist_verification_failed", "Cantaro could not verify the added songs.", 502);
             append = inserted is null ? append with { Confirmation = id }
-                : append with { InsertedItemIds = [.. inserted, id] };
+                : append with { InsertedItemIds = [.. inserted, id], BetweenInserts = completed < ids.Length };
             if (link.Service == "youtube" && completed == ids.Length)
             {
                 write = write with { YouTubeAcceptedAt = clock.GetUtcNow() };
@@ -222,8 +232,6 @@ public sealed partial class PlaylistSyncCoordinator
             // Always retain a returned ID, even if cancellation arrives after
             // the request. The next insert requires a current lease.
             await db.SaveChangesAsync(CancellationToken.None);
-            if (inserted is not null && completed < ids.Length)
-                await RequireCurrentIntentAsync(playlist, read, revision, token);
         }
 
         try

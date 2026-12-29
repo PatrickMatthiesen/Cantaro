@@ -168,6 +168,11 @@ public sealed partial class PlaylistAppendRecoveryTests
 
         var onlyConfirmed = WithTracks(proof.After, [.. proof.Before.Tracks, first]);
         Assert.Null(proof.Verify(confirmed, onlyConfirmed));
+        var between = WithCheckpoint(pending, checkpoint with { BetweenInserts = true });
+        AssertRecovered(between, onlyConfirmed, first);
+        // A matching song added independently cannot be attributed to an unsent request.
+        AssertRecovered(between, after, first);
+        Assert.Null(proof.Verify(between, proof.Before));
         AssertRecovered(WithCheckpoint(pending, checkpoint with { Rejected = true }), onlyConfirmed, first);
         Assert.Null(proof.Verify(pending, onlyConfirmed with { Revision = null }));
         AssertRecovered(pending, onlyConfirmed, first);
@@ -199,6 +204,8 @@ public sealed partial class PlaylistAppendRecoveryTests
         Assert.All(new[]
         {
             checkpoint with { InsertedItemIds = null },
+            checkpoint with { InsertedItemIds = [], BetweenInserts = true },
+            checkpoint with { InsertedItemIds = [first.RemoteItemId!], Rejected = true, BetweenInserts = true },
             checkpoint with { InsertedItemIds = [first.RemoteItemId!, first.RemoteItemId!] },
             checkpoint with { InsertedItemIds = [second.RemoteItemId!, first.RemoteItemId!] },
             checkpoint with { InsertedItemIds = [proof.Before.Tracks[0].RemoteItemId!] },

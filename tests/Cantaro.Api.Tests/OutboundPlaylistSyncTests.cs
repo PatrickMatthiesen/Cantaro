@@ -5,6 +5,7 @@ using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -465,6 +466,125 @@ public sealed class OutboundPlaylistSyncTests
         Assert.Equal(1, completed.ProcessedPlaylistCount);
         Assert.Equal("unmatched_tracks", Assert.Single(SyncJobsController.ToResponse(completed).Results).ErrorCode);
         Assert.Equal(26, provider.Resolutions);
+    }
+
+    [Fact]
+    public async Task ExportJob_ResumesAutomaticMatchingWithAutomaticSyncDisabled()
+    {
+        await using var db = CreateDb();
+        var (playlist, link, _) = await SeedLinkedJobAsync(db, export: true, trackCount: 26);
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var provider = new CoordinatorPlatform();
+        var peerProvider = new CoordinatorPlatform { Service = "spotify" };
+        var writer = new RecordingWriter();
+        var peerWriter = new RecordingWriter { PlatformId = "spotify" };
+        var coordinator = new PlaylistSyncCoordinator(db, [provider, peerProvider], [writer, peerWriter], clock,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        playlist.SyncEnabled = true;
+        playlist.NextSyncAt = clock.GetUtcNow();
+        await db.SaveChangesAsync();
+
+        await coordinator.RunScheduledPlaylistAsync(playlist.UserId, playlist.Id, default);
+        Assert.True(link.AutomaticAttempt);
+        Assert.Equal("pending", link.LastSyncStatus);
+        Assert.NotNull(link.MatchingProgressJson);
+        Assert.Equal(25, provider.Resolutions);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        playlist.SyncEnabled = false;
+        var peer = new ServicePlaylistMapping
+        {
+            Id = Guid.NewGuid(), PlaylistId = playlist.Id, UserId = playlist.UserId,
+            ConnectedServiceAccountId = 100, ExternalAccountId = "spotify-account", Service = "spotify",
+            ServicePlaylistId = "peer", SyncMode = "bidirectional", LastSyncStatus = "pending",
+            NextAttemptAt = clock.GetUtcNow(), AutomaticAttempt = true
+        };
+        db.ConnectedServiceAccounts.Add(new ConnectedServiceAccount
+        {
+            Id = peer.ConnectedServiceAccountId, UserId = peer.UserId, Service = peer.Service,
+            ExternalAccountId = peer.ExternalAccountId
+        });
+        db.ServicePlaylistMappings.Add(peer);
+        await db.SaveChangesAsync();
+        var reads = provider.Reads;
+        await coordinator.RunScheduledLinkAsync(playlist.UserId, playlist.Id, link.Id, automaticEnabled: false, default);
+        Assert.Equal(reads, provider.Reads);
+
+        Assert.True(await CreateProcessor(db, provider, writer, coordinator).ProcessNextAsync(default));
+
+        var completed = await db.MusicSyncJobs.AsNoTracking().SingleAsync();
+        Assert.Equal(MusicSyncJobStatuses.Failed, completed.Status);
+        Assert.Equal(1, completed.ProcessedPlaylistCount);
+        Assert.Equal("unmatched_tracks", Assert.Single(SyncJobsController.ToResponse(completed).Results).ErrorCode);
+        Assert.Equal(26, provider.Resolutions);
+        Assert.False((await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(item => item.Id == link.Id)).AutomaticAttempt);
+        Assert.True((await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(item => item.Id == peer.Id)).AutomaticAttempt);
+        Assert.Equal(0, peerProvider.Reads);
+        Assert.Empty(peerWriter.Writes);
+    }
+
+    [Theory]
+    [InlineData("pending", false, true)]
+    [InlineData("error", true, true)]
+    [InlineData("rate_limited", false, true)]
+    [InlineData("quota_limited", true, true)]
+    [InlineData("pending", false, false)]
+    [InlineData("quota_limited", true, false)]
+    public async Task LinkedJob_TakesOverDeferredAutomaticAttemptWithEvidenceAndDeadlineIntact(
+        string status, bool checkpointed, bool export)
+    {
+        await using var db = CreateDb();
+        var (_, link, job) = await SeedLinkedJobAsync(db, export);
+        var retryAt = DateTimeOffset.UtcNow.AddHours(1);
+        link.AutomaticAttempt = true;
+        link.NextAttemptAt = retryAt;
+        link.LastSyncStatus = status;
+        link.LastSyncIssueCode = PlaylistSyncIssue.VerifyingChanges;
+        link.LastError = "Previous attempt";
+        link.AttemptCount = 3;
+        link.PendingWriteJson = new PlaylistSyncBaseline([]).Serialize();
+        link.MatchingProgressJson = "[]";
+        link.MatchingProcessedCount = 25;
+        link.MatchingTotalCount = 26;
+        if (checkpointed)
+        {
+            // The previous worker saved its mapping checkpoint, but left the attempt automatic.
+            var playlist = Assert.Single(JsonSerializer.Deserialize<MusicSyncJobPlaylist[]>(job.PlaylistsJson)!);
+            job.PlaylistsJson = JsonSerializer.Serialize(new[]
+            {
+                new { playlist.Id, playlist.Name, playlist.SongCount, playlist.CantaroPlaylistId,
+                    playlist.ExternalAccountId, MappingId = link.Id, RetryAt = DateTimeOffset.UtcNow.AddMinutes(-1) }
+            });
+        }
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var provider = new CoordinatorPlatform();
+        var writer = new RecordingWriter();
+
+        Assert.True(await CreateProcessor(db, provider, writer).ProcessNextAsync(default));
+        Assert.False(await CreateProcessor(db, provider, writer).ProcessNextAsync(default));
+
+        var queued = await db.MusicSyncJobs.AsNoTracking().SingleAsync();
+        Assert.Equal(MusicSyncJobStatuses.Queued, queued.Status);
+        Assert.Equal(0, queued.ProcessedPlaylistCount);
+        Assert.Null(queued.ResultsJson);
+        using var checkpoint = JsonDocument.Parse(queued.PlaylistsJson);
+        Assert.Equal(link.Id, checkpoint.RootElement[0].GetProperty("MappingId").GetGuid());
+        if (checkpointed) Assert.Equal(job.PlaylistsJson, queued.PlaylistsJson);
+        var resumed = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.False(resumed.AutomaticAttempt);
+        Assert.Equal(retryAt, resumed.NextAttemptAt);
+        Assert.Equal(status, resumed.LastSyncStatus);
+        Assert.Equal(link.AttemptCount, resumed.AttemptCount);
+        Assert.Equal(link.LastSyncIssueCode, resumed.LastSyncIssueCode);
+        Assert.Equal(link.LastError, resumed.LastError);
+        Assert.Equal(link.BaselineJson, resumed.BaselineJson);
+        Assert.Equal(link.PendingWriteJson, resumed.PendingWriteJson);
+        Assert.Equal(link.MatchingProgressJson, resumed.MatchingProgressJson);
+        Assert.Equal(link.MatchingProcessedCount, resumed.MatchingProcessedCount);
+        Assert.Equal(link.MatchingTotalCount, resumed.MatchingTotalCount);
+        Assert.Equal(0, provider.Reads);
+        Assert.Empty(writer.Writes);
     }
 
     [Fact]

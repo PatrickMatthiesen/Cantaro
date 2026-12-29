@@ -197,6 +197,54 @@ public sealed partial class SpotifyPlaylistWriterTests
         Assert.DoesNotContain(scope.Handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, true)]
+    [InlineData(HttpStatusCode.Forbidden, true)]
+    [InlineData(HttpStatusCode.TooManyRequests, true)]
+    [InlineData(HttpStatusCode.RequestTimeout, false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, false)]
+    public async Task ReconcileBatchesAsync_ClearsTheSendMarkerOnlyForDefiniteWireRejections(
+        HttpStatusCode status, bool rejected)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.Add("old");
+        scope.Handler.AppendRejectionStatus = status;
+        var writer = (ISpotifyPlaylistBatchWriter)scope.Writer;
+        var desired = Enumerable.Range(0, 105).Select(index => $"track{index}").ToArray();
+        var transitions = new List<string>();
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => writer.ReconcileBatchesAsync(
+            scope.Account, "playlist1", desired, CurrentSnapshot(scope.Handler), null,
+            (offset, revision) =>
+            {
+                Assert.Equal((100, "replace"), (offset, revision));
+                transitions.Add("acknowledged");
+                return Task.CompletedTask;
+            }, default,
+            beforeSend: offset =>
+            {
+                var methods = scope.Handler.Requests
+                    .Where(request => request.Path.EndsWith("/items", StringComparison.Ordinal))
+                    .Select(request => request.Method);
+                Assert.Equal(transitions.Count == 0 ? [] : new[] { HttpMethod.Put }, methods);
+                Assert.Equal(transitions.Count == 0 ? null : desired.Length, offset);
+                transitions.Add("sending");
+                return Task.CompletedTask;
+            },
+            onRejected: () =>
+            {
+                Assert.Equal(HttpMethod.Post, scope.Handler.Requests.Last().Method);
+                transitions.Add("rejected");
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal((int)status, failure.StatusCode);
+        Assert.Equal(rejected ? ["sending", "acknowledged", "sending", "rejected"]
+            : new[] { "sending", "acknowledged", "sending" }, transitions);
+        Assert.Equal(desired.Take(100), scope.Handler.TrackIds);
+        Assert.Single(scope.Handler.Requests, request => request.Method == HttpMethod.Post && request.Path.EndsWith("/items"));
+    }
+
     [Fact]
     public async Task ReconcileAsync_RereadsAfterAppliedAppendHasAmbiguousFailure()
     {
@@ -596,6 +644,7 @@ public sealed partial class SpotifyPlaylistWriterTests
         public bool FailNextAppendBeforeApplying { get; set; }
         public string? ReplaceResponse { get; set; }
         public bool RejectFirstAppendAfterApplying { get; set; }
+        public HttpStatusCode? AppendRejectionStatus { get; set; }
         public bool RejectFirstMetadata { get; set; }
         public Action? OnRefresh { get; set; }
         public string PlaylistName { get; set; } = "Songs";
@@ -765,6 +814,8 @@ public sealed partial class SpotifyPlaylistWriterTests
 
             if (request.Method == HttpMethod.Post && path == "/v1/playlists/playlist1/items")
             {
+                if (AppendRejectionStatus is { } status)
+                    return Json(status, new { error = new { status = (int)status } });
                 if (FailNextAppendBeforeApplying)
                 {
                     FailNextAppendBeforeApplying = false;

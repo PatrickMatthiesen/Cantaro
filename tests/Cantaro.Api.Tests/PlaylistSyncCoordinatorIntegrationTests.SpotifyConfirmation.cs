@@ -1,6 +1,7 @@
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -326,6 +327,173 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(target, spotify.Items);
         Assert.Equal(1, writer.ReconcileCount);
         Assert.Equal([0, 100, 200], writer.SpotifyAppliedOffsets);
+    }
+
+    [Theory]
+    [InlineData(100, false, false)]
+    [InlineData(200, true, false)]
+    [InlineData(200, false, true)]
+    public async Task SpotifyFullBatch_StalePrefixCannotAuthorizeReplayingAnUncertainSuffix(
+        int offset, bool resume, bool legacy)
+    {
+        var target = SpotifyBatchTarget();
+        await using var scenario = await CreateSpotifyBatchScenarioAsync(target);
+        var spotify = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        writer.FailSpotifyBatchAtOffset = offset;
+        if (resume)
+            await scenario.Coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+        writer.ApplyFailedSpotifyBatch = true;
+
+        await scenario.Coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+
+        var intent = Assert.IsType<PlaylistSyncBaseline>(PlaylistSyncBaseline.Parse(scenario.Mapping("spotify").PendingWriteJson));
+        var write = Assert.IsType<PlaylistTrackWrite>(intent.TrackWrite);
+        var checkpoint = Assert.IsType<SpotifyPlaylistWriteCheckpoint>(write.SpotifyCheckpoint);
+        Assert.Equal(offset, checkpoint.Offset);
+        Assert.True(write.SpotifyBatchInFlight);
+        var applied = spotify.Items.ToArray();
+        var writes = writer.ReconcileCount;
+        Assert.Equal(target.Take(offset + 100), applied);
+        if (legacy)
+        {
+            scenario.Mapping("spotify").PendingWriteJson = (intent with
+                { TrackWrite = write with { SpotifyBatchInFlight = null, SpotifyAppendInFlight = null } }).Serialize();
+            await scenario.SaveAsync();
+        }
+        var failed = await ReadConfirmationLinkAsync(scenario);
+        var entries = await ConfirmationEntriesAsync(scenario);
+        var actualRevision = spotify.Revision;
+        spotify.BeforeRead = (_, _) =>
+        {
+            spotify.Items = [.. target.Take(offset)];
+            spotify.Revision = checkpoint.Revision;
+            return Task.CompletedTask;
+        };
+        writer.FailSpotifyBatchAtOffset = null;
+        scenario.Db.ChangeTracker.Clear();
+
+        await scenario.Coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+
+        var blocked = await ReadConfirmationLinkAsync(scenario);
+        Assert.Equal("write_uncertain", blocked.LastSyncIssueCode);
+        Assert.Equal(failed.PendingWriteJson, blocked.PendingWriteJson);
+        Assert.Equal(failed.BaselineJson, blocked.BaselineJson);
+        Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+        Assert.Equal(writes, writer.ReconcileCount);
+
+        spotify.BeforeRead = null;
+        spotify.Items = [.. applied];
+        spotify.Revision = actualRevision;
+        await scenario.Coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+
+        Assert.Equal("write_uncertain", (await ReadConfirmationLinkAsync(scenario)).LastSyncIssueCode);
+        Assert.Equal(writes, writer.ReconcileCount);
+        Assert.Equal(applied, spotify.Items);
+        Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+    }
+
+    [Theory]
+    [InlineData("previous snapshot", false)]
+    [InlineData("previous items", false)]
+    [InlineData("both", true)]
+    public async Task SpotifyFullBatch_ConfirmsAfterTheImmediatelyPrecedingBatchStopsShowing(
+        string staleView, bool resume)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var target = SpotifyBatchTarget();
+        await using var scenario = await CreateSpotifyBatchScenarioAsync(target);
+        var spotify = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        var coordinator = new PlaylistSyncCoordinator(scenario.Db, [spotify], [writer], clock,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        if (resume)
+        {
+            writer.FailSpotifyBatchAtOffset = 200;
+            await coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+            writer.FailSpotifyBatchAtOffset = null;
+        }
+        var entries = await ConfirmationEntriesAsync(scenario);
+        const string precedingRevision = "write-2";
+        const string finalRevision = "write-3";
+        spotify.BeforeRead = (_, _) =>
+        {
+            if (writer.SpotifyAppliedOffsets.Count == 3)
+            {
+                if (staleView != "previous items") spotify.Revision = precedingRevision;
+                if (staleView != "previous snapshot") spotify.Items = [.. target.Take(200)];
+            }
+            return Task.CompletedTask;
+        };
+
+        await coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+
+        var pending = await ReadConfirmationLinkAsync(scenario);
+        var write = PlaylistSyncBaseline.Parse(pending.PendingWriteJson)?.TrackWrite;
+        Assert.NotNull(write);
+        Assert.False(write.SpotifyBatchInFlight);
+        Assert.Equal(finalRevision, write.SpotifyCheckpoint?.Revision);
+        Assert.Equal(new SpotifyPlaylistBatchView(precedingRevision, 200, null), write.SpotifyCheckpoint?.BeforeFinalBatch);
+        AssertSpotifyConfirmationPending(pending, clock.GetUtcNow().AddSeconds(1));
+        Assert.Equal([0, 100, 200], writer.SpotifyAppliedOffsets);
+        var writes = writer.ReconcileCount;
+
+        spotify.BeforeRead = null;
+        spotify.Items = [.. target];
+        spotify.Revision = finalRevision;
+        scenario.Db.ChangeTracker.Clear();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await coordinator.RunScheduledLinkAsync(scenario.Playlist.UserId, scenario.Playlist.Id, pending.Id, automaticEnabled: true, default);
+
+        var settled = await ReadConfirmationLinkAsync(scenario);
+        Assert.Equal("success", settled.LastSyncStatus);
+        Assert.Null(settled.PendingWriteJson);
+        Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+        await AssertSpotifyConfirmationReceiptAsync(scenario, settled, finalRevision, target);
+        Assert.Equal(writes, writer.ReconcileCount);
+        Assert.Equal([0, 100, 200], writer.SpotifyAppliedOffsets);
+    }
+
+    [Fact]
+    public async Task SpotifyFullBatch_ConfirmsAnExactLegacyFinalCheckpointWithoutAnAcceptanceTime()
+    {
+        var target = SpotifyBatchTarget();
+        await using var scenario = await CreateSpotifyBatchScenarioAsync(target);
+        var spotify = scenario.Provider("spotify");
+        var writer = scenario.Writer("spotify");
+        spotify.BeforeRead = (_, _) =>
+        {
+            if (writer.SpotifyAppliedOffsets.Count == 3) spotify.Revision = "before";
+            return Task.CompletedTask;
+        };
+        await scenario.Coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+
+        var link = scenario.Mapping("spotify");
+        var intent = Assert.IsType<PlaylistSyncBaseline>(PlaylistSyncBaseline.Parse(link.PendingWriteJson));
+        var write = Assert.IsType<PlaylistTrackWrite>(intent.TrackWrite);
+        var final = Assert.IsType<SpotifyPlaylistWriteCheckpoint>(write.SpotifyCheckpoint);
+        link.PendingWriteJson = (intent with
+        {
+            TrackWrite = write with
+            {
+                SpotifyAcceptedAt = null,
+                SpotifyBatchInFlight = null,
+                SpotifyCheckpoint = final with { BeforeFinalBatch = null }
+            }
+        }).Serialize();
+        await scenario.SaveAsync();
+        scenario.Db.ChangeTracker.Clear();
+        spotify.BeforeRead = null;
+        spotify.Revision = final.Revision;
+
+        await scenario.Coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "spotify", default);
+
+        var settled = await ReadConfirmationLinkAsync(scenario);
+        Assert.Equal("success", settled.LastSyncStatus);
+        Assert.Null(settled.PendingWriteJson);
+        Assert.Equal(target, spotify.Items);
+        Assert.Equal(1, writer.ReconcileCount);
+        await AssertSpotifyConfirmationReceiptAsync(scenario, settled, final.Revision, target);
     }
 
     private static async Task<Scenario> CreateSpotifyConfirmationScenarioAsync(FakeTimeProvider clock)

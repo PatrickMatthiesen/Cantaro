@@ -58,7 +58,7 @@ public sealed class MusicSyncJobProcessor(
                 if (next?.MappingId is { } mappingId && checkpoint.ConnectedServiceAccountId is { } accountId
                     && !string.IsNullOrWhiteSpace(next.ExternalAccountId)
                     && next.ExternalAccountId == checkpoint.CurrentExternalAccountId
-                    && await outboundSync.IsJobLinkAwaitingSyncAsync(
+                    && await outboundSync.IsJobWaitingForSchedulerAsync(
                         new(checkpoint.UserId, accountId, next.ExternalAccountId), checkpoint.Service, mappingId,
                         next.CantaroPlaylistId, DestinationId(next), IncompatibleMode(next), cancellationToken))
                     continue;
@@ -182,7 +182,7 @@ public sealed class MusicSyncJobProcessor(
                 if (playlist.MappingId is not null)
                 {
                     link = await FindCheckpointLinkAsync(dispatchAccount, job.Service, playlist, cancellationToken);
-                    if (OutboundPlaylistSyncService.IsAwaitingSync(link)) return didWork;
+                    if (link is { AutomaticAttempt: false } && OutboundPlaylistSyncService.IsAwaitingSync(link)) return didWork;
                 }
 
                 if (!didWork)
@@ -205,6 +205,12 @@ public sealed class MusicSyncJobProcessor(
                             playlists[index] = playlist with { MappingId = recordedId, RetryAt = null };
                             job.PlaylistsJson = JsonSerializer.Serialize(playlists);
                         }, cancellationToken);
+                    else if (link is { AutomaticAttempt: true } && OutboundPlaylistSyncService.IsAwaitingSync(link))
+                    {
+                        await outboundSync.StartLinkedJobAsync(link, recordLink: null,
+                            cancellationToken, continuationOnly: true);
+                        link = await FindCheckpointLinkAsync(dispatchAccount, job.Service, playlist, cancellationToken);
+                    }
 
                     if (OutboundPlaylistSyncService.IsAwaitingSync(link))
                     {

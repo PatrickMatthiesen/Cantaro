@@ -143,13 +143,14 @@ public sealed partial class YouTubePlaylistWriterTests
         {
             Assert.Equal(cancellation.Token, ct);
             Assert.Equal(1, client.ReadCount);
-            Assert.Equal(0, client.WriteCount);
+            Assert.Equal(checkpoints.Count, prepared);
+            Assert.Equal(checkpoints.Count, client.WriteCount);
             prepared++;
             return Task.CompletedTask;
         }, (count, itemId, ct) =>
         {
             Assert.Equal(cancellation.Token, ct);
-            Assert.Equal(1, prepared);
+            Assert.Equal(count, prepared);
             Assert.Equal(checkpoints.Count + 1, count);
             Assert.Equal(count, client.WriteCount);
             Assert.Equal(client.ItemIds[^1], itemId);
@@ -157,7 +158,7 @@ public sealed partial class YouTubePlaylistWriterTests
             return Task.CompletedTask;
         }, cancellation.Token);
 
-        Assert.Equal(1, prepared);
+        Assert.Equal(3, prepared);
         Assert.Equal(1, client.ReadCount);
         Assert.Equal(["item-3", "item-4", "item-5"], checkpoints);
         Assert.Equal(["item-0", "item-1", "item-2", .. checkpoints], client.ItemIds);
@@ -225,7 +226,7 @@ public sealed partial class YouTubePlaylistWriterTests
     [InlineData(true, false, false)]
     [InlineData(false, true, false)]
     [InlineData(true, true, true)]
-    public async Task Append_UsesMetadataOnlyForRecentCoordinatorBatches(bool batch, bool recent, bool staleRevision)
+    public async Task Append_ReadsExactSlotsOnceBeforeAnyInsert(bool batch, bool recent, bool staleRevision)
     {
         await using var db = CreateOpaqueMembershipDb();
         var wire = new AppendWire { Revision = staleRevision ? "changed" : "etag" };
@@ -240,7 +241,7 @@ public sealed partial class YouTubePlaylistWriterTests
             var failure = await Assert.ThrowsAsync<PlatformApiException>(() => writer.AppendBatchAsync(
                 Account, "owned", ["new-one"], expected, NeverPrepare, NeverCheckpoint, default));
             Assert.Equal("remote_changed", failure.Code);
-            Assert.Equal(["metadata"], wire.Calls);
+            Assert.Equal(["items", "metadata"], wire.Calls);
         }
         else if (batch)
         {
@@ -253,9 +254,8 @@ public sealed partial class YouTubePlaylistWriterTests
                 }, default);
 
             Assert.Equal(["item-1", "item-2"], newItems);
-            string[] calls = recent ? ["metadata", "insert", "insert"]
-                : ["metadata", "items", "videos", "metadata", "insert", "insert"];
-            Assert.Equal(calls, wire.Calls);
+            if (recent) Assert.Equal(["items", "metadata", "insert", "insert"], wire.Calls);
+            else Assert.Equal(["metadata", "items", "videos", "metadata", "insert", "insert"], wire.Calls);
             Assert.Equal(2, wire.ClientCount);
         }
         else
@@ -264,6 +264,36 @@ public sealed partial class YouTubePlaylistWriterTests
             Assert.Equal("item-1", itemId);
             Assert.Equal(["metadata", "items", "videos", "metadata", "insert"], wire.Calls);
         }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(51)]
+    public async Task AppendBatchAsync_RejectsAnAdditionAlreadyInsertedWithoutMetadataChange(int itemCount)
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var wire = new EditWire([.. Enumerable.Repeat("a", itemCount - 1), "b"]);
+        IYouTubeAppendBatchWriter writer = await CreateWireWriterAsync(db, wire);
+        var expected = wire.Capture();
+        wire.ReplaceSlotWithoutMetadataChange(itemCount - 1, "new-two");
+        var prepared = 0;
+        var checkpoints = 0;
+
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => writer.AppendBatchAsync(
+            Account, "owned", ["new-one", "new-two"], expected, _ =>
+            {
+                prepared++;
+                return Task.CompletedTask;
+            }, (_, _, _) =>
+            {
+                checkpoints++;
+                return Task.CompletedTask;
+            }, default));
+
+        Assert.Equal("remote_changed", failure.Code);
+        Assert.Equal(0, prepared);
+        Assert.Equal(0, checkpoints);
+        Assert.Empty(wire.Inserts);
     }
 
     [Theory]

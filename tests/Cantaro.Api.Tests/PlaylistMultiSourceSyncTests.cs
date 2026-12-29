@@ -1843,6 +1843,11 @@ public sealed partial class PlaylistMultiSourceSyncTests : PlaylistUnmatchedRevi
 
         public sealed record AppliedEdit(SlotState Target, int? MoveTo);
 
+        public void SetSlotAvailability(string remoteItemId, string videoId, bool isAvailable)
+            => ChangeTracks(Remote.Tracks.Select(slot => slot.RemoteItemId == remoteItemId
+                ? slot with { IsAvailable = isAvailable, ExternalId = isAvailable ? videoId : $"!unavailable:{remoteItemId}" }
+                : slot).ToArray());
+
         public Task<PlaylistRemoteSnapshot?> ConfirmEditsAsync(PlatformAccountContext account, string playlistId,
             PlaylistRemoteSnapshot expected, IReadOnlyList<PlaylistRemoteTrack> projected, CancellationToken ct)
         {

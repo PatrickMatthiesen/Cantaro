@@ -32,7 +32,7 @@ public sealed class OutboundPlaylistSyncService(
     {
         var linked = await PrepareJobExportAsync(account, service, playlistId, requestedDestinationId, cancellationToken);
         ThrowIfCooldown(linked, service);
-        await StartLinkedJobAsync(linked, null, cancellationToken);
+        await StartLinkedJobAsync(linked, recordLink: null, cancellationToken);
         var outcome = await FindJobLinkAsync(account, service, linked.Id, playlistId, linked.ServicePlaylistId, cancellationToken);
         ThrowIfCooldown(outcome, service);
         if (outcome?.LastSyncStatus == "reconnect_required")
@@ -49,12 +49,12 @@ public sealed class OutboundPlaylistSyncService(
         string? remoteId, CancellationToken ct)
         => JobLinks(account, service, mappingId, playlistId, remoteId).SingleOrDefaultAsync(ct);
 
-    internal Task<bool> IsJobLinkAwaitingSyncAsync(
+    internal Task<bool> IsJobWaitingForSchedulerAsync(
         PlatformAccountContext account, string service, Guid mappingId, Guid? playlistId,
         string? remoteId, string incompatibleMode, CancellationToken ct)
         => JobLinks(account, service, mappingId, playlistId, remoteId).AnyAsync(link =>
             link.SyncMode != incompatibleMode && link.State == "active" && link.NextAttemptAt != null
-            && AwaitingStatuses.Contains(link.LastSyncStatus!), ct);
+            && !link.AutomaticAttempt && AwaitingStatuses.Contains(link.LastSyncStatus!), ct);
 
     private IQueryable<ServicePlaylistMapping> JobLinks(
         PlatformAccountContext account, string service, Guid? mappingId, Guid? playlistId, string? remoteId)
@@ -78,8 +78,9 @@ public sealed class OutboundPlaylistSyncService(
     }
 
     internal async Task StartLinkedJobAsync(
-        ServicePlaylistMapping link, Action? recordLink, CancellationToken ct)
+        ServicePlaylistMapping link, Action? recordLink, CancellationToken ct, bool continuationOnly = false)
     {
+        var scheduled = false;
         await coordinator.WithPlaylistLeaseAsync(link.UserId, link.PlaylistId, async token =>
         {
             var account = new PlatformAccountContext(link.UserId, link.ConnectedServiceAccountId, link.ExternalAccountId);
@@ -87,14 +88,33 @@ public sealed class OutboundPlaylistSyncService(
             if (current is not { State: "active" } || current.SyncMode != link.SyncMode)
                 throw new PlatformApiException("playlist_link_unavailable", "Review this platform link before syncing it.", 409);
 
+            var awaiting = IsAwaitingSync(current);
+            var takeOver = awaiting && current.AutomaticAttempt;
+            // A scheduler may have advanced the link since the worker read its checkpoint.
+            if (continuationOnly && !takeOver) return;
+
             // Save the job checkpoint with the queued link so a restarted worker can
             // observe the result without resetting attempts or matching progress.
             recordLink?.Invoke();
-            if (IsAwaitingSync(current))
+            if (awaiting)
+            {
+                if (takeOver)
+                {
+                    // Change only who requested the continuation. Its evidence and deadline
+                    // still belong to the same attempt.
+                    var tracked = dbContext.ServicePlaylistMappings.Local.FindEntry(current.Id)?.Entity
+                        ?? dbContext.ServicePlaylistMappings.Attach(current).Entity;
+                    var automatic = dbContext.Entry(tracked).Property(item => item.AutomaticAttempt);
+                    automatic.CurrentValue = false;
+                    automatic.IsModified = true;
+                }
                 await dbContext.SaveChangesAsync(token);
+            }
             else
                 await coordinator.QueueAsync(link.UserId, link.PlaylistId, link.Service, token);
+            scheduled = true;
         }, ct);
+        if (!scheduled) return;
 
         // The scheduled entry point rechecks the due time under its lease. It also
         // avoids a second provider read if the background scheduler finished first.

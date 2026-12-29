@@ -2500,7 +2500,8 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 
         public async Task ReconcileBatchesAsync(PlatformAccountContext account, string playlistId,
             IReadOnlyList<string> trackIds, PlaylistRemoteSnapshot expected, int? resumeOffset,
-            Func<int, string, Task> checkpoint, CancellationToken cancellationToken)
+            Func<int, string, Task> checkpoint, CancellationToken cancellationToken,
+            Func<int?, Task>? beforeSend = null, Func<Task>? onRejected = null)
         {
             if (PlatformId != "spotify" || provider.Revision is null)
             {
@@ -2518,6 +2519,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
                 var fail = offset == FailSpotifyBatchAtOffset;
                 if (fail && !ApplyFailedSpotifyBatch)
                     throw new HttpRequestException("Batch failed before it was applied.");
+                if (beforeSend is not null) await beforeSend(offset == 0 ? null : offset + batch.Length);
                 if (offset == 0) provider.Items.Clear();
                 provider.Items.AddRange(batch);
                 SpotifyAppliedOffsets.Add(offset);

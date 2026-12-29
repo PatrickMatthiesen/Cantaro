@@ -37,24 +37,27 @@ public sealed record PlaylistOrderComparison(string PreviewToken, IReadOnlyList<
         var owned = await db.PlaylistEntries.Where(entry => entry.PlaylistId == link.PlaylistId
                 && entry.OwnerUserId == link.UserId && entry.Playlist!.UserId == link.UserId)
             .OrderBy(entry => entry.Position).Select(entry => new { entry.Id, entry.Position }).ToArrayAsync(ct);
-        var rows = await (from snapshot in db.PlaylistSourceSnapshots
+        // Keep the header even when the owner emptied the playlist. Fetch
+        // its slots in the same statement so they cannot cross generations.
+        var source = await (from snapshot in db.PlaylistSourceSnapshots
             join playlist in db.Playlists on snapshot.PlaylistId equals playlist.Id
-            join slot in db.PlaylistSourceOccurrences on snapshot.MappingId equals slot.MappingId
             where snapshot.MappingId == link.Id && snapshot.Generation == generation && snapshot.IsClassified
                 && snapshot.UserId == link.UserId && playlist.UserId == link.UserId && playlist.Id == link.PlaylistId
-            orderby slot.Position
             select new
             {
-                playlist.SyncRevision, snapshot.ProviderRevision, snapshot.OccurrenceCount, slot.Position,
-                slot.ExternalId, slot.RemoteItemId, slot.IsAvailable, slot.EntryId
-            }).ToArrayAsync(ct);
-        if (rows.Length == 0 || rows.Length != rows[0].OccurrenceCount
-            || rows.Where((row, index) => row.Position != index).Any()) return null;
+                playlist.SyncRevision, snapshot.ProviderRevision, snapshot.OccurrenceCount,
+                Slots = db.PlaylistSourceOccurrences.Where(slot => slot.MappingId == snapshot.MappingId)
+                    .OrderBy(slot => slot.Position)
+                    .Select(slot => new { slot.Position, slot.ExternalId, slot.RemoteItemId, slot.IsAvailable, slot.EntryId })
+                    .ToArray()
+            }).AsSingleQuery().SingleOrDefaultAsync(ct);
+        if (source is null || source.Slots.Length != source.OccurrenceCount
+            || source.Slots.Where((row, index) => row.Position != index).Any()) return null;
 
         // Compare ranks among shared songs. A local-only song or an
         // unavailable video shifts positions without changing their order.
         var localIds = owned.Select(entry => entry.Id).ToHashSet();
-        var shared = rows.Where(row => row.EntryId is { } id && localIds.Contains(id))
+        var shared = source.Slots.Where(row => row.EntryId is { } id && localIds.Contains(id))
             .GroupBy(row => row.EntryId).Where(group => group.Count() == 1)
             .Select(group => group.Single()).Where(row => row.IsAvailable).ToArray();
         var sharedIds = shared.Select(row => row.EntryId!.Value).ToHashSet();
@@ -67,7 +70,7 @@ public sealed record PlaylistOrderComparison(string PreviewToken, IReadOnlyList<
         var fingerprint = JsonSerializer.SerializeToUtf8Bytes(new
         {
             link.Id, link.UserId, link.PlaylistId, link.ConnectedServiceAccountId, link.ExternalAccountId,
-            link.Service, link.ServicePlaylistId, link.SyncMode, owned, rows
+            link.Service, link.ServicePlaylistId, link.SyncMode, owned, source
         });
         return new(Convert.ToHexString(SHA256.HashData(fingerprint)), differences);
     }

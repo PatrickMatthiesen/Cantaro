@@ -153,7 +153,7 @@ public sealed partial class YouTubePlaylistWriterTests
 
             await ((IYouTubeAppendBatchWriter)writer).AppendBatchAsync(Account, "owned", ["c"], confirmed,
                 _ => Task.CompletedTask, (_, _, _) => Task.CompletedTask, default);
-            Assert.Equal(["metadata", "metadata", "insert"], wire.Calls);
+            Assert.Equal(["metadata", "items", "metadata", "insert"], wire.Calls);
         }
         else Assert.Null(confirmed);
     }
@@ -181,6 +181,9 @@ public sealed partial class YouTubePlaylistWriterTests
             };
 
         public void ReplaceItemId(int position, string id) => _slots[position] = _slots[position] with { Id = id };
+
+        public void ReplaceSlotWithoutMetadataChange(int position, string videoId)
+            => _slots[position] = new Slot($"replacement-{position}", videoId);
 
         protected override HttpMessageHandler CreateHandler(CreateHttpClientArgs args) => new Handler(this);
 

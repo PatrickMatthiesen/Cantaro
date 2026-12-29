@@ -212,15 +212,16 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
         var mutationStarted = false;
         try
         {
-            if (checkpoint is null || !await VerifyRecentAppendCaptureAsync(account, playlistId, expected, ct))
+            // A same-count replacement can add a video without changing playlist metadata.
+            if (checkpoint is null || !await VerifyRecentPlaylistAsync(account, playlistId, expected, null, ct))
                 await ReadExactSlotsAsync(account, playlistId, expected, ct);
 
             await using var session = await OpenWriteSessionAsync(account, expected.CapturedAccount, ct);
-            ct.ThrowIfCancellationRequested();
-            if (beforeSend is not null) await beforeSend(ct);
             string? lastInsertedId = null;
             for (var index = 0; index < videos.Length; index++)
             {
+                ct.ThrowIfCancellationRequested();
+                if (beforeSend is not null) await beforeSend(ct);
                 ct.ThrowIfCancellationRequested();
                 mutationStarted = true;
                 try
@@ -253,21 +254,6 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
         {
             throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.", ex);
         }
-    }
-
-    private async Task<bool> VerifyRecentAppendCaptureAsync(
-        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken ct)
-    {
-        if (GetRecentCapture(expected) is not { } capture)
-            return false;
-
-        // A recent complete read proves the existing slots. Metadata can detect that the read is stale.
-        var metadata = await capture.Service.GetOwnedPlaylistMetadataAsync(account, playlistId, ct);
-        if (metadata.Account != expected.CapturedAccount || metadata.Revision != expected.Revision
-            || metadata.ItemCount != expected.Tracks.Count || metadata.Name != expected.Name)
-            throw PlaylistWritePreflight.RemoteChanged();
-
-        return IsRecentCapture(capture.Timestamp);
     }
 
     private (YouTubeService Service, long Timestamp)? GetRecentCapture(PlaylistRemoteSnapshot expected)
@@ -401,21 +387,21 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
             var planned = PlanSlotEdits(slots, edits);
             var affectedIds = planned.Select(edit => edit.Item.Id).ToHashSet(StringComparer.Ordinal);
             var affected = slots.Where(item => affectedIds.Contains(item.Id)).ToArray();
-            if (await VerifyRecentEditTargetsAsync(account, playlistId, expected, affected, ct)) return planned;
+            if (await VerifyRecentPlaylistAsync(account, playlistId, expected, affected, ct)) return planned;
         }
 
         var current = await ReadExactSlotsAsync(account, playlistId, expected, ct);
         return PlanSlotEdits(current, edits);
     }
 
-    private async Task<bool> VerifyRecentEditTargetsAsync(
+    private async Task<bool> VerifyRecentPlaylistAsync(
         PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
-        IReadOnlyList<YouTubeWritablePlaylistItem> affected, CancellationToken ct)
+        IReadOnlyList<YouTubeWritablePlaylistItem>? editTargets, CancellationToken ct)
     {
-        if (GetRecentCapture(expected) is not { } capture || affected.Any(item => item.Id.Contains(',')))
+        if (GetRecentCapture(expected) is not { } capture || editTargets?.Any(item => item.Id.Contains(',')) == true)
             return false;
 
-        await capture.Service.VerifyPlaylistEditTargetsAsync(account, playlistId, expected, affected, ct);
+        await capture.Service.VerifyRecentPlaylistAsync(account, playlistId, expected, editTargets, ct);
         return IsRecentCapture(capture.Timestamp);
     }
 
@@ -684,7 +670,8 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
             if (GetRecentCapture(expected) is not null && retainedOccurrences is not { Count: > 0 }
                 && !string.IsNullOrWhiteSpace(expected.Name)
                 && !expected.Tracks.Any(track => !track.IsAvailable || track.ReadScope?.Held is not null)
-                && trackIds.All(IsVideoId) && GetExactSlotIds(account, playlistId, expected) is not null)
+                && trackIds.All(IsVideoId) && GetExactSlotIds(account, playlistId, expected) is not null
+                && !RequiresInsert(expected.Tracks, trackIds))
             {
                 var captured = GetCapturedSlots(expected);
                 var anchors = FindAnchors(captured, trackIds);
@@ -693,14 +680,9 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 // Only occurrences outside the anchors are moved or deleted. Verify their
                 // original positions and keep the same anchors for the write.
                 var affected = captured.Where(item => !anchoredIds.Contains(item.Id)).ToArray();
-                if (affected.Length <= ReconciliationTargetLimit && trackIds.Count - anchoredIds.Count <= ReconciliationTargetLimit)
-                {
-                    var verified = affected.Length > 0
-                        ? await VerifyRecentEditTargetsAsync(account, playlistId, expected, affected, ct)
-                        : trackIds.Count > captured.Length && anchors.Take(captured.Length).All(item => item is not null)
-                            && await VerifyRecentAppendCaptureAsync(account, playlistId, expected, ct);
-                    if (verified) return (captured, anchors);
-                }
+                if (affected.Length is > 0 and <= ReconciliationTargetLimit
+                    && await VerifyRecentPlaylistAsync(account, playlistId, expected, affected, ct))
+                    return (captured, anchors);
             }
 
             current = await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, ct);
@@ -722,6 +704,13 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 throw PlaylistWritePreflight.RemoteChanged();
         }
         return (current, null);
+    }
+
+    private static bool RequiresInsert(IReadOnlyList<PlaylistRemoteTrack> captured, IReadOnlyList<string> desired)
+    {
+        // Moves and deletes can keep the total size unchanged even when a video needs another occurrence.
+        var existing = captured.ToLookup(track => track.ExternalId, StringComparer.Ordinal);
+        return desired.GroupBy(id => id, StringComparer.Ordinal).Any(group => group.Count() > existing[group.Key].Count());
     }
 
     private static YouTubeWritablePlaylistItem?[] FindAnchors(

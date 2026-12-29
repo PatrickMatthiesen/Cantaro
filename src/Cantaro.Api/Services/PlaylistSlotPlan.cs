@@ -8,7 +8,8 @@ internal sealed record PlaylistSlotPlan(List<PlaylistSlotEdit> Edits, int[] Orde
 {
     internal static PlaylistSlotPlan Create(ServicePlaylistMapping link, PlaylistRemoteSnapshot snapshot,
         IReadOnlyList<PlaylistSyncItem> previous, IReadOnlyList<PlaylistSyncItem> observed,
-        IReadOnlyList<PlaylistEntry> local, IReadOnlySet<Guid> protectedEntries, bool allowMoves)
+        IReadOnlyList<PlaylistEntry> local, IReadOnlySet<Guid> protectedEntries, bool allowMoves,
+        IReadOnlyList<int>? repeatedRemovals = null)
     {
         var before = previous.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
         var current = observed.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
@@ -17,7 +18,7 @@ internal sealed record PlaylistSlotPlan(List<PlaylistSlotEdit> Edits, int[] Orde
         var repeated = snapshot.Tracks.GroupBy(slot => slot.ExternalId, StringComparer.Ordinal)
             .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
         var ranks = new Dictionary<int, int>();
-        var removals = new List<int>();
+        List<int> removals = repeatedRemovals is null ? [] : [.. repeatedRemovals];
         foreach (var slot in snapshot.Tracks)
         {
             if (!slot.IsAvailable || slot.ReadScope is { Held: not null } or { DeferredSpotify: not null }
@@ -49,6 +50,63 @@ internal sealed record PlaylistSlotPlan(List<PlaylistSlotEdit> Edits, int[] Orde
         foreach (var group in ranks.ToLookup(pair => pair.Value).Where(group => group.Count() > 1))
             foreach (var pair in group) ranks.Remove(pair.Key);
         return Arrange(snapshot.Tracks.Count, ranks, removals, allowMoves, link.Service == "spotify" ? 100 : 25);
+    }
+
+    internal static (List<int> Positions, bool Deferred) FindRepeatedYouTubeRemovals(ServicePlaylistMapping link,
+        PlaylistRemoteSnapshot snapshot, IReadOnlyList<PlaylistSyncItem> previous, IReadOnlyList<PlaylistSyncItem> observed,
+        IReadOnlyList<PlaylistEntry> local, IReadOnlySet<Guid> protectedEntries, bool canWrite)
+    {
+        var byVideo = snapshot.Tracks.ToLookup(slot => slot.ExternalId, StringComparer.Ordinal);
+        if (snapshot.UnavailableItemCount == 0 && !byVideo.Any(group => group.Count() > 1)) return ([], false);
+
+        var localIds = local.Select(entry => entry.Id).ToHashSet();
+        var protectedTracks = local.Where(entry => protectedEntries.Contains(entry.Id))
+            .Select(entry => entry.TrackId).OfType<Guid>().ToHashSet();
+        var oldByVideo = previous.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
+        var oldById = previous.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var oldByEntry = previous.ToLookup(item => item.DestinationBinding?.EntryId);
+        var currentById = observed.ToLookup(item => item.RemoteItemId, StringComparer.Ordinal);
+        var currentByEntry = observed.ToLookup(item => item.DestinationBinding?.EntryId);
+        var slotsById = snapshot.Tracks.ToLookup(slot => slot.RemoteItemId, StringComparer.Ordinal);
+        var allSlotsIdentified = snapshot.Tracks.All(slot => PlaylistSyncCoordinator.IsStableYouTubeItemId(slot.RemoteItemId)
+            && slotsById[slot.RemoteItemId].Count() == 1);
+        var removals = new List<int>();
+        var deferred = false;
+        foreach (var old in previous)
+        {
+            if (old is not { Service: "youtube", ExternalId: { } video, DestinationBinding: { } binding }
+                || !binding.BelongsTo(link) || localIds.Contains(binding.EntryId)) continue;
+
+            var slots = slotsById[old.RemoteItemId];
+            if (byVideo[video].Count() < 2)
+            {
+                // An unavailable copy can keep its playlist item ID while
+                // hiding the video ID that identified it as a repeat.
+                deferred |= oldByVideo[video].Count() > 1 && PlaylistSyncCoordinator.IsStableYouTubeItemId(old.RemoteItemId)
+                    && slots.Any(slot => !slot.IsAvailable && (slot.ExternalId == video
+                        || PlaylistSyncCoordinator.IsOpaqueUnavailableId(slot.ExternalId)));
+                continue;
+            }
+            // A stable item ID missing from a fully identified snapshot
+            // means the acknowledged copy already left the provider playlist.
+            if (allSlotsIdentified && PlaylistSyncCoordinator.IsStableYouTubeItemId(old.RemoteItemId) && !slots.Any()) continue;
+
+            // A repeated video ID cannot identify a deletion target. Require
+            // the same uniquely bound playlist item in both reads.
+            if (canWrite && allSlotsIdentified && !protectedEntries.Contains(binding.EntryId) && old.TrackId is { } track
+                && !protectedTracks.Contains(track)
+                && PlaylistSyncCoordinator.IsStableYouTubeItemId(old.RemoteItemId)
+                && oldById[old.RemoteItemId].Count() == 1 && oldByEntry[binding.EntryId].Count() == 1
+                && slots.Take(2).ToArray() is [{ IsAvailable: true } slot] && slot.ExternalId == video
+                && slot.ReadScope is not ({ Held: not null } or { DeferredSpotify: not null })
+                && currentById[old.RemoteItemId].Take(2).ToArray() is [var current]
+                && currentByEntry[binding.EntryId].Count() == 1 && current.DestinationBinding == binding
+                && current.ReadScope is not ({ Held: not null } or { DeferredSpotify: not null })
+                && PlaylistSyncMerge.MatchesYouTubeSlot(old, current))
+                removals.Add(slot.Position);
+            else deferred = true;
+        }
+        return (removals, deferred);
     }
 
     internal static PlaylistSlotPlan Arrange(int count, Dictionary<int, int> ranks, List<int> removals,

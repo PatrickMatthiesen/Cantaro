@@ -308,12 +308,19 @@ public sealed partial class PlaylistSyncCoordinator
                 pendingMembers = recovery.Items.Where(item => item.ExternalId is { } id && previousPrefixIds.Contains(id))
                     .Concat(desiredMembers).Distinct().ToList();
             }
+            var spotify = link.Service == "spotify" ? writer as ISpotifyPlaylistBatchWriter : null;
             var pending = new PlaylistSyncBaseline(pendingMembers, recovery?.ProviderRevision ?? fresh.Revision)
             {
                 TrackWrite = new PlaylistTrackWrite(interrupted?.Before ?? before, writableIds, unavailableIds)
                 {
+                    SpotifyBatchInFlight = spotify is not null ? false : interrupted?.SpotifyBatchInFlight,
+                    SpotifyAcceptedAt = changesTracks ? null : interrupted?.SpotifyAcceptedAt,
                     SpotifyCheckpoint = interrupted?.SpotifyCheckpoint is { } checkpoint
-                        ? checkpoint with { PreviousPrefix = resumeOffset is null ? before : null }
+                        ? checkpoint with
+                        {
+                            PreviousPrefix = resumeOffset is null ? before : null,
+                            BeforeFinalBatch = changesTracks ? null : checkpoint.BeforeFinalBatch
+                        }
                         : null
                 }
             };
@@ -323,10 +330,12 @@ public sealed partial class PlaylistSyncCoordinator
             {
                 try
                 {
-                    if (link.Service == "spotify" && writer is ISpotifyPlaylistBatchWriter spotify)
+                    if (spotify is not null)
                     {
                         await spotify.ReconcileBatchesAsync(read.Account, link.ServicePlaylistId, writableIds, fresh,
-                            resumeOffset, SaveSpotifyCheckpointAsync, ct);
+                            resumeOffset, SaveSpotifyCheckpointAsync, ct,
+                            beforeSend: offset => SaveSpotifySendStateAsync(true, offset),
+                            onRejected: () => SaveSpotifySendStateAsync(false));
                     }
                     else if (writer is YouTubePlaylistWriter youtube && retainedYouTubeOccurrences is { Count: > 0 })
                         await youtube.ReconcileKeepingOccurrencesAsync(read.Account, link.ServicePlaylistId, writableIds,
@@ -337,7 +346,7 @@ public sealed partial class PlaylistSyncCoordinator
                         throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
                 }
                 catch (PlatformApiException ex) when (ex.Code == "remote_changed"
-                    && recovery is null && pending.TrackWrite!.SpotifyCheckpoint is null)
+                    && recovery is null && pending.TrackWrite is { SpotifyCheckpoint: null, SpotifyBatchInFlight: not true })
                 {
                     // The initial snapshot rejection happened before any mutations.
                     link.PendingWriteJson = null;
@@ -369,23 +378,44 @@ public sealed partial class PlaylistSyncCoordinator
             }).Serialize();
             await db.SaveChangesAsync(CancellationToken.None);
 
+            Task SaveSpotifySendStateAsync(bool inFlight, int? appendOffset = null)
+            {
+                var write = pending.TrackWrite!;
+                var previous = write.SpotifyCheckpoint?.Revision ?? fresh.Revision;
+                return SaveSpotifyWriteAsync(write with
+                {
+                    SpotifyBatchInFlight = inFlight,
+                    SpotifyAppendInFlight = appendOffset is { } offset && !string.IsNullOrWhiteSpace(previous)
+                        ? new(read.Account, link.Id, link.ServicePlaylistId, offset, previous) : null
+                });
+            }
+
             Task SaveSpotifyCheckpointAsync(int offset, string snapshot)
             {
                 var write = pending.TrackWrite!;
+                var previous = write.SpotifyCheckpoint;
+                SpotifyPlaylistBatchView? beforeFinalBatch = null;
                 if (offset == write.Target.Length && !string.IsNullOrWhiteSpace(snapshot)
-                    && snapshot != (write.SpotifyCheckpoint?.Revision ?? fresh.Revision))
+                    && snapshot != (previous?.Revision ?? fresh.Revision))
                 {
                     write = write with { SpotifyAcceptedAt = clock.GetUtcNow() };
+                    if (previous is not null)
+                        beforeFinalBatch = new(previous.Revision, previous.Offset, previous.PreviousPrefix);
                     link.AttemptCount = 0;
                 }
-                pending = pending with
+                pending = pending with { Items = desiredMembers };
+                return SaveSpotifyWriteAsync(write with
                 {
-                    Items = desiredMembers,
-                    TrackWrite = write with
-                    {
-                        SpotifyCheckpoint = new(read.Account, link.Id, link.ServicePlaylistId, offset, snapshot)
-                    }
-                };
+                    SpotifyBatchInFlight = false,
+                    SpotifyAppendInFlight = null,
+                    SpotifyCheckpoint = new(read.Account, link.Id, link.ServicePlaylistId, offset, snapshot)
+                        { BeforeFinalBatch = beforeFinalBatch }
+                });
+            }
+
+            Task SaveSpotifyWriteAsync(PlaylistTrackWrite write)
+            {
+                pending = pending with { TrackWrite = write };
                 link.PendingWriteJson = pending.Serialize();
                 return db.SaveChangesAsync(CancellationToken.None);
             }

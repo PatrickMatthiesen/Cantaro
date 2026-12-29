@@ -242,6 +242,45 @@ public sealed class PlaylistSlotPlanTests
     }
 
     [Theory]
+    [InlineData("exact", true, false)]
+    [InlineData("reused-item-id", false, true)]
+    [InlineData("lost-binding", false, true)]
+    [InlineData("protected-sibling", false, true)]
+    [InlineData("both-still-local", false, false)]
+    [InlineData("already-removed", false, false)]
+    public void RepeatedYouTubeRemovals_RequireCurrentProofOfTheDeletedOccurrence(string evidence,
+        bool expectedRemoval, bool expectedDeferred)
+    {
+        var link = Link("youtube");
+        var survivor = Entry(link, 0, 0);
+        var deleted = Entry(link, 1, 1, track: 0);
+        var first = Slot(0) with { DestinationBinding = PlaylistDestinationBinding.From(link, survivor) };
+        var second = first with
+        {
+            Position = 1, RemoteItemId = Slot(1).RemoteItemId,
+            DestinationBinding = PlaylistDestinationBinding.From(link, deleted)
+        };
+        var previous = new[] { first, second }.Select(slot => ToItem(link, slot)).ToArray();
+        second = evidence switch
+        {
+            "reused-item-id" => second with { RemoteItemId = first.RemoteItemId },
+            "lost-binding" => second with { DestinationBinding = null },
+            "already-removed" => second with { RemoteItemId = Slot(2).RemoteItemId, DestinationBinding = null },
+            _ => second
+        };
+        PlaylistRemoteTrack[] slots = [first, second];
+        PlaylistEntry[] local = evidence == "both-still-local" ? [survivor, deleted] : [survivor];
+        HashSet<Guid> protectedEntries = evidence == "protected-sibling" ? [survivor.Id] : [];
+
+        var (removals, deferred) = PlaylistSlotPlan.FindRepeatedYouTubeRemovals(link,
+            new(link.ServicePlaylistId, "Playlist", slots), previous, slots.Select(slot => ToItem(link, slot)).ToArray(),
+            local, protectedEntries, canWrite: true);
+
+        Assert.Equal(expectedRemoval ? [1] : [], removals);
+        Assert.Equal(expectedDeferred, deferred);
+    }
+
+    [Theory]
     [InlineData("spotify", 100)]
     [InlineData("youtube", 25)]
     public void Create_StopsAtTheProviderEditLimit(string service, int limit)

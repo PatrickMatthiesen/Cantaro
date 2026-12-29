@@ -138,6 +138,14 @@ internal sealed record PlaylistTrackWrite(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? SpotifyAcceptedAt { get; init; }
 
+    // Null identifies intents written before the mutation boundary was tracked.
+    // A previous acknowledgement alone cannot rule out a later request.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? SpotifyBatchInFlight { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SpotifyPlaylistAppendRequest? SpotifyAppendInFlight { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PlaylistEditCheckpoint? Edit { get; init; }
 
@@ -159,6 +167,11 @@ internal sealed record PlaylistAppendCheckpoint(PlatformAccountContext Account, 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string[]? InsertedItemIds { get; init; }
 
+    // The last insert was acknowledged, and no subsequent request has started.
+    // Older intents lack this proof and may still have an insert in flight.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BetweenInserts { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PlaylistAppliedEdits? PriorEdits { get; init; }
 
@@ -172,7 +185,16 @@ internal sealed record SpotifyPlaylistWriteCheckpoint(
     // A replacement may be pending while the previous write's prefix is still on Spotify.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string[]? PreviousPrefix { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SpotifyPlaylistBatchView? BeforeFinalBatch { get; init; }
 }
+
+internal sealed record SpotifyPlaylistBatchView(string Revision, int Offset,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Prefix);
+
+internal sealed record SpotifyPlaylistAppendRequest(
+    PlatformAccountContext Account, Guid MappingId, string PlaylistId, int TargetOffset, string PreviousRevision);
 
 public sealed record PlaylistMergeResult(List<PlaylistSyncItem> Items, bool OrderConflict)
 {

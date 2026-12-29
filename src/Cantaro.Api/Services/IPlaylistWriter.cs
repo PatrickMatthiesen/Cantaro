@@ -36,7 +36,10 @@ internal interface ISpotifyPlaylistBatchWriter : IPlaylistWriter
         PlaylistRemoteSnapshot expected,
         int? resumeOffset,
         Func<int, string, Task> checkpoint,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        // POST passes its expected resulting offset. PUT passes null.
+        Func<int?, Task>? beforeSend = null,
+        Func<Task>? onRejected = null);
 }
 
 internal static class PlaylistWritePreflight

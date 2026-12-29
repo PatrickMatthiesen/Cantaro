@@ -291,6 +291,32 @@ public sealed partial class PlaylistHeldSongsTests
         Assert.Same(aligned, await PollAsync());
     }
 
+    [PostgresFact]
+    public async Task EmptyClassifiedPlaylistCanResolveOrderWithoutTreatingMissingSlotsAsAnEmptyPlaylist()
+    {
+        await using var fixture = await Fixture.CreateAsync("youtube", postgres: true);
+        fixture.Link.LastSyncStatus = "order_conflict";
+        var snapshot = fixture.AddSnapshot(0);
+        snapshot.ProviderRevision = "cleared";
+        await fixture.Db.SaveChangesAsync();
+
+        var empty = Assert.IsType<PlaylistOrderComparison>((await fixture.GetLinkAsync()).OrderComparison);
+        Assert.Empty(empty.Differences);
+        Assert.False(string.IsNullOrWhiteSpace(empty.PreviewToken));
+        snapshot.Generation = Guid.NewGuid();
+        await fixture.Db.SaveChangesAsync();
+        Assert.Equal(empty.PreviewToken, (await PlaylistOrderComparison.LoadAsync(
+            fixture.Db, fixture.Link, snapshot.Generation, default))?.PreviewToken);
+
+        snapshot.ProviderRevision = "changed";
+        await fixture.Db.SaveChangesAsync();
+        var changed = Assert.IsType<PlaylistOrderComparison>((await fixture.GetLinkAsync()).OrderComparison);
+        Assert.NotEqual(empty.PreviewToken, changed.PreviewToken);
+        snapshot.OccurrenceCount = 1;
+        await fixture.Db.SaveChangesAsync();
+        Assert.Null((await fixture.GetLinkAsync()).OrderComparison);
+    }
+
     [Fact]
     public async Task OrderComparisonTokenTracksPlatformOrderAndAccountIdentity()
     {

@@ -646,17 +646,15 @@ public class YouTubeService : IYouTubePlaylistClient
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
         var before = await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
         ValidateExpectedPlaylist(before, expected);
-        var scan = await ScanPlaylistItemsAsync(service, playlistId, cancellationToken, requireTitle: false);
-        if (!scan.IsStructurallyComplete || scan.Items.Count != expected.Tracks.Count)
-            throw IncompletePlaylistSnapshot();
+        var items = await ReadWriteSlotsAsync(service, playlistId, expected, cancellationToken);
 
         // Video availability can change without a playlist revision change.
-        var requestedVideos = CollectPlaylistVideoIds(scan.Items);
+        var requestedVideos = CollectPlaylistVideoIds(items);
         var videos = await ReadPlaylistVideosAsync(service, requestedVideos, "id,status", cancellationToken);
         var after = await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
         ValidateExpectedPlaylist(after, expected);
         await readAccount.ValidateAsync(_dbContext, cancellationToken);
-        return scan.Items.Select((item, position) =>
+        return items.Select((item, position) =>
         {
             var id = PlaylistVideoId(item);
             var found = videos.TryGetValue(id ?? string.Empty, out var video);
@@ -665,9 +663,19 @@ public class YouTubeService : IYouTubePlaylistClient
         }).ToArray();
     }
 
-    internal async Task VerifyPlaylistEditTargetsAsync(
+    private static async Task<IReadOnlyList<PlaylistItem?>> ReadWriteSlotsAsync(
+        Google.Apis.YouTube.v3.YouTubeService service, string playlistId, PlaylistRemoteSnapshot expected,
+        CancellationToken cancellationToken)
+    {
+        var scan = await ScanPlaylistItemsAsync(service, playlistId, cancellationToken, requireTitle: false);
+        if (!scan.IsStructurallyComplete || scan.Items.Count != expected.Tracks.Count)
+            throw IncompletePlaylistSnapshot();
+        return scan.Items;
+    }
+
+    internal async Task VerifyRecentPlaylistAsync(
         PlatformAccountContext accountContext, string playlistId, PlaylistRemoteSnapshot expected,
-        IReadOnlyList<YouTubeWritablePlaylistItem> targets, CancellationToken cancellationToken)
+        IReadOnlyList<YouTubeWritablePlaylistItem>? editTargets, CancellationToken cancellationToken)
     {
         var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
         var readAccount = CreatePlaylistReadAccount(accountContext, account);
@@ -675,6 +683,34 @@ public class YouTubeService : IYouTubePlaylistClient
             throw PlaylistWritePreflight.RemoteChanged();
 
         using var service = await CreateYouTubeServiceAsync(account, cancellationToken, disableAutomaticRetries: true);
+        if (editTargets is null)
+        {
+            // An append needs the identity of every existing item but edits none of them.
+            // The complete confirmation read will refresh video availability.
+            var slots = await ReadWriteSlotsAsync(service, playlistId, expected, cancellationToken);
+            for (var index = 0; index < slots.Count; index++)
+            {
+                var item = slots[index]!;
+                var track = expected.Tracks[index];
+                if (item.Id != track.RemoteItemId || (PlaylistVideoId(item) ?? $"!unavailable:{item.Id}") != track.ExternalId
+                    || (track.IsAvailable && string.Equals(item.Status?.PrivacyStatus, "private", StringComparison.OrdinalIgnoreCase)))
+                    throw PlaylistWritePreflight.RemoteChanged();
+            }
+        }
+        else await VerifyEditTargetsAsync(service, playlistId, editTargets, cancellationToken);
+
+        var playlist = await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
+        ValidateExpectedPlaylist(playlist, expected);
+        await readAccount.ValidateAsync(_dbContext, cancellationToken);
+    }
+
+    private const string WriteSlotFields =
+        "nextPageToken,items(id,snippet(playlistId,position,resourceId/videoId),contentDetails/videoId,status/privacyStatus)";
+
+    private static async Task VerifyEditTargetsAsync(
+        Google.Apis.YouTube.v3.YouTubeService service, string playlistId,
+        IReadOnlyList<YouTubeWritablePlaylistItem> targets, CancellationToken cancellationToken)
+    {
         var items = new List<PlaylistItem>(targets.Count);
         foreach (var batch in targets.Chunk(50))
         {
@@ -682,7 +718,7 @@ public class YouTubeService : IYouTubePlaylistClient
             var request = service.PlaylistItems.List("id,snippet,contentDetails,status");
             request.Id = string.Join(',', remaining.Keys);
             request.MaxResults = batch.Length;
-            request.Fields = "nextPageToken,items(id,snippet(playlistId,position,resourceId/videoId),contentDetails/videoId,status/privacyStatus)";
+            request.Fields = WriteSlotFields;
             var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken);
             if (response.Items is not { } batchItems || !string.IsNullOrWhiteSpace(response.NextPageToken))
                 throw PlaylistWritePreflight.RemoteChanged();
@@ -706,9 +742,6 @@ public class YouTubeService : IYouTubePlaylistClient
             if (IsPlaylistItemUnavailable(found, video?.Status?.PrivacyStatus, item.Status?.PrivacyStatus))
                 throw PlaylistWritePreflight.RemoteChanged();
         }
-        var playlist = await ReadOwnedPlaylistAsync(service, account, playlistId, cancellationToken);
-        ValidateExpectedPlaylist(playlist, expected);
-        await readAccount.ValidateAsync(_dbContext, cancellationToken);
     }
 
     internal sealed record OwnedPlaylistMetadata(
@@ -775,6 +808,7 @@ public class YouTubeService : IYouTubePlaylistClient
             request.PlaylistId = playlistId;
             request.MaxResults = 50;
             request.PageToken = pageToken;
+            if (!requireTitle) request.Fields = WriteSlotFields;
             var response = await YouTubeApiErrors.ExecuteAsync(request, cancellationToken, playlistRequest: true);
             foreach (var item in response.Items ?? throw IncompletePlaylistSnapshot())
             {

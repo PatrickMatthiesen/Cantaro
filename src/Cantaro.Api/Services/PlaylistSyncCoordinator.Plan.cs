@@ -7,7 +7,7 @@ public sealed partial class PlaylistSyncCoordinator
     // An observed occurrence can be moved without giving it export permission.
     // Only a fully matched projection is eligible for a full-list write.
     private sealed record PlaylistChanges(PlaylistSlotPlan? Slots, AdditionPlan Additions, bool Limited,
-        MatchedPlaylist? Projection = null);
+        MatchedPlaylist? Projection = null, bool DeferredRepeatedRemoval = false);
 
     private async Task ApplyChangesAsync(Playlist playlist, LinkRead read, HashSet<Guid> protectedEntries,
         List<PlaylistEntry> entries, CancellationToken ct)
@@ -43,6 +43,8 @@ public sealed partial class PlaylistSyncCoordinator
         // The planner protects disputed slots on every service. Report an
         // issue only on a copy that still needs a decision or a deferred edit.
         var issue = plan.Limited ? read.LimitedSyncIssue : null;
+        if (issue is null && plan.DeferredRepeatedRemoval && protectedEntries.Count > 0)
+            issue = PlaylistSyncIssue.LinkedRecordingConflict;
         if (issue is null && !read.OrderConflict && !additions.More) link.CanonicalRevision = revision;
         link.UnresolvedCount = additions.Unresolved;
         link.LastSyncedAt = clock.GetUtcNow();
@@ -86,13 +88,20 @@ public sealed partial class PlaylistSyncCoordinator
             throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
 
         PlaylistSlotPlan? slots = null;
-        if (read.Source?.Capture is not null && read.SpotifyPendingWrite is null
+        var canPlanSlots = read.Source?.Capture is not null && read.SpotifyPendingWrite is null
             && read.YouTubeRecovery != YouTubeRecoveryMode.KeepOrder
-            && Writer(link.Service) is IPlaylistSlotWriter)
+            && Writer(link.Service) is IPlaylistSlotWriter;
+        var (repeatedRemovals, deferredRepeatedRemoval) = limited && playlist.AllowDuplicateTracks && link.Service == "youtube"
+            ? PlaylistSlotPlan.FindRepeatedYouTubeRemovals(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
+                protectedEntries, canPlanSlots && read.YouTubeRecovery == YouTubeRecoveryMode.None
+                    && link.PendingWriteJson is null && PlaylistAppendPlan.ValidSnapshot(link, read.Account, read.Snapshot)
+                    && PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, read.Account, "youtube"))
+            : ([], false);
+        if (canPlanSlots)
         {
             slots = PlaylistSlotPlan.Create(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
                 protectedEntries, !read.OrderConflict && !read.KeepYouTubeSurvivorOrder
-                    && (link.Service != "spotify" || read.Deferred.Count == 0));
+                    && (link.Service != "spotify" || read.Deferred.Count == 0), repeatedRemovals);
             if (read.YouTubeRecovery != YouTubeRecoveryMode.None && slots.Edits.Any(edit => edit.MoveTo is null))
                 throw PlaylistWritePreflight.RemoteChanged();
         }
@@ -107,7 +116,8 @@ public sealed partial class PlaylistSyncCoordinator
             if (slots?.More == true) return new(slots, new([], 0, true), limited);
             var additions = await MatchAdditionsAsync(playlist, read, protectedEntries, candidates, progress, limited, ct);
             if (additions is not null)
-                return new(slots, additions with { InsertAt = insertAt, More = additions.More || laterGaps }, limited);
+                return new(slots, additions with { InsertAt = insertAt, More = additions.More || laterGaps }, limited,
+                    DeferredRepeatedRemoval: deferredRepeatedRemoval);
         }
 
         // A changed identity, deliberate duplicate, legacy recovery, or a

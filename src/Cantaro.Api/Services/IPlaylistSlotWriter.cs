@@ -21,8 +21,8 @@ internal interface IYouTubeAppendBatchWriter : IPlaylistAppendWriter
 {
     const int BatchSize = 25;
 
-    // Persist the intent before the first insert and the returned item ID
-    // after each insert, before another request can be sent.
+    // Call beforeSend immediately before each insert. A saved reply proves
+    // no further request is in flight until the next beforeSend succeeds.
     Task AppendBatchAsync(PlatformAccountContext account, string playlistId, IReadOnlyList<string> additions,
         PlaylistRemoteSnapshot expected, Func<CancellationToken, Task> beforeSend,
         Func<int, string, CancellationToken, Task> checkpoint, CancellationToken ct);

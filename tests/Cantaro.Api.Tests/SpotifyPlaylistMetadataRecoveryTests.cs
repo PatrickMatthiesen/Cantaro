@@ -533,6 +533,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
         public List<(string? Revision, string[]? Ids)> PlaylistReadsAfterWrite { get; } = [];
         public HttpStatusCode? CatalogFailure { get; set; }
         public Func<CancellationToken, Task>? BeforeWriteMetadataReturns { get; set; }
+        public Func<CancellationToken, Task>? AfterPlaylistMutation { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -558,9 +559,9 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
                 PlaylistWrites.Add(request.Method);
                 Assert.Equal($"/v1/playlists/{playlistId}/items", path);
                 var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
-                if (request.Method == HttpMethod.Put)
+                if (request.Method == HttpMethod.Put && payload.TryGetProperty("snapshot_id", out var snapshot))
                 {
-                    Assert.Equal(Revision, payload.GetProperty("snapshot_id").GetString());
+                    Assert.Equal(Revision, snapshot.GetString());
                     Assert.Equal(1, payload.GetProperty("range_length").GetInt32());
                     var from = payload.GetProperty("range_start").GetInt32();
                     var insertBefore = payload.GetProperty("insert_before").GetInt32();
@@ -577,7 +578,8 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
                 }
                 else
                 {
-                    Assert.Equal(HttpMethod.Post, request.Method);
+                    if (request.Method == HttpMethod.Put) RemoteIds.Clear();
+                    else Assert.Equal(HttpMethod.Post, request.Method);
                     foreach (var item in payload.GetProperty("uris").EnumerateArray())
                     {
                         const string prefix = "spotify:track:";
@@ -587,6 +589,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
                     }
                 }
                 Revision = $"snapshot-after-{PlaylistWrites.Count}";
+                if (AfterPlaylistMutation is not null) await AfterPlaylistMutation(ct);
                 return Reply(new { snapshot_id = Revision });
             }
             var afterWrite = PlaylistWrites.Count > 0;

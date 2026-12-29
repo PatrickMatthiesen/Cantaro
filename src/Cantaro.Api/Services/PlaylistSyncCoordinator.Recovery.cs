@@ -118,15 +118,15 @@ public sealed partial class PlaylistSyncCoordinator
                 && !IsOpaqueUnavailableId(id) && (item.TrackId is not null || item.ObservationId is not null);
     }
 
-    // Only a scoped acknowledgement of the final request starts a visibility
-    // window. Partial batches and lost responses keep their original recovery rules.
+    // Only a scoped acknowledgement of the final request starts a visibility window.
     private static string? SpotifyConfirmationRevision(ServicePlaylistMapping link, PlaylistSyncBaseline pending)
     {
         if (pending.TrackWrite is not { Completed: false, SpotifyAcceptedAt: not null } write
             || string.IsNullOrWhiteSpace(pending.ProviderRevision)) return null;
         var revision = write switch
         {
-            { SpotifyCheckpoint: { PreviousPrefix: null } batch, Append: null, Edit: null }
+            { SpotifyCheckpoint: { PreviousPrefix: null } batch, Append: null, Edit: null,
+                SpotifyBatchInFlight: not true, SpotifyAppendInFlight: null }
                 when batch.Offset == write.Target.Length && write.Unavailable.Length == 0
                     && Scoped(batch.Account, batch.MappingId, batch.PlaylistId) => batch.Revision,
             { Append: { Rejected: false } append, SpotifyCheckpoint: null, Edit: null }
@@ -150,20 +150,32 @@ public sealed partial class PlaylistSyncCoordinator
         // The metadata can lag the item list, or vice versa. Wait only for
         // known versions and exact sequences. A different edit still goes
         // through the normal membership and checkpoint checks.
-        if (snapshot.Revision != previous && snapshot.Revision != successor) return false;
+        var preceding = write.SpotifyCheckpoint?.BeforeFinalBatch;
+        if (snapshot.Revision != previous && snapshot.Revision != successor && snapshot.Revision != preceding?.Revision)
+            return false;
         var visible = snapshot.Tracks.Select(item => item.ExternalId);
         var target = write.Edit is null ? write.Target : write.Target.Select((id, position) =>
             PlaylistEditCheckpoint.ProjectedId("spotify", id, position));
-        if (visible.SequenceEqual(target)) return snapshot.Revision == previous;
-        return visible.SequenceEqual(write.Before);
+        if (visible.SequenceEqual(target)) return snapshot.Revision != successor;
+        return visible.SequenceEqual(write.Before)
+            || preceding is not null && snapshot.UnavailableItemCount == 0
+                && preceding.Offset >= 0
+                && (preceding.Prefix is { } prefix ? prefix.Length == preceding.Offset : preceding.Offset < write.Target.Length)
+                && visible.SequenceEqual(preceding.Prefix ?? write.Target.Take(preceding.Offset));
     }
 
     private static bool MatchesSpotifyCheckpoint(PlaylistTrackWrite write, ServicePlaylistMapping link,
         PlatformAccountContext account, PlaylistRemoteSnapshot snapshot)
         => write.SpotifyCheckpoint is { } checkpoint
+            && write.SpotifyAppendInFlight is null
+            && (write.SpotifyBatchInFlight == false
+                || write.SpotifyBatchInFlight is null
+                    && checkpoint.PreviousPrefix is null && checkpoint.Offset == write.Target.Length)
             && checkpoint.Account == account && !string.IsNullOrWhiteSpace(account.ExpectedExternalAccountId)
             && checkpoint.MappingId == link.Id && checkpoint.PlaylistId == link.ServicePlaylistId
             && snapshot.IsComplete && snapshot.Id == checkpoint.PlaylistId
+            && (snapshot.CapturedAccount is not { } captured || captured.Context == account
+                && captured.Service == "spotify" && captured.ExternalAccountId == account.ExpectedExternalAccountId)
             && !string.IsNullOrWhiteSpace(checkpoint.Revision) && checkpoint.Revision == snapshot.Revision
             && checkpoint.Offset >= 0
             && (checkpoint.PreviousPrefix is { } prefix ? prefix.Length == checkpoint.Offset
@@ -173,6 +185,30 @@ public sealed partial class PlaylistSyncCoordinator
             && snapshot.Tracks.All(item => item.IsAvailable && !IsOpaqueUnavailableId(item.ExternalId))
             && snapshot.Tracks.Select(item => item.ExternalId)
                 .SequenceEqual(checkpoint.PreviousPrefix ?? write.Target.Take(checkpoint.Offset));
+
+    private static PlaylistTrackWrite? ObserveSpotifyAppend(PlaylistSyncBaseline pending, ServicePlaylistMapping link,
+        PlatformAccountContext account, PlaylistRemoteSnapshot snapshot)
+    {
+        if (pending.TrackWrite is not { SpotifyBatchInFlight: true, SpotifyAppendInFlight: { } request } write
+            || snapshot.CapturedAccount is null || !PlaylistAppendPlan.ValidSnapshot(link, account, snapshot)
+            || !PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, "spotify")
+            || request.PreviousRevision != (write.SpotifyCheckpoint?.Revision ?? pending.ProviderRevision)
+            || snapshot.Revision == request.PreviousRevision || snapshot.Revision == pending.ProviderRevision
+            || request.TargetOffset <= (write.SpotifyCheckpoint?.Offset ?? write.Before.Length)
+            || write.SpotifyCheckpoint is { } previous && (previous.Account != request.Account
+                || previous.MappingId != request.MappingId || previous.PlaylistId != request.PlaylistId))
+            return null;
+
+        // A complete read under the pinned account can establish the exact
+        // result of the recorded POST. A previous version cannot release it.
+        var observed = write with
+        {
+            SpotifyBatchInFlight = false,
+            SpotifyAppendInFlight = null,
+            SpotifyCheckpoint = new(request.Account, request.MappingId, request.PlaylistId, request.TargetOffset, snapshot.Revision!)
+        };
+        return MatchesSpotifyCheckpoint(observed, link, account, snapshot) ? observed : null;
+    }
 
     private static (List<PlaylistSyncItem> Acknowledged, List<PlaylistSyncItem> Deferred, List<PlaylistSyncItem>? Positioned)
         DeferExpiredSpotifyMembership(List<PlaylistSyncItem> incoming)

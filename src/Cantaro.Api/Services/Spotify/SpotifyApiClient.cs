@@ -318,8 +318,11 @@ public sealed class SpotifyApiClient
         string accessToken,
         string playlistId,
         IReadOnlyList<string> trackIds,
-        CancellationToken cancellationToken)
-        => SendPlaylistUrisAsync(HttpMethod.Put, accessToken, playlistId, trackIds, cancellationToken);
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeSend = null,
+        Func<Task>? onRejected = null)
+        => SendPlaylistUrisAsync(HttpMethod.Put, accessToken, playlistId, trackIds, cancellationToken, beforeSend,
+            onRejected: onRejected);
 
     internal Task<string> AddPlaylistItemsAsync(
         string accessToken,
@@ -327,8 +330,10 @@ public sealed class SpotifyApiClient
         IReadOnlyList<string> trackIds,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeSend = null,
-        int? position = null)
-        => SendPlaylistUrisAsync(HttpMethod.Post, accessToken, playlistId, trackIds, cancellationToken, beforeSend, position);
+        int? position = null,
+        Func<Task>? onRejected = null)
+        => SendPlaylistUrisAsync(HttpMethod.Post, accessToken, playlistId, trackIds, cancellationToken, beforeSend,
+            position, onRejected);
 
     internal Task<string> MovePlaylistItemAsync(
         string accessToken, string playlistId, int position, int insertBefore, string snapshotId,
@@ -370,7 +375,8 @@ public sealed class SpotifyApiClient
         IReadOnlyList<string> trackIds,
         CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeSend = null,
-        int? position = null)
+        int? position = null,
+        Func<Task>? onRejected = null)
     {
         if (trackIds.Count > 100)
         {
@@ -379,12 +385,12 @@ public sealed class SpotifyApiClient
 
         var uris = trackIds.Select(id => $"spotify:track:{id}").ToArray();
         object body = position is { } index ? new { uris, position = index } : new { uris };
-        return SendPlaylistMutationAsync(method, accessToken, playlistId, body, cancellationToken, beforeSend);
+        return SendPlaylistMutationAsync(method, accessToken, playlistId, body, cancellationToken, beforeSend, onRejected);
     }
 
     private async Task<string> SendPlaylistMutationAsync<TBody>(
         HttpMethod method, string accessToken, string playlistId, TBody body,
-        CancellationToken cancellationToken, Func<CancellationToken, Task>? beforeSend)
+        CancellationToken cancellationToken, Func<CancellationToken, Task>? beforeSend, Func<Task>? onRejected = null)
     {
         using var request = new HttpRequestMessage(
             method,
@@ -401,7 +407,19 @@ public sealed class SpotifyApiClient
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw await CreateApiExceptionAsync(response, cancellationToken);
+            try
+            {
+                throw await CreateApiExceptionAsync(response, cancellationToken);
+            }
+            finally
+            {
+                // Only an explicit rejection from the mutation response can release
+                // the send marker. The error body may be missing or unreadable.
+                if (onRejected is not null && response.StatusCode is HttpStatusCode.BadRequest
+                    or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound
+                    or HttpStatusCode.TooManyRequests)
+                    await onRejected();
+            }
         }
         if (recordSuccess) await _cooldown.RecordSuccessAsync(cancellationToken);
         var mutation = await DeserializeAsync<SpotifyPlaylistResponse>(response, cancellationToken);

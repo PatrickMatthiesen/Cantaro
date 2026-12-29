@@ -327,12 +327,29 @@ public sealed partial class PlaylistSyncCoordinator
                     : PlaylistSyncMerge.DeferMissing(previous?.Where(item => !before.Contains(item.ExternalId)).ToList(),
                         await NormalizeIdentitiesAsync(pending.Items, ct), playlist.AllowDuplicateTracks, _ => true).Acknowledged;
             }
+            else if (link.Service == "spotify" && write is { SpotifyBatchInFlight: true })
+            {
+                if (ObserveSpotifyAppend(pending, link, account, snapshot) is { } observed)
+                {
+                    spotifyPendingWrite = pending with { TrackWrite = observed };
+                    link.PendingWriteJson = spotifyPendingWrite.Serialize();
+                    await db.SaveChangesAsync(ct);
+                }
+                else
+                    ambiguousWrite = true;
+            }
             else if (link.Service == "spotify" && write is { SpotifyCheckpoint: not null })
             {
                 if (MatchesSpotifyCheckpoint(write, link, account, snapshot))
                     spotifyPendingWrite = pending;
                 else
                     ambiguousWrite = true;
+            }
+            else if (link.Service == "spotify" && write is { SpotifyBatchInFlight: null } && !actual.SequenceEqual(target))
+            {
+                // A stale original view can hide even the first request. Older
+                // full-write intents lack durable proof that nothing was sent.
+                ambiguousWrite = true;
             }
             else if (sameUnavailable && (actual.SequenceEqual(target)
                 || link.Service == "youtube" && IsCompatiblePartialWrite(before, target, actual)))
