@@ -621,7 +621,13 @@ public partial class MusicLibraryQueryServiceTests
         Assert.Equal([0, 1, 2], entries.Select(entry => entry.Position));
         var updated = await db.Playlists.AsNoTracking().SingleAsync(item => item.Id == playlist.Id);
         Assert.Equal(1, updated.SyncRevision);
-        Assert.Equal(await db.ServicePlaylistMappings.Select(link => link.NextAttemptAt).SingleAsync(), updated.NextSyncAt);
+        var retry = await db.ServicePlaylistMappings.Select(link => link.NextAttemptAt).SingleAsync();
+        Assert.Equal(cooldown.ToUnixTimeMilliseconds(), retry!.Value.ToUnixTimeMilliseconds());
+        Assert.InRange(updated.NextSyncAt!.Value, now.AddSeconds(29), DateTimeOffset.UtcNow.AddSeconds(31));
+        var available = PlaylistSyncScheduler.AvailableLinks(db.ServicePlaylistMappings);
+        var target = db.Playlists.Where(item => item.Id == playlist.Id);
+        Assert.False(await PlaylistSyncScheduler.DueAutomaticPlaylists(target, available, now.AddMinutes(1)).AnyAsync());
+        Assert.True(await PlaylistSyncScheduler.DueAutomaticPlaylists(target, available, cooldown).AnyAsync());
     }
 
     [Fact]

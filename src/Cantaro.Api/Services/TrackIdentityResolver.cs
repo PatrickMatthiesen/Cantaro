@@ -237,8 +237,7 @@ public sealed class TrackIdentityResolver
             cancellationToken.ThrowIfCancellationRequested();
             var observation = prepared.Observation;
             if (observation.Id == query.ExcludedObservationId) continue;
-            var scored = TrackMatchScorer.Score(queryObservation, prepared.Candidate, _options,
-                queryHypotheses, prepared.Hypotheses);
+            var scored = TrackMatchScorer.Score(queryObservation, prepared.Candidate, _options, queryHypotheses);
             if (scored.Score < _options.MinimumCandidateScore
                 || !await batch.Associations.CanReuseObservationResultAsync(observation, ownerId, cancellationToken)) continue;
             byIdentity[(observation.SourceType, observation.ExternalId)] = observation;
@@ -331,13 +330,11 @@ public sealed class TrackIdentityResolver
                 || ObservationInput.Read(observation, ownerId, DateTimeOffset.UtcNow) is not { } input)
                 return null;
 
-            var candidate = ToSearchCandidate(input);
-            return new(observation, candidate, TrackMatchScorer.ParseCandidate(candidate));
+            return new(observation, TrackMatchScorer.ParseCandidate(ToSearchCandidate(input)));
         }
     }
 
-    internal sealed record PreparedObservation(TrackObservation Observation,
-        TrackMatchSearchCandidate Candidate, IReadOnlyList<ParsedTrackMetadata> Hypotheses);
+    internal sealed record PreparedObservation(TrackObservation Observation, ParsedMatchCandidate Candidate);
 
     private static ObservationInput CreateQueryObservation(TrackIdentityQuery query)
     {

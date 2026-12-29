@@ -2,41 +2,54 @@ using Cantaro.Api.Configuration;
 
 namespace Cantaro.Api.Services;
 
+internal readonly record struct ParsedMatchCandidate(TrackMatchSearchCandidate Candidate,
+    IReadOnlyList<ParsedTrackMetadata> Hypotheses, YouTubeCandidatePresentation? Upload = null);
+
 internal static class TrackMatchScorer
 {
     public static TrackMatchScoredCandidate Score(
         ObservationInput observation,
         TrackMatchSearchCandidate candidate,
         TrackMatchingOptions options)
-        => Score(observation, candidate, options,
-            TrackObservationParser.ParseSearchHypotheses(observation), ParseCandidate(candidate));
+        => Score(observation, ParseCandidate(candidate), options,
+            TrackObservationParser.ParseSearchHypotheses(observation));
 
     internal static TrackMatchScoredCandidate Score(
-        ObservationInput observation, TrackMatchSearchCandidate candidate, TrackMatchingOptions options,
-        IReadOnlyList<ParsedTrackMetadata> observationHypotheses, IReadOnlyList<ParsedTrackMetadata> candidateHypotheses)
-        => observationHypotheses.SelectMany(parsedObservation => candidateHypotheses
-                .Select(parsedCandidate => Score(observation, candidate, options, parsedObservation, parsedCandidate)))
+        ObservationInput observation, ParsedMatchCandidate prepared, TrackMatchingOptions options,
+        IReadOnlyList<ParsedTrackMetadata> observationHypotheses)
+    {
+        var promotionalResult = prepared.Upload?.IsPromotion(observation, prepared.Candidate.Artist, observationHypotheses) == true;
+        return observationHypotheses.SelectMany(parsedObservation => prepared.Hypotheses
+                .Select(parsedCandidate => Score(observation, prepared, options, parsedObservation, parsedCandidate, promotionalResult)))
             .OrderByDescending(result => result.IsAutoMatchEligible)
             .ThenByDescending(result => result.Score)
             .First();
+    }
 
-    internal static IReadOnlyList<ParsedTrackMetadata> ParseCandidate(TrackMatchSearchCandidate candidate)
+    internal static ParsedMatchCandidate ParseCandidate(TrackMatchSearchCandidate candidate)
     {
         if (candidate.CandidateSource != "youtube")
-            return [TrackMetadataParser.Parse(candidate.Title, candidate.Artist, parseArtistFromTitle: false)];
-        return TrackObservationParser.ParseSearchHypotheses(new ObservationInput
+            return new(candidate, [TrackMetadataParser.Parse(candidate.Title, candidate.Artist, parseArtistFromTitle: false)]);
+        // A stored candidate can be compared with every song in a playlist.
+        // Read its upload metadata and inspect its original title only once.
+        var metadata = ObservationInput.ReadOperationMetadata(candidate.RawMetadata);
+        var hypotheses = TrackObservationParser.ParseSearchHypotheses(new ObservationInput
         {
             SourceType = "youtube", ExternalId = candidate.ExternalId, Title = candidate.Title,
             Artist = candidate.Artist, DurationSeconds = candidate.DurationSeconds,
-            Metadata = ObservationInput.ReadOperationMetadata(candidate.RawMetadata)
+            Metadata = metadata
         });
+        var title = string.IsNullOrWhiteSpace(metadata.OriginalTitle) ? candidate.Title : metadata.OriginalTitle;
+        return new(candidate, hypotheses, new YouTubeCandidatePresentation(title, metadata.ChannelTitle));
     }
 
     private static TrackMatchScoredCandidate Score(
-        ObservationInput observation, TrackMatchSearchCandidate candidate,
-        TrackMatchingOptions options, ParsedTrackMetadata parsedObservation, ParsedTrackMetadata parsedCandidate)
+        ObservationInput observation, ParsedMatchCandidate prepared,
+        TrackMatchingOptions options, ParsedTrackMetadata parsedObservation, ParsedTrackMetadata parsedCandidate,
+        bool promotionalResult)
     {
-        if (candidate.CandidateSource == "youtube")
+        var candidate = prepared.Candidate;
+        if (prepared.Upload is not null)
         {
             candidate = new TrackMatchSearchCandidate
             {
@@ -69,9 +82,11 @@ internal static class TrackMatchScorer
             artistSimilarity = 1m;
         }
         var semanticAdjustment = sameNamedMashup ? 0m : ComputeTitleSemanticAdjustment(parsedObservation, parsedCandidate, options);
-        var compatibleSemantics = sameNamedMashup || (!HaveDifferentMarkers(parsedObservation.VersionMarkers, parsedCandidate.VersionMarkers)
-            && !HaveDifferentMarkers(parsedObservation.PlaybackModifiers, parsedCandidate.PlaybackModifiers));
-        var semanticExplanation = sameNamedMashup ? string.Empty : BuildSemanticExplanation(parsedObservation, parsedCandidate);
+        var compatibleSemantics = !promotionalResult && (sameNamedMashup
+            || (!HaveDifferentMarkers(parsedObservation.VersionMarkers, parsedCandidate.VersionMarkers)
+                && !HaveDifferentMarkers(parsedObservation.PlaybackModifiers, parsedCandidate.PlaybackModifiers)));
+        var semanticExplanation = promotionalResult ? YouTubeCandidatePresentation.PromotionalReason
+            : sameNamedMashup ? string.Empty : BuildSemanticExplanation(parsedObservation, parsedCandidate);
         var durationDifference = observation.DurationSeconds.HasValue && candidate.DurationSeconds.HasValue
             ? observation.DurationSeconds.Value - candidate.DurationSeconds.Value
             : (int?)null;
@@ -132,9 +147,11 @@ internal static class TrackMatchScorer
             DurationDifferenceSeconds = durationDifference.HasValue ? Math.Abs(durationDifference.Value) : null,
             HasEquivalentArtistCredits = exactCredits,
             HasCompatibleSemantics = compatibleSemantics,
+            IsPromotional = promotionalResult,
+            Upload = prepared.Upload,
             IsAutoMatchEligible = isAutoMatchEligible,
             HasConfirmedRecordingIdentity = confirmedRecordingIdentity,
-            AutoMatchEligibilityReason = conflictingCredits
+            AutoMatchEligibilityReason = promotionalResult ? YouTubeCandidatePresentation.PromotionalReason : conflictingCredits
                 ? "The source has conflicting artist credits."
                 : conflictingRecordingId
                     ? "Stable recording identifiers conflict."

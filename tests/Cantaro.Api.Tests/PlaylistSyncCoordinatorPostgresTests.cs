@@ -20,6 +20,56 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
 {
     private const int UserId = 420042;
 
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecheckMissingCopy_ResumesTheSameDestinationAndMergesEditsDuringTheWait(bool edited)
+    {
+        await using var scenario = await Scenario.CreateAsync();
+        string[] names = ["A", "B", "C", "D", "E"];
+        var tracks = names.Select(scenario.AddTrack).ToArray();
+        var playlist = scenario.AddPlaylist("Road songs", tracks);
+        playlist.NextSyncAt = DateTimeOffset.UtcNow.AddDays(1);
+        scenario.AddLink(playlist, "spotify", tracks);
+        var link = scenario.AddLink(playlist, "youtube", [], state: "missing");
+        link.LastSyncStatus = "error";
+        link.AutomaticAttempt = true;
+        link.AttemptCount = 1;
+        var youtube = scenario.Provider("youtube");
+        youtube.SetTracks(names.Zip(tracks).ToArray());
+        if (edited)
+        {
+            youtube.SetTracks(("new", scenario.AddTrack("new")));
+            youtube.SetRemoteItems("new");
+        }
+        await scenario.SaveAsync();
+        var entries = await scenario.Db.PlaylistEntries.AsNoTracking().Where(item => item.PlaylistId == playlist.Id)
+            .OrderBy(item => item.Position).Select(item => item.Id).ToArrayAsync();
+        scenario.Db.ChangeTracker.Clear();
+
+        var wake = scenario.Wakeup.Capture();
+        await scenario.Coordinator.RecheckMissingLinkAsync(UserId, playlist.Id, link.Id, default);
+        Assert.True(wake.IsCompletedSuccessfully);
+        var queued = await scenario.ReloadLinkAsync(link.Id);
+        Assert.Equal("pending", queued.LastSyncStatus);
+        Assert.Equal(link.ServicePlaylistId, queued.ServicePlaylistId);
+        Assert.False(queued.AutomaticAttempt);
+        Assert.Equal(link.BaselineJson, queued.BaselineJson);
+        scenario.Db.ChangeTracker.Clear();
+        await scenario.Coordinator.RunScheduledLinkAsync(UserId, playlist.Id, link.Id, automaticEnabled: false, default);
+
+        var synced = await scenario.ReloadLinkAsync(link.Id);
+        Assert.Equal("success", synced.LastSyncStatus);
+        Assert.Null(synced.NextAttemptAt);
+        Assert.Null(synced.PendingWriteJson);
+        Assert.Equal(0, youtube.Creations);
+        Assert.Equal(names, youtube.RemoteIds.Where(name => name != "new"));
+        Assert.Equal(edited ? 1 : 0, youtube.RemoteIds.Count(name => name == "new"));
+        Assert.Equal(youtube.RemoteIds, await scenario.CanonicalTrackNamesAsync(playlist.Id));
+        Assert.Equal(entries, await scenario.Db.PlaylistEntries.AsNoTracking().Where(item => item.PlaylistId == playlist.Id
+            && tracks.Contains(item.TrackId!.Value)).OrderBy(item => item.Position).Select(item => item.Id).ToArrayAsync());
+    }
+
     [PostgresFact]
     public async Task NewLinkExport_RealWriterSecondValidationReconnectPausesBeforeAnyCreationRequest()
     {
@@ -432,9 +482,12 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         scenario.Provider("spotify").SetRemoteItems("remote-A");
         await scenario.SaveAsync();
 
+        var wake = scenario.Wakeup.Capture();
+        scenario.Db.SavedChanges += (_, _) => Assert.False(wake.IsCompleted);
         var playlistId = await scenario.Coordinator.ImportAsync(
             new PlatformAccountContext(UserId, 8, "spotify-owner"), "spotify", "remote-playlist", CancellationToken.None);
 
+        Assert.True(wake.IsCompletedSuccessfully);
         var playlist = await scenario.Db.Playlists.AsNoTracking().SingleAsync(item => item.Id == playlistId);
         Assert.Equal("Road songs", playlist.Name);
         Assert.Equal(new[] { "A" }, await scenario.CanonicalTrackNamesAsync(playlistId));
@@ -526,10 +579,11 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
                 _providers.Add(service, new FakeProvider(service, _tracks));
             Coordinator = new PlaylistSyncCoordinator(Db, _providers.Values,
                 _providers.Values.Select(provider => (IPlaylistWriter)new FakeWriter(provider)),
-                TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance);
+                TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance, Wakeup);
         }
 
         public PostgresTestSchema Schema { get; }
+        public PlaylistSyncWakeup Wakeup { get; } = new();
         public ApplicationDbContext Db { get; }
         public PlaylistSyncCoordinator Coordinator { get; }
         public FakeProvider Provider(string service) => _providers[service];

@@ -26,6 +26,12 @@ public sealed record PlaylistRemoteSnapshot(
 
     [System.Text.Json.Serialization.JsonIgnore]
     internal IReadOnlySet<Guid>? SpotifyCatalogContinuationLinks { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal PlaylistReadAccount? CapturedAccount { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal long? CapturedTimestamp { get; init; }
 }
 
 public sealed record PlaylistRemoteCatalogItem(string Id, string Name);

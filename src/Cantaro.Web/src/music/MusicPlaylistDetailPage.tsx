@@ -82,6 +82,10 @@ function PlaylistDetail({ library, playlist }: { library: MusicLibraryResponse; 
     () => playlistSongEntries.map(({ song }) => song),
     [playlistSongEntries],
   );
+  const songsByEntryId = useMemo(
+    () => new Map(playlistSongEntries.map(({ entryId, song }) => [entryId, song])),
+    [playlistSongEntries],
+  );
   const cover = usePlaylistCovers(library.songs);
   const suggestions = useMemo(
     () => getSuggestions(library, playlistId, cover),
@@ -106,7 +110,7 @@ function PlaylistDetail({ library, playlist }: { library: MusicLibraryResponse; 
           <PlaylistRenameAction playlist={playlist} sync={sync} />
           <PlaylistCoverEditor playlist={playlist} />
         </>}
-        afterHeroSlot={<MusicPlaylistOutboundSync state={sync} />}
+        afterHeroSlot={<MusicPlaylistOutboundSync state={sync} songsByEntryId={songsByEntryId} />}
         suggestions={suggestions}
       />
     </MusicPageShell>

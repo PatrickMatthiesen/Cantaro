@@ -1,13 +1,16 @@
 import { Link } from '@tanstack/react-router';
-import { MusicPlatformIcon, playlistSyncApi, type PlaylistCreateCandidate, type PlaylistSyncDetails, type PlaylistSyncService } from '@cantaro/client-shared/music';
-import { useState, type RefObject } from 'react';
+import { MusicPlatformIcon, playlistSyncApi, type PlaylistCreateCandidate, type PlaylistSyncDetails, type PlaylistSyncLink, type PlaylistSyncService } from '@cantaro/client-shared/music';
+import { useId, useState, type RefObject } from 'react';
 import { RefreshCw, Settings2 } from 'lucide-react';
 import { MusicPlaylistAttachForm } from './MusicPlaylistAttach';
 import { PlaylistCreatePanel, PlaylistCreateTrigger } from './MusicPlaylistCreateReview';
 import { usePlaylistCreateReview } from './usePlaylistCreateReview';
 import { MusicPlaylistLinkRow } from './MusicPlaylistLinkRow';
-import { MusicRelativeTime } from './MusicRelativeTime';
+import type { PlaylistSongsByEntryId } from './MusicPlaylistHeldSongs';
+import { MusicDateTime, MusicRelativeTime } from './MusicRelativeTime';
 import { platformName } from './musicPresentation';
+import { canQueuePlaylistLinkSync, playlistLinkRetryAt, playlistLinkSyncActivity } from './playlistLinkResultLabel';
+import { usePlaylistRetryClock } from './usePlaylistRetryClock';
 import { useConnectedMusicPlatforms } from './useConnectedMusicPlatforms';
 import { usePlaylistSyncDetails } from './usePlaylistSyncDetails';
 import { useDismissiblePanel } from './useDismissiblePanel';
@@ -28,7 +31,7 @@ function SettingSwitch({ label, checked, busy, onChange }: { label: string; chec
 function PlaylistSyncSettings({ details, state, busy }: { details: PlaylistSyncDetails; state: SyncState; busy: boolean }) {
   return <div className="mb-2 grid gap-x-10 border-y border-border-subtle py-3 sm:grid-cols-2">
     <div>
-      <SettingSwitch label="Daily sync" checked={details.syncEnabled} busy={busy} onChange={() => void state.perform('daily-sync', () => playlistSyncApi.setEnabled(details.playlistId, !details.syncEnabled))} />
+      <SettingSwitch label="Automatic sync" checked={details.syncEnabled} busy={busy} onChange={() => void state.perform('automatic-sync', () => playlistSyncApi.setEnabled(details.playlistId, !details.syncEnabled))} />
       {details.syncEnabled && details.nextSyncAt ? <p className="text-xs text-content-muted">Next sync <MusicRelativeTime value={details.nextSyncAt} /></p> : null}
     </div>
     <SettingSwitch label="Allow duplicate tracks" checked={details.allowDuplicateTracks} busy={busy} onChange={() => void state.perform('duplicates', () => playlistSyncApi.setDuplicates(details.playlistId, !details.allowDuplicateTracks))} />
@@ -67,20 +70,59 @@ function UnlinkedPlatformRow({ playlistId, playlistName, service, state, busy }:
   </div>;
 }
 
-function SyncHeader({ state, open, setOpen, triggerRef, panelId }: { state: SyncState } & Pick<ReturnType<typeof useDismissiblePanel>, 'open' | 'setOpen' | 'triggerRef' | 'panelId'>) {
-  return <div className="mb-1 flex items-center justify-between gap-3">
-      <h2 id="playlist-sync-heading" className="text-base font-bold text-content">Playlist sync</h2>
-      {state.details ? <div className="flex items-center gap-1">
-        <button type="button" disabled={state.busy !== null || state.isLoading} onClick={() => void state.reload()} aria-label="Refresh sync status" title="Refresh sync status" className="flex size-11 items-center justify-center text-content-muted hover:bg-surface-hover hover:text-content focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"><RefreshCw className={`size-4 ${state.isLoading ? 'motion-safe:animate-spin' : ''}`} aria-hidden /></button>
-        <button type="button" ref={triggerRef} onClick={() => setOpen(!open)} aria-expanded={open} aria-controls={panelId} className="inline-flex min-h-11 items-center gap-2 px-3 text-sm font-medium text-content-muted hover:bg-surface-hover hover:text-content focus-visible:outline-2 focus-visible:outline-focus"><Settings2 className="size-4" aria-hidden />Settings</button>
-      </div> : null}
-    </div>;
+function syncAllProgress(links: PlaylistSyncLink[], queuing: boolean) {
+  const activities = links.map(playlistLinkSyncActivity);
+  if (activities.includes('syncing')) return { label: 'Syncing…', active: true, spinning: true };
+  if (activities.includes('queued')) return { label: 'Sync queued', active: true, spinning: false };
+  // The platform row announces the confirmation status.
+  if (activities.includes('waiting') || activities.includes('verifying')) return { label: null, active: true, spinning: false };
+  if (queuing) return { label: 'Queuing…', active: true, spinning: true };
+  return { label: null, active: false, spinning: false };
 }
 
-function PlatformLinks({ details, state, connected, busy }: { details: PlaylistSyncDetails; state: SyncState; connected: PlaylistSyncService[]; busy: boolean }) {
+function nextLinkRetry(links: PlaylistSyncLink[]) {
+  const earliest = Math.min(...links.map((link) => playlistLinkRetryAt(link) ?? Infinity));
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
+function SyncAllButton({ playlistId, links, state }: { playlistId: string; links: PlaylistSyncLink[]; state: SyncState }) {
+  const retryAt = nextLinkRetry(links);
+  const now = usePlaylistRetryClock(retryAt);
+  const retryId = useId();
+  const { label, active, spinning } = syncAllProgress(links, state.busy === 'sync-all');
+  const ready = links.some((link) => canQueuePlaylistLinkSync(link, now));
+  const retry = !ready && !active && retryAt !== null && retryAt > now ? { id: retryId, timestamp: retryAt } : null;
+  const disabled = state.busy !== null || state.isLoading || active || !ready;
+  return <div className="flex flex-col items-end gap-1">
+    <button type="button" disabled={disabled} aria-busy={spinning} aria-describedby={retry?.id}
+      onClick={() => void state.perform('sync-all', () => playlistSyncApi.run(playlistId, null))}
+      className="min-h-11 min-w-20 shrink-0 whitespace-nowrap border border-border-strong px-2 text-sm font-semibold text-content hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50">
+      {label ?? 'Sync all'}
+    </button>
+    {retry ? <span id={retry.id} className="text-xs text-content-muted">Next retry <MusicDateTime timestamp={retry.timestamp} /></span> : null}
+    <span role="status" className="sr-only">{label}</span>
+  </div>;
+}
+
+function SyncHeader({ state, open, setOpen, triggerRef, panelId }: { state: SyncState } & Pick<ReturnType<typeof useDismissiblePanel>, 'open' | 'setOpen' | 'triggerRef' | 'panelId'>) {
+  const details = state.details;
+  const syncLinks = details?.links.filter((link) => link.state === 'active' || link.state === 'reconnect_required') ?? [];
+  return <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2">
+    <h2 id="playlist-sync-heading" className="text-base font-bold text-content">Playlist sync</h2>
+    {details ? <div className="flex items-center gap-1">
+      {syncLinks.length >= 2 ? <SyncAllButton playlistId={details.playlistId} links={syncLinks} state={state} /> : null}
+      <button type="button" disabled={state.busy !== null || state.isLoading} onClick={() => void state.reload()} aria-label="Refresh sync status" title="Refresh sync status" className="flex size-11 items-center justify-center text-content-muted hover:bg-surface-hover hover:text-content focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"><RefreshCw className={`size-4 ${state.isLoading ? 'motion-safe:animate-spin' : ''}`} aria-hidden /></button>
+      <button type="button" ref={triggerRef} onClick={() => setOpen(!open)} aria-expanded={open} aria-controls={panelId} title="Settings" className="inline-flex min-h-11 min-w-11 items-center justify-center gap-2 px-3 text-sm font-medium text-content-muted hover:bg-surface-hover hover:text-content focus-visible:outline-2 focus-visible:outline-focus"><Settings2 className="size-4" aria-hidden /><span className="sr-only sm:not-sr-only">Settings</span></button>
+    </div> : null}
+  </div>;
+}
+
+function PlatformLinks({ details, state, connected, busy, songsByEntryId }: {
+  details: PlaylistSyncDetails; state: SyncState; connected: PlaylistSyncService[]; busy: boolean; songsByEntryId: PlaylistSongsByEntryId;
+}) {
   const unlinked = connected.filter((service) => !details.links.some((link) => link.service === service));
   return <>
-    {details.links.map((link) => <MusicPlaylistLinkRow key={link.mappingId} playlistId={details.playlistId} playlistName={details.name} link={link} linkCount={details.links.length} busy={busy} syncing={state.busy === `sync-${link.mappingId}`} onAction={state.perform} />)}
+    {details.links.map((link) => <MusicPlaylistLinkRow key={link.mappingId} playlistId={details.playlistId} playlistName={details.name} link={link} linkCount={details.links.length} busy={busy} queueRequest={state.busy === 'sync-all' ? 'all' : state.busy === `sync-${link.mappingId}` ? 'single' : null} rechecking={state.busy === `recheck-${link.mappingId}`} onAction={state.perform} songsByEntryId={songsByEntryId} />)}
     {unlinked.map((service) => <UnlinkedPlatformRow key={service} playlistId={details.playlistId} playlistName={details.name} service={service} state={state} busy={busy} />)}
     {connected.length === 0 ? <Link to="/music/platforms" className="inline-flex min-h-11 items-center text-sm font-semibold text-content underline">Connect a platform</Link> : null}
   </>;
@@ -90,22 +132,22 @@ function SyncFeedback({ state, isCheckingConnectedAccounts }: { state: SyncState
   const details = state.details;
   return <>
     {(state.isLoading || isCheckingConnectedAccounts) && !details ? <p role="status" className="py-3 text-sm text-content-muted">Loading playlist links...</p> : null}
-    {state.error ? <div role="alert" className="py-2 text-sm text-danger-content">{state.error} <button type="button" onClick={() => void state.reload()} className="font-bold underline">Retry</button></div> : null}
+    {state.error ? <div role="alert" className="py-2 text-sm text-danger-content">{state.error} <button type="button" disabled={state.busy !== null || state.isLoading} onClick={() => void state.reload()} className="font-bold underline disabled:opacity-50">Refresh status</button></div> : null}
   </>;
 }
 
-export function MusicPlaylistOutboundSync({ state }: { state: SyncState }) {
+export function MusicPlaylistOutboundSync({ state, songsByEntryId }: { state: SyncState; songsByEntryId: PlaylistSongsByEntryId }) {
   const { connectedPlatformIds, isCheckingConnectedAccounts } = useConnectedMusicPlatforms();
   const { open, setOpen, triggerRef, panelRef, panelId } = useDismissiblePanel();
   const details = state.details;
-  const busy = state.busy !== null;
+  const busy = state.busy !== null || state.isLoading;
   const connected = services.filter((service) => connectedPlatformIds.includes(service));
   return <section aria-labelledby="playlist-sync-heading">
     <SyncHeader state={state} open={open} setOpen={setOpen} triggerRef={triggerRef} panelId={panelId} />
     <SyncFeedback state={state} isCheckingConnectedAccounts={isCheckingConnectedAccounts} />
     {details ? <>
       {open ? <div ref={panelRef} id={panelId}><PlaylistSyncSettings details={details} state={state} busy={busy} /></div> : null}
-      <PlatformLinks details={details} state={state} connected={connected} busy={busy} />
+      <PlatformLinks details={details} state={state} connected={connected} busy={busy} songsByEntryId={songsByEntryId} />
     </> : null}
   </section>;
 }

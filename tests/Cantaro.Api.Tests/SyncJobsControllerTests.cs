@@ -46,7 +46,7 @@ public sealed class SyncJobsControllerTests
             new PlatformRegistry([]),
             new MusicSyncThrottleService(),
             services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator),
-            new MusicSyncJobEvents())
+            new MusicSyncJobEvents(), new MusicSyncJobWakeup())
         {
             ControllerContext = new ControllerContext
             {
@@ -91,7 +91,8 @@ public sealed class SyncJobsControllerTests
         var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
             NullLogger<PlaylistSyncCoordinator>.Instance);
         var controller = new SyncJobsController(db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
-            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator), events);
+            services.GetRequiredService<IServiceScopeFactory>(), new OutboundPlaylistSyncService(db, [], coordinator),
+            events, new MusicSyncJobWakeup());
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await using var denied = controller.StreamEvents(job.Id, 802, timeout.Token).GetAsyncEnumerator();
         Assert.False(await denied.MoveNextAsync());
@@ -132,8 +133,33 @@ public sealed class SyncJobsControllerTests
         var result = Assert.Single(SyncJobsController.ToResponse(job).Results);
 
         Assert.Equal("sync_failed", result.ErrorCode);
-        Assert.Equal("Playlist could not be synced. Check the server logs for details.", result.ErrorMessage);
+        Assert.Equal("Cantaro couldn't finish syncing. Check your library and the platform playlist before trying again.", result.ErrorMessage);
         Assert.DoesNotContain("Postgres", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Playlist could not be synced. Check the server logs for details.", "Check your library")]
+    [InlineData("Playlist could not be exported. Check the server logs for details.", "Check the destination playlist")]
+    public void ToResponse_ProvidesNextStepsForStoredFailuresWithoutEnablingRetry(string previous, string action)
+    {
+        var job = CreateJob(801, Guid.NewGuid(), DateTimeOffset.UtcNow);
+        job.ErrorMessage = previous;
+        job.ResultsJson = JsonSerializer.Serialize(new[]
+        {
+            new BatchSyncResult
+            {
+                ServicePlaylistId = "playlist-1", PlaylistName = "Road songs",
+                Success = false, ErrorCode = "sync_failed", Error = previous
+            }
+        });
+
+        var response = SyncJobsController.ToResponse(job);
+        var result = Assert.Single(response.Results);
+        Assert.Contains(action, response.ErrorMessage);
+        Assert.Equal(response.ErrorMessage, result.ErrorMessage);
+        Assert.DoesNotContain("server logs", result.ErrorMessage);
+        Assert.False(result.Retryable);
+        Assert.Equal(previous, job.ErrorMessage);
     }
 
     [Fact]
@@ -167,7 +193,7 @@ public sealed class SyncJobsControllerTests
         var controller = new SyncJobsController(
             db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
             services.GetRequiredService<IServiceScopeFactory>(),
-            new OutboundPlaylistSyncService(db, [], coordinator), new MusicSyncJobEvents())
+            new OutboundPlaylistSyncService(db, [], coordinator), new MusicSyncJobEvents(), new MusicSyncJobWakeup())
         {
             ControllerContext = new ControllerContext
             {
@@ -217,7 +243,7 @@ public sealed class SyncJobsControllerTests
         var controller = new SyncJobsController(
             db, userManager, new PlatformRegistry([]), new MusicSyncThrottleService(),
             services.GetRequiredService<IServiceScopeFactory>(),
-            new OutboundPlaylistSyncService(db, [], coordinator), new MusicSyncJobEvents())
+            new OutboundPlaylistSyncService(db, [], coordinator), new MusicSyncJobEvents(), new MusicSyncJobWakeup())
         {
             ControllerContext = new ControllerContext
             {

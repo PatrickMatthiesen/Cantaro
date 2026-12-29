@@ -63,9 +63,11 @@ public sealed class PlaylistExportAttemptMigrationTests
                         if (kind == "foreign-proof") proof = proof with { Scope = proof.Scope! with { ExternalAccountId = "foreign" } };
                         link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(new() { [entry.Id] = proof });
                     }
-                    db.Playlists.Add(playlist);
-                    await db.SaveChangesAsync();
-                    // This schema predates provider artwork. Seed only its original columns.
+                    // Seed playlists and mappings with the columns available at this migration.
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        INSERT INTO "Playlists" ("Id", "UserId", "Name", "SyncEnabled", "AllowDuplicateTracks", "SyncRevision")
+                        VALUES ({playlist.Id}, {playlist.UserId}, {playlist.Name}, false, false, 0)
+                        """);
                     await db.Database.ExecuteSqlInterpolatedAsync($"""
                         INSERT INTO "ServicePlaylistMappings" ("Id", "PlaylistId", "UserId", "ConnectedServiceAccountId",
                             "ExternalAccountId", "Service", "ServicePlaylistId", "SyncMode", "State", "BaselineJson",

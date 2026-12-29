@@ -32,7 +32,7 @@ public sealed class OutboundPlaylistSyncService(
     {
         var linked = await PrepareJobExportAsync(account, service, playlistId, requestedDestinationId, cancellationToken);
         ThrowIfCooldown(linked, service);
-        await StartLinkedJobAsync(linked, null, cancellationToken);
+        await StartLinkedJobAsync(linked, recordLink: null, cancellationToken);
         var outcome = await FindJobLinkAsync(account, service, linked.Id, playlistId, linked.ServicePlaylistId, cancellationToken);
         ThrowIfCooldown(outcome, service);
         if (outcome?.LastSyncStatus == "reconnect_required")
@@ -49,12 +49,12 @@ public sealed class OutboundPlaylistSyncService(
         string? remoteId, CancellationToken ct)
         => JobLinks(account, service, mappingId, playlistId, remoteId).SingleOrDefaultAsync(ct);
 
-    internal Task<bool> IsJobLinkAwaitingSyncAsync(
+    internal Task<bool> IsJobWaitingForSchedulerAsync(
         PlatformAccountContext account, string service, Guid mappingId, Guid? playlistId,
         string? remoteId, string incompatibleMode, CancellationToken ct)
         => JobLinks(account, service, mappingId, playlistId, remoteId).AnyAsync(link =>
             link.SyncMode != incompatibleMode && link.State == "active" && link.NextAttemptAt != null
-            && AwaitingStatuses.Contains(link.LastSyncStatus!), ct);
+            && !link.AutomaticAttempt && AwaitingStatuses.Contains(link.LastSyncStatus!), ct);
 
     private IQueryable<ServicePlaylistMapping> JobLinks(
         PlatformAccountContext account, string service, Guid? mappingId, Guid? playlistId, string? remoteId)
@@ -78,8 +78,9 @@ public sealed class OutboundPlaylistSyncService(
     }
 
     internal async Task StartLinkedJobAsync(
-        ServicePlaylistMapping link, Action? recordLink, CancellationToken ct)
+        ServicePlaylistMapping link, Action? recordLink, CancellationToken ct, bool continuationOnly = false)
     {
+        var scheduled = false;
         await coordinator.WithPlaylistLeaseAsync(link.UserId, link.PlaylistId, async token =>
         {
             var account = new PlatformAccountContext(link.UserId, link.ConnectedServiceAccountId, link.ExternalAccountId);
@@ -87,14 +88,33 @@ public sealed class OutboundPlaylistSyncService(
             if (current is not { State: "active" } || current.SyncMode != link.SyncMode)
                 throw new PlatformApiException("playlist_link_unavailable", "Review this platform link before syncing it.", 409);
 
+            var awaiting = IsAwaitingSync(current);
+            var takeOver = awaiting && current.AutomaticAttempt;
+            // A scheduler may have advanced the link since the worker read its checkpoint.
+            if (continuationOnly && !takeOver) return;
+
             // Save the job checkpoint with the queued link so a restarted worker can
             // observe the result without resetting attempts or matching progress.
             recordLink?.Invoke();
-            if (IsAwaitingSync(current))
+            if (awaiting)
+            {
+                if (takeOver)
+                {
+                    // Change only who requested the continuation. Its evidence and deadline
+                    // still belong to the same attempt.
+                    var tracked = dbContext.ServicePlaylistMappings.Local.FindEntry(current.Id)?.Entity
+                        ?? dbContext.ServicePlaylistMappings.Attach(current).Entity;
+                    var automatic = dbContext.Entry(tracked).Property(item => item.AutomaticAttempt);
+                    automatic.CurrentValue = false;
+                    automatic.IsModified = true;
+                }
                 await dbContext.SaveChangesAsync(token);
+            }
             else
                 await coordinator.QueueAsync(link.UserId, link.PlaylistId, link.Service, token);
+            scheduled = true;
         }, ct);
+        if (!scheduled) return;
 
         // The scheduled entry point rechecks the due time under its lease. It also
         // avoids a second provider read if the background scheduler finished first.
@@ -109,15 +129,25 @@ public sealed class OutboundPlaylistSyncService(
 
     internal static ServicePlaylistMapping RequireSyncSuccess(ServicePlaylistMapping? link)
     {
+        if (link is { State: "missing", InitialMode: null })
+            throw new PlatformApiException("playlist_sync_failed", PlaylistSyncIssue.MissingPlaylistMessage, 409);
         if (link is not { State: "active" })
             throw new PlatformApiException("playlist_sync_failed",
                 link?.LastError ?? "The linked playlist is unavailable. Review its connection before retrying.", 409);
         if (link.LastSyncStatus == "partial")
-            throw new PlatformApiException("unmatched_tracks",
-                $"{link.UnresolvedCount} tracks remain unmatched. Matched tracks were synced; resolve the remaining matches.", 422);
+        {
+            var review = PlaylistSyncIssue.PartialJobMessage(link.LastSyncIssueCode);
+            if (review is not null || link.UnresolvedCount <= 0)
+                throw new PlatformApiException("playlist_review_required",
+                    review ?? "Open the playlist in Cantaro to review the changes that didn't sync.", 409);
+            var count = link.UnresolvedCount == 1 ? "One song needs a match." : $"{link.UnresolvedCount} songs need a match.";
+            throw new PlatformApiException("unmatched_tracks", $"{count} Open the playlist in Cantaro to review matches.", 422);
+        }
         if (link.LastSyncStatus == "order_conflict")
             throw new PlatformApiException("order_conflict",
                 link.LastError ?? "Choose a playlist order before syncing this copy.", 409);
+        if (link.LastSyncStatus == "error")
+            throw new PlatformApiException("playlist_sync_failed", PlaylistSyncIssue.FailedJobMessage(link), 409);
         if (link.LastSyncStatus != "success")
             throw new PlatformApiException("playlist_sync_failed",
                 link.LastError ?? "The linked playlist did not finish syncing. Review its status before retrying.", 409);
@@ -166,6 +196,9 @@ public sealed class OutboundPlaylistSyncService(
         if (links.Count > 1)
             throw new PlatformApiException("playlist_link_conflict", "Review this playlist's platform links before syncing.", 409);
         var mapping = links.SingleOrDefault();
+        if (mapping is { State: "missing", InitialMode: null }
+            && mapping.ConnectedServiceAccountId == account.ConnectedServiceAccountId)
+            throw new PlatformApiException("playlist_link_unavailable", PlaylistSyncIssue.MissingPlaylistMessage, 409);
         if (mapping is { SyncMode: "import_only" } || (mapping is null && playlist.ImportedFromService == service))
             throw new PlatformApiException("import_only_source",
                 $"This playlist came from {service}. Refresh it from {service}; use a Cantaro playlist to sync changes out.", 409);

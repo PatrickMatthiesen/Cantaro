@@ -39,6 +39,8 @@ public class Playlist
     public bool AllowDuplicateTracks { get; set; }
     public long SyncRevision { get; set; }
     public DateTimeOffset? NextSyncAt { get; set; }
+    // Keep an explicit full sync queued while any of its link attempts remain.
+    public DateTimeOffset? ManualSyncRequestedAt { get; set; }
     public Guid? SyncLeaseId { get; set; }
     public DateTimeOffset? SyncLeaseExpiresAt { get; set; }
     

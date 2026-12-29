@@ -8,6 +8,64 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class YouTubePlaylistWriterTests
 {
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Coordinator_ReleasesOnlyTheRemovedYouTubeSlotAfterAnotherLinkClearsItsHold(int index)
+    {
+        await using var db = CreateOpaqueMembershipDb();
+        var (tracks, client, provider, coordinator) = await SeedOpaqueMembershipAsync(db, "a");
+        var playlistId = await coordinator.ImportAsync(Account, "youtube", "owned", default);
+        (await db.Playlists.SingleAsync()).AllowDuplicateTracks = true;
+        var copies = Enumerable.Range(1, 2).Select(position => new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = Account.UserId, PlaylistId = playlistId, TrackId = tracks["b"], Position = position
+        }).ToArray();
+        db.PlaylistEntries.AddRange(copies);
+        await db.SaveChangesAsync();
+        await coordinator.RunAsync(Account.UserId, playlistId, "youtube", default);
+        Assert.Equal(["item-0", "item-1", "item-2"], client.ItemIds);
+        provider.ReadBindingDb = db;
+        provider.UseExportReadGuard = true;
+
+        var other = new ServicePlaylistMapping
+        {
+            Id = Guid.NewGuid(), PlaylistId = playlistId, UserId = Account.UserId, Service = "spotify",
+            ConnectedServiceAccount = new ConnectedServiceAccount
+            {
+                Id = Account.ConnectedServiceAccountId + 1, UserId = Account.UserId, Service = "spotify",
+                ExternalAccountId = "spotify-account", ConnectionState = "connected"
+            },
+            ConnectedServiceAccountId = Account.ConnectedServiceAccountId + 1,
+            ExternalAccountId = "spotify-account", ServicePlaylistId = "other", SyncMode = "bidirectional"
+        };
+        var receipt = new PlaylistSyncItem(tracks["b"], null, "spotify-b", "spotify", PlaylistDestinationBinding.From(other, copies[index]));
+        var clean = new PlaylistSyncBaseline([receipt]);
+        other.BaselineJson = (clean with { HeldRecordings = new() { [copies[index].Id] = Guid.NewGuid() } }).Serialize();
+        db.Add(other);
+        await db.SaveChangesAsync();
+        var original = await ReadOpaqueEntryIdsAsync(db);
+        await client.DeletePlaylistItemAsync(Account, $"item-{index + 1}", default);
+        var writesBeforeSync = client.WriteCount;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            await coordinator.RunAsync(Account.UserId, playlistId, "youtube", default);
+            Assert.Equal(original, await ReadOpaqueEntryIdsAsync(db));
+            var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(item => item.Service == "youtube");
+            var waiting = Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.DeferredRemovals!);
+            Assert.Equal(copies[index].Id, waiting.EntryId);
+        }
+        other.BaselineJson = clean.Serialize();
+        await db.SaveChangesAsync();
+        for (var pass = 0; pass < 2; pass++)
+        {
+            await coordinator.RunAsync(Account.UserId, playlistId, "youtube", default);
+            Assert.Equal([original[0], copies[1 - index].Id], await ReadOpaqueEntryIdsAsync(db));
+            Assert.Equal(writesBeforeSync, client.WriteCount);
+            Assert.Equal(["item-0", $"item-{2 - index}"], client.ItemIds);
+        }
+    }
+
     [Fact]
     public async Task ReconcileAsync_PreservesAnExactSurvivorDuringAReorder()
     {
@@ -97,7 +155,7 @@ public sealed partial class YouTubePlaylistWriterTests
             () => Assert.Null(link.PendingWriteJson),
             () => Assert.Equal(3, client.WriteCount));
         Assert.Equal([entries[0], copies[survivingIndex].Id], await ReadOpaqueEntryIdsAsync(db));
-        var survivor = Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items, item => item.ExternalId == "b");
+        var survivor = Assert.Single((await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items, item => item.ExternalId == "b");
         Assert.Equal(survivorId, survivor.RemoteItemId);
         Assert.Equal(PlaylistDestinationBinding.From(link, copies[survivingIndex]), survivor.DestinationBinding);
 
@@ -105,7 +163,7 @@ public sealed partial class YouTubePlaylistWriterTests
         {
             var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
             Assert.True(link.LastSyncStatus == "success", link.LastError ?? link.LastSyncStatus);
-            var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.Where(item => item.ExternalId == "b").ToArray();
+            var receipts = (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items.Where(item => item.ExternalId == "b").ToArray();
             Assert.Equal(["item-1", "item-2"], receipts.Select(item => item.RemoteItemId));
             Assert.Equal(copies.Select(entry => PlaylistDestinationBinding.From(link, entry)),
                 receipts.Select(item => item.DestinationBinding));
@@ -165,7 +223,7 @@ public sealed partial class YouTubePlaylistWriterTests
                 () => Assert.Equal([tracks["a"], tracks["b"], tracks["c"], tracks["b"]], local.Select(entry => entry.TrackId)));
             Assert.Equal(entries.Take(3), local.Take(3).Select(entry => entry.Id));
             Assert.DoesNotContain(local[3].Id, entries);
-            var receipts = PlaylistSyncBaseline.Parse(syncedLink.BaselineJson)!.Items.Where(item => item.ExternalId == "b").ToArray();
+            var receipts = (await PlaylistReceiptStore.ReadAsync(db, syncedLink, default))!.Items.Where(item => item.ExternalId == "b").ToArray();
             Assert.Equal(["item-1", "item-4"], receipts.Select(item => item.RemoteItemId));
             Assert.Equal([PlaylistDestinationBinding.From(syncedLink, local[1]), PlaylistDestinationBinding.From(syncedLink, local[3])],
                 receipts.Select(item => item.DestinationBinding));

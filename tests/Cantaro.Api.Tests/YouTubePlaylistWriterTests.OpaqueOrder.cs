@@ -16,7 +16,7 @@ public sealed partial class YouTubePlaylistWriterTests
         provider.UseExportReadGuard = true;
         var ct = CancellationToken.None;
         var entries = await ReadOpaqueEntryIdsAsync(db);
-        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var receipts = (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items;
         var exportsBeforeSync = await ReadOpaqueExportIdsAsync(db);
         var writesBeforeSync = client.WriteCount;
 
@@ -24,7 +24,7 @@ public sealed partial class YouTubePlaylistWriterTests
         await coordinator.RunAsync(Account.UserId, link.PlaylistId, "youtube", ct);
         Assert.Equal("success", link.LastSyncStatus);
         Assert.Equal(entries, await ReadOpaqueEntryIdsAsync(db));
-        Assert.Equal(receipts, PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items);
+        Assert.Equal(receipts, (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items);
         Assert.Equal(writesBeforeSync, client.WriteCount);
 
         // The fake writer rejects opaque deletes. No read occurs between restoring and removing the slot.
@@ -41,7 +41,7 @@ public sealed partial class YouTubePlaylistWriterTests
             Assert.Equal("success", link.LastSyncStatus);
             Assert.Equal([entries[0], entries[2], entries[3]], await ReadOpaqueEntryIdsAsync(db));
             Assert.Equal([tracks["a"], tracks["c"], tracks["b"]], await ReadOpaqueMembershipAsync(db));
-            var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+            var baseline = (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items;
             Assert.Equal(["item-0", "item-2", "item-3"], baseline.Select(item => item.RemoteItemId));
             Assert.Equal(receipts[3], baseline[2]);
             Assert.DoesNotContain(entries[3], provider.ResolvedEntryIds);
@@ -85,7 +85,7 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal(new[] { "C", "B1", "D", "A", "B2" },
             (await ReadOpaqueEntryIdsAsync(db)).Select(id => labels.GetValueOrDefault(id, "new row")));
         Assert.Equal("pending", link.LastSyncStatus);
-        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+        var baseline = (await PlaylistReceiptStore.ReadAsync(db, link, default))!;
         Assert.False(baseline.OrderConflict);
         Assert.Equal(entries[1].Id, Assert.Single(baseline.Items, item => item.RemoteItemId == "item-1").DestinationBinding?.EntryId);
         Assert.Equal(entries[3].Id, Assert.Single(baseline.Items, item => item.RemoteItemId == "item-3").DestinationBinding?.EntryId);

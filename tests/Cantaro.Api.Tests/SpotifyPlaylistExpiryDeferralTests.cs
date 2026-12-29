@@ -37,7 +37,7 @@ public sealed class SpotifyPlaylistExpiryDeferralTests
                 Assert.Equal(scenario.Entry.TrackObservationId, entry.TrackObservationId);
             },
             entry => Assert.Equal(scenario.NewTrackId, entry.TrackId));
-        var saved = PlaylistSyncBaseline.Parse(scenario.SpotifyMapping.BaselineJson)!;
+        var saved = await scenario.ReadAcceptedBaselineAsync();
         Assert.Equal(scenario.Receipt, saved.Items[0]);
         Assert.Equal(Scenario.NewSpotifyId, saved.Items[1].ExternalId);
         Assert.DoesNotContain("DeferredSpotify", scenario.SpotifyMapping.BaselineJson);
@@ -185,7 +185,7 @@ public sealed class SpotifyPlaylistExpiryDeferralTests
         await scenario.SyncAsync("spotify");
         Assert.Equal(new[] { Scenario.ExpiredSpotifyId, Scenario.NewSpotifyId, Scenario.ExpiredSpotifyId,
             Scenario.NewSpotifyId, added }, await scenario.ReadLocalOrderAsync());
-        var saved = PlaylistSyncBaseline.Parse(scenario.SpotifyMapping.BaselineJson)!;
+        var saved = await scenario.ReadAcceptedBaselineAsync();
         Assert.Equal(oldReceipts, saved.Items.Where(item => item.ExternalId == Scenario.ExpiredSpotifyId));
         Assert.Empty(scenario.Spotify.Writes);
 
@@ -255,7 +255,7 @@ public sealed class SpotifyPlaylistExpiryDeferralTests
         Assert.Equal(before[2].TrackObservationId, entries[0].TrackObservationId);
         Assert.Equal(sourceId, entries[1].TrackObservationId);
         Assert.Equal("youtube", entries[1].SourceService);
-        var saved = PlaylistSyncBaseline.Parse(scenario.SpotifyMapping.BaselineJson)!;
+        var saved = await scenario.ReadAcceptedBaselineAsync();
         Assert.Equal(new[] { previous.Items[2], scenario.Receipt }, saved.Items);
         Assert.Equal(scenario.SpotifyObservation.Id, saved.Items[1].ObservationId);
         Assert.Equal("partial", scenario.SpotifyMapping.LastSyncStatus);
@@ -268,7 +268,7 @@ public sealed class SpotifyPlaylistExpiryDeferralTests
         Assert.Equal(new[] { scenario.Entry.Id, before[2].Id }, entries.Select(entry => entry.Id));
         Assert.Equal(scenario.SpotifyObservation.Id, entries[0].TrackObservationId);
         Assert.Equal(before[2].TrackObservationId, entries[1].TrackObservationId);
-        saved = PlaylistSyncBaseline.Parse(scenario.SpotifyMapping.BaselineJson)!;
+        saved = await scenario.ReadAcceptedBaselineAsync();
         Assert.Equal(new[] { Scenario.ExpiredSpotifyId, Scenario.NewSpotifyId }, saved.Items.Select(item => item.ExternalId));
         Assert.Equal(scenario.Entry.Id, saved.Items[0].DestinationBinding?.EntryId);
         Assert.Equal("success", scenario.SpotifyMapping.LastSyncStatus);
@@ -404,7 +404,7 @@ public sealed class SpotifyPlaylistExpiryDeferralTests
             var entries = await scenario.Db.PlaylistEntries.AsNoTracking().OrderBy(entry => entry.Position).ToListAsync();
             Assert.Equal(entryIds, entries.Select(entry => entry.Id));
             Assert.All(entries, entry => Assert.Equal(localSources[entry.Id], (entry.TrackId, entry.TrackObservationId, entry.SourceService)));
-            var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+            var receipts = (await scenario.ReadAcceptedBaselineAsync()).Items;
             Assert.Equal(externalIds, receipts.Select(item => item.ExternalId));
             Assert.Equal(scenario.Receipt, Assert.Single(receipts, item => item.ExternalId == Scenario.ExpiredSpotifyId));
             Assert.Equal(expectedAlias, Assert.Single(receipts, item => item.ExternalId == alternate));
@@ -674,6 +674,12 @@ public sealed class SpotifyPlaylistExpiryDeferralTests
 
         public Task<IReadOnlyList<PlaylistRemoteTrack>> BindRawAsync()
             => spotify.BindRawAsync(SpotifyAccount, spotifyMapping.ServicePlaylistId, default);
+
+        public async Task<PlaylistSyncBaseline> ReadAcceptedBaselineAsync()
+        {
+            var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(mapping => mapping.Id == spotifyMapping.Id);
+            return (await PlaylistReceiptStore.ReadAsync(db, link, default))!;
+        }
 
         public Task SyncAsync(string? service = null)
             => new PlaylistSyncCoordinator(db, [spotify, youTube], [spotify, youTube], TimeProvider.System,

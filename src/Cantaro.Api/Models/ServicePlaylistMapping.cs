@@ -20,8 +20,10 @@ public class ServicePlaylistMapping
     public int UserId { get; set; }
     public string ExternalAccountId { get; set; } = "";
     public string State { get; set; } = "active";
+    internal Services.PlaylistLoadedReceipt? LoadedReceipt;
     public string? BaselineJson { get; set; }
     public string? PendingWriteJson { get; set; }
+
     // Unfinished search checkpoints and durable, account-scoped manual choices.
     public string? MatchingProgressJson { get; set; }
     public int MatchingProcessedCount { get; set; }
@@ -34,8 +36,12 @@ public class ServicePlaylistMapping
     public int UnresolvedCount { get; set; }
     public long CanonicalRevision { get; set; }
     public DateTimeOffset? NextAttemptAt { get; set; }
+    // Automatic continuations stop with the setting. Explicit requests can
+    // still finish, including when a playlist needs more than one batch.
+    public bool AutomaticAttempt { get; set; }
     public int AttemptCount { get; set; }
     public string? LastError { get; set; }
+    public string? LastSyncIssueCode { get; set; }
     public string? InitialMode { get; set; }
     
     /// <summary>

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Cantaro.Api.Services;
 
 internal sealed record YouTubeWritablePlaylistItem(
@@ -42,8 +44,10 @@ internal interface IYouTubePlaylistClient
     }
 }
 
-public sealed class YouTubePlaylistWriter : IPlaylistWriter
+public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylistSlotWriter
 {
+    private const int ReconciliationTargetLimit = 50;
+    private static readonly TimeSpan WriteCaptureMaxAge = TimeSpan.FromSeconds(10);
     private readonly IYouTubePlaylistClient _client;
 
     public YouTubePlaylistWriter(YouTubeService youtubeService) : this((IYouTubePlaylistClient)youtubeService) { }
@@ -161,15 +165,343 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)
         => ReconcileKeepingOccurrencesAsync(account, playlistId, trackIds, expected, null, cancellationToken);
 
+    async Task<string> IPlaylistAppendWriter.AppendAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> additions,
+        PlaylistRemoteSnapshot expected,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeSend)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
+        ArgumentNullException.ThrowIfNull(additions);
+        ArgumentNullException.ThrowIfNull(expected);
+        if (additions.Count != 1)
+            throw new ArgumentOutOfRangeException(nameof(additions), "YouTube appends require exactly one video.");
+        return await AppendCoreAsync(account, playlistId, additions, expected, beforeSend, null, cancellationToken);
+    }
+
+    async Task IYouTubeAppendBatchWriter.AppendBatchAsync(
+        PlatformAccountContext account, string playlistId, IReadOnlyList<string> additions,
+        PlaylistRemoteSnapshot expected, Func<CancellationToken, Task> beforeSend,
+        Func<int, string, CancellationToken, Task> checkpoint, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(additions);
+        ArgumentNullException.ThrowIfNull(beforeSend);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        if (additions.Count is < 1 or > IYouTubeAppendBatchWriter.BatchSize)
+            throw new ArgumentOutOfRangeException(nameof(additions),
+                $"YouTube append batches require 1 to {IYouTubeAppendBatchWriter.BatchSize} videos.");
+        await AppendCoreAsync(account, playlistId, additions, expected, beforeSend, checkpoint, ct);
+    }
+
+    private async Task<string> AppendCoreAsync(
+        PlatformAccountContext account, string playlistId, IReadOnlyList<string> additions,
+        PlaylistRemoteSnapshot expected, Func<CancellationToken, Task>? beforeSend,
+        Func<int, string, CancellationToken, Task>? checkpoint, CancellationToken ct)
+    {
+        var videos = additions.ToArray();
+        if (videos.Any(id => !IsVideoId(id)))
+            throw new PlatformApiException("youtube_invalid_id", "Invalid YouTube video ID format.", 400);
+        var videoIds = videos.ToHashSet(StringComparer.Ordinal);
+        if (videoIds.Count != videos.Length)
+            throw new ArgumentException("YouTube append videos must be distinct.", nameof(additions));
+        var itemIds = ValidateExpectedSlots(account, playlistId, expected, videoIds);
+        var appendPosition = expected.Tracks.Count;
+
+        var mutationStarted = false;
+        try
+        {
+            // A same-count replacement can add a video without changing playlist metadata.
+            if (checkpoint is null || !await VerifyRecentPlaylistAsync(account, playlistId, expected, null, ct))
+                await ReadExactSlotsAsync(account, playlistId, expected, ct);
+
+            await using var session = await OpenWriteSessionAsync(account, expected.CapturedAccount, ct);
+            string? lastInsertedId = null;
+            for (var index = 0; index < videos.Length; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (beforeSend is not null) await beforeSend(ct);
+                ct.ThrowIfCancellationRequested();
+                mutationStarted = true;
+                try
+                {
+                    lastInsertedId = await session.InsertPlaylistItemAsync(playlistId, videos[index], appendPosition + index, ct);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw InsertOutcomeUnknown(ex);
+                }
+                if (!PlaylistSyncCoordinator.IsStableYouTubeItemId(lastInsertedId) || !itemIds.Add(lastInsertedId))
+                    throw InsertOutcomeUnknown();
+                if (checkpoint is not null) await checkpoint(index + 1, lastInsertedId, ct);
+            }
+            return lastInsertedId!;
+        }
+        catch (InvalidOperationException ex) when (!mutationStarted)
+        {
+            throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
+        }
+        catch (Google.GoogleApiException ex)
+        {
+            throw YouTubeApiErrors.Classify(ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw YouTubeApiErrors.Unavailable(ex);
+        }
+        catch (Google.Apis.Auth.OAuth2.Responses.TokenResponseException ex)
+        {
+            throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.", ex);
+        }
+    }
+
+    private (YouTubeService Service, long Timestamp)? GetRecentCapture(PlaylistRemoteSnapshot expected)
+        => _client is YouTubeService youtube && expected.CapturedAccount is not null
+            && expected.CapturedTimestamp is { } capturedAt && IsRecentCapture(capturedAt)
+                ? (youtube, capturedAt) : null;
+
+    private static bool IsRecentCapture(long capturedAt)
+    {
+        var elapsed = Stopwatch.GetElapsedTime(capturedAt);
+        return elapsed >= TimeSpan.Zero && elapsed <= WriteCaptureMaxAge;
+    }
+
+    private Task<IYouTubePlaylistWriteSession> OpenWriteSessionAsync(
+        PlatformAccountContext account, PlaylistReadAccount? capturedAccount, CancellationToken ct)
+        => _client is YouTubeService youtube
+            ? youtube.OpenPlaylistWriteSessionAsync(account, capturedAccount, ct)
+            : _client.OpenWriteSessionAsync(account, ct);
+
+    public async Task<PlaylistRemoteSnapshot?> ConfirmEditsAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlyList<PlaylistRemoteTrack> projected, CancellationToken ct)
+    {
+        if (_client is not YouTubeService youtube || expected.CapturedAccount is not { } capturedAccount
+            || !expected.IsComplete || expected.Id != playlistId || projected.Count > expected.Tracks.Count)
+            return null;
+
+        var original = expected.Tracks.Select(Occurrence).ToHashSet();
+        if (projected.Any(track => !original.Contains(Occurrence(track)))
+            || projected.Count(track => !track.IsAvailable) != expected.UnavailableItemCount)
+            return null;
+
+        var snapshot = expected with { Tracks = projected };
+        try
+        {
+            ValidateExpectedSlots(account, playlistId, snapshot);
+            var capturedAt = Stopwatch.GetTimestamp();
+            var metadata = await youtube.GetOwnedPlaylistMetadataAsync(account, playlistId, ct);
+            if (metadata.Account != capturedAccount || metadata.Name != expected.Name || metadata.ItemCount != projected.Count)
+                return null;
+
+            // The caller has successful edit receipts and still needs a full verification read.
+            return snapshot with
+            {
+                Name = metadata.Name, Revision = metadata.Revision, ArtworkUrl = metadata.ArtworkUrl,
+                CapturedAccount = metadata.Account, CapturedTimestamp = capturedAt
+            };
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+        catch (PlatformApiException ex) when (ex.Code is "remote_changed" or "destination_unavailable"
+            or "youtube_account_changed" or "youtube_playlist_unavailable" or "youtube_playlist_incomplete_response")
+        {
+            return null;
+        }
+        catch (Google.GoogleApiException ex)
+        {
+            throw YouTubeApiErrors.Classify(ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw YouTubeApiErrors.Unavailable(ex);
+        }
+        catch (Google.Apis.Auth.OAuth2.Responses.TokenResponseException ex)
+        {
+            throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.", ex);
+        }
+
+        static (string? ItemId, string VideoId, bool IsAvailable) Occurrence(PlaylistRemoteTrack track)
+            => (track.RemoteItemId, track.ExternalId, track.IsAvailable);
+    }
+
+    async Task IPlaylistSlotWriter.ApplyEditsAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlyList<PlaylistSlotEdit> edits, Func<CancellationToken, Task> beforeSend,
+        Func<int, string?, CancellationToken, Task> checkpoint, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(edits);
+        ArgumentNullException.ThrowIfNull(beforeSend);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        ValidateExpectedSlots(account, playlistId, expected);
+
+        var mutationStarted = false;
+        try
+        {
+            var planned = await PreflightSlotEditsAsync(account, playlistId, expected, edits, ct);
+            if (planned.Length == 0) return;
+
+            await using var session = await OpenWriteSessionAsync(account, expected.CapturedAccount, ct);
+            ct.ThrowIfCancellationRequested();
+            await beforeSend(ct);
+            for (var index = 0; index < planned.Length; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                mutationStarted = true;
+                var (item, destination) = planned[index];
+                if (destination is { } position)
+                    await session.MovePlaylistItemAsync(playlistId, item, position, ct);
+                else
+                    await session.DeletePlaylistItemAsync(item.Id, ct);
+                await checkpoint(index + 1, null, ct);
+            }
+        }
+        catch (InvalidOperationException ex) when (!mutationStarted)
+        {
+            throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
+        }
+        catch (Google.GoogleApiException ex)
+        {
+            throw YouTubeApiErrors.Classify(ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw YouTubeApiErrors.Unavailable(ex);
+        }
+        catch (Google.Apis.Auth.OAuth2.Responses.TokenResponseException ex)
+        {
+            throw new PlatformReconnectRequiredException("Reconnect YouTube to continue.", ex);
+        }
+    }
+
+    private async Task<(YouTubeWritablePlaylistItem Item, int? Destination)[]> PreflightSlotEditsAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlyList<PlaylistSlotEdit> edits, CancellationToken ct)
+    {
+        if (edits.Count > 0 && GetRecentCapture(expected) is not null)
+        {
+            var slots = GetCapturedSlots(expected);
+            var planned = PlanSlotEdits(slots, edits);
+            var affectedIds = planned.Select(edit => edit.Item.Id).ToHashSet(StringComparer.Ordinal);
+            var affected = slots.Where(item => affectedIds.Contains(item.Id)).ToArray();
+            if (await VerifyRecentPlaylistAsync(account, playlistId, expected, affected, ct)) return planned;
+        }
+
+        var current = await ReadExactSlotsAsync(account, playlistId, expected, ct);
+        return PlanSlotEdits(current, edits);
+    }
+
+    private async Task<bool> VerifyRecentPlaylistAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlyList<YouTubeWritablePlaylistItem>? editTargets, CancellationToken ct)
+    {
+        if (GetRecentCapture(expected) is not { } capture || editTargets?.Any(item => item.Id.Contains(',')) == true)
+            return false;
+
+        await capture.Service.VerifyRecentPlaylistAsync(account, playlistId, expected, editTargets, ct);
+        return IsRecentCapture(capture.Timestamp);
+    }
+
+    private static YouTubeWritablePlaylistItem[] GetCapturedSlots(PlaylistRemoteSnapshot expected)
+        => expected.Tracks.Select(track => new YouTubeWritablePlaylistItem(track.RemoteItemId!,
+            IsVideoId(track.ExternalId) ? track.ExternalId : null, track.Position, track.IsAvailable)).ToArray();
+
+    private static (YouTubeWritablePlaylistItem Item, int? Destination)[] PlanSlotEdits(
+        IReadOnlyList<YouTubeWritablePlaylistItem> current, IReadOnlyList<PlaylistSlotEdit> edits)
+    {
+        var slots = current.ToList();
+        var planned = new (YouTubeWritablePlaylistItem, int?)[edits.Count];
+        for (var index = 0; index < planned.Length; index++)
+        {
+            var (position, destination) = edits[index];
+            if (position < 0 || position >= slots.Count || !slots[position].IsAvailable
+                || (destination is { } target && (target < 0 || target >= slots.Count)))
+                throw PlaylistWritePreflight.RemoteChanged();
+            var item = slots[position];
+            planned[index] = (item with { Position = position }, destination);
+            slots.RemoveAt(position);
+            if (destination is { } moveTo) slots.Insert(moveTo, item);
+        }
+        return planned;
+    }
+
+    private HashSet<string> ValidateExpectedSlots(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlySet<string>? additions = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
+        ArgumentNullException.ThrowIfNull(expected);
+        if (string.IsNullOrWhiteSpace(account.ExpectedExternalAccountId))
+            throw new PlatformApiException("destination_unavailable", "YouTube writes require the original connected account.", 409);
+        return GetExactSlotIds(account, playlistId, expected, additions) ?? throw PlaylistWritePreflight.RemoteChanged();
+    }
+
+    private HashSet<string>? GetExactSlotIds(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlySet<string>? additions = null)
+    {
+        if (!expected.IsComplete || expected.Id != playlistId || string.IsNullOrWhiteSpace(expected.Revision)
+            || expected.UnavailableItemCount != expected.Tracks.Count(item => !item.IsAvailable)
+            || (expected.CapturedAccount is { } captured && (captured.Context != account
+                || captured.Service != PlatformId || captured.ExternalAccountId != account.ExpectedExternalAccountId)))
+            return null;
+
+        var itemIds = new HashSet<string>(StringComparer.Ordinal);
+        for (var index = 0; index < expected.Tracks.Count; index++)
+        {
+            var track = expected.Tracks[index];
+            if (!PlaylistSyncCoordinator.IsStableYouTubeItemId(track.RemoteItemId) || !itemIds.Add(track.RemoteItemId!)
+                || track.Position != index
+                || (!IsVideoId(track.ExternalId) && (track.IsAvailable || track.ExternalId != $"!unavailable:{track.RemoteItemId}"))
+                || additions?.Contains(track.ExternalId) == true
+                || (track.ReadScope is { } scope && (scope.UserId != account.UserId
+                    || scope.ConnectedServiceAccountId != account.ConnectedServiceAccountId
+                    || scope.ExternalAccountId != account.ExpectedExternalAccountId
+                    || scope.Service != PlatformId || scope.ServicePlaylistId != playlistId)))
+                return null;
+        }
+        return itemIds;
+    }
+
+    private async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> ReadExactSlotsAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken ct)
+    {
+        var current = await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, ct);
+        if (current.Count != expected.Tracks.Count)
+            throw PlaylistWritePreflight.RemoteChanged();
+        for (var index = 0; index < current.Count; index++)
+        {
+            var item = current[index];
+            var track = expected.Tracks[index];
+            if (item.Id != track.RemoteItemId || item.Position != track.Position || item.IsAvailable != track.IsAvailable
+                || (item.VideoId ?? $"!unavailable:{item.Id}") != track.ExternalId
+                || (item.VideoId is null ? item.IsAvailable : !IsVideoId(item.VideoId)))
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
+        return current;
+    }
+
+    private static bool IsVideoId(string? id)
+        => id is { Length: > 0 and <= 128 } && id.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
+
+    private static PlatformApiException InsertOutcomeUnknown(Exception? ex = null) => new(
+        "youtube_playlist_write_unknown", "YouTube did not confirm a distinct new playlist item ID. Cantaro could not verify the outcome.",
+        409, innerException: ex);
+
     internal async Task ReconcileKeepingOccurrencesAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<YouTubeReconcileStep, CancellationToken, Task>? beforeSend = null,
+        Func<string, Task>? inserted = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         try
         {
-            await ReconcileCoreAsync(account, playlistId, trackIds, expected, retainedOccurrences, cancellationToken);
+            await ReconcileCoreAsync(account, playlistId, trackIds, expected, retainedOccurrences, cancellationToken,
+                beforeSend, inserted);
         }
         catch (Google.GoogleApiException ex)
         {
@@ -184,7 +516,8 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
     private async Task ReconcileCoreAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<YouTubeReconcileStep, CancellationToken, Task>? beforeSend,
+        Func<string, Task>? inserted)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
         ArgumentNullException.ThrowIfNull(trackIds);
@@ -193,30 +526,9 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
 
         if (!expected.IsComplete || expected.Id != playlistId)
             throw PlaylistWritePreflight.RemoteChanged();
-        List<YouTubeWritablePlaylistItem> current;
-        try
-        {
-            current = (await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, cancellationToken)).ToList();
-        }
-        catch (InvalidOperationException ex)
-        {
-            throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
-        }
-        if (current.Count != expected.Tracks.Count)
-            throw PlaylistWritePreflight.RemoteChanged();
-
-        for (var index = 0; index < current.Count; index++)
-        {
-            var item = current[index];
-            var track = expected.Tracks[index];
-            var externalId = item.VideoId ?? $"!unavailable:{item.Id}";
-            var expectedItemId = track.RemoteItemId;
-            var hasExpectedItemId = !string.IsNullOrWhiteSpace(expectedItemId)
-                && !expectedItemId.StartsWith(YouTubeService.MissingPlaylistItemIdPrefix, StringComparison.Ordinal);
-            if (externalId != track.ExternalId || item.IsAvailable != track.IsAvailable
-                || item.Position != track.Position || (hasExpectedItemId && item.Id != expectedItemId))
-                throw PlaylistWritePreflight.RemoteChanged();
-        }
+        var (slots, verifiedAnchors) = await PreflightReconciliationAsync(
+            account, playlistId, trackIds, expected, retainedOccurrences, cancellationToken);
+        var current = slots.ToList();
 
         var protectedItemIds = current.Where(item => !item.IsAvailable).Select(item => item.Id).ToArray();
         var currentReadable = current.Where(item => item.IsAvailable).ToArray();
@@ -263,7 +575,7 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
 
         // Select anchors before choosing surplus duplicates to delete. Every
         // anchor can stay in place, and the remaining matches need at most one move each.
-        var anchors = FindAnchors(currentReadable, desiredVideoIds);
+        var anchors = verifiedAnchors ?? FindAnchors(currentReadable, desiredVideoIds);
         var placed = new YouTubeWritablePlaylistItem?[desiredVideoIds.Count];
         var retainedIds = anchors.OfType<YouTubeWritablePlaylistItem>()
             .Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
@@ -289,6 +601,7 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
         }
 
         IYouTubePlaylistWriteSession? session = null;
+        HashSet<string>? knownItemIds = null;
         try
         {
             for (var index = current.Count - 1; index >= 0; index--)
@@ -296,7 +609,8 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
                 var item = current[index];
                 if (!item.IsAvailable || retainedIds.Contains(item.Id)) continue;
 
-                session ??= await _client.OpenWriteSessionAsync(account, cancellationToken);
+                session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
+                await CheckBeforeSendAsync(index);
                 await session.DeletePlaylistItemAsync(item.Id, cancellationToken);
                 current.RemoveAt(index);
             }
@@ -318,7 +632,8 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
                     var targetPhysical = Math.Clamp(existingIndex, firstPosition, lastPosition);
                     if (existingIndex != targetPhysical)
                     {
-                        session ??= await _client.OpenWriteSessionAsync(account, cancellationToken);
+                        session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
+                        await CheckBeforeSendAsync(existingIndex, moveTo: targetPhysical);
                         await session.MovePlaylistItemAsync(playlistId, itemToMove, targetPhysical, cancellationToken);
                         current.RemoveAt(existingIndex);
                         current.Insert(targetPhysical, itemToMove);
@@ -326,12 +641,25 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
                 }
                 else
                 {
-                    session ??= await _client.OpenWriteSessionAsync(account, cancellationToken);
-                    var id = await session.InsertPlaylistItemAsync(
-                        playlistId, desiredVideoIds[desiredIndex], anchorPhysical, cancellationToken);
-                    var inserted = new YouTubeWritablePlaylistItem(id, desiredVideoIds[desiredIndex], anchorPhysical);
-                    current.Insert(anchorPhysical, inserted);
-                    placed[desiredIndex] = inserted;
+                    session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
+                    knownItemIds ??= slots.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
+                    var videoId = desiredVideoIds[desiredIndex];
+                    await CheckBeforeSendAsync(anchorPhysical, insert: videoId);
+                    string id;
+                    try
+                    {
+                        id = await session.InsertPlaylistItemAsync(playlistId, videoId, anchorPhysical, cancellationToken);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        throw InsertOutcomeUnknown(ex);
+                    }
+                    if (!PlaylistSyncCoordinator.IsStableYouTubeItemId(id) || !knownItemIds.Add(id))
+                        throw InsertOutcomeUnknown();
+                    if (inserted is not null) await inserted(id);
+                    var newItem = new YouTubeWritablePlaylistItem(id, videoId, anchorPhysical);
+                    current.Insert(anchorPhysical, newItem);
+                    placed[desiredIndex] = newItem;
                 }
             }
         }
@@ -348,6 +676,71 @@ public sealed class YouTubePlaylistWriter : IPlaylistWriter
             || retainedOccurrences is { Count: > 0 } && current.Count(item => item.IsAvailable
                 && retainedOccurrences.TryGetValue(item.Id, out var videoId) && item.VideoId == videoId) != retainedOccurrences.Count)
             throw new InvalidOperationException("The YouTube playlist could not be reconciled.");
+
+        async Task CheckBeforeSendAsync(int index, int? moveTo = null, string? insert = null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (beforeSend is null) return;
+            var step = insert is null
+                ? YouTubeReconcileStep.PrepareEdit(account, playlistId, current, index, moveTo)
+                : YouTubeReconcileStep.PrepareInsert(account, playlistId, insert, current, index);
+            await beforeSend(step, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task<(IReadOnlyList<YouTubeWritablePlaylistItem> Slots, YouTubeWritablePlaylistItem?[]? Anchors)>
+        PreflightReconciliationAsync(
+            PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
+            PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences, CancellationToken ct)
+    {
+        IReadOnlyList<YouTubeWritablePlaylistItem> current;
+        try
+        {
+            if (GetRecentCapture(expected) is not null && retainedOccurrences is not { Count: > 0 }
+                && !string.IsNullOrWhiteSpace(expected.Name)
+                && !expected.Tracks.Any(track => !track.IsAvailable || track.ReadScope?.Held is not null)
+                && trackIds.All(IsVideoId) && GetExactSlotIds(account, playlistId, expected) is not null
+                && !RequiresInsert(expected.Tracks, trackIds))
+            {
+                var captured = GetCapturedSlots(expected);
+                var anchors = FindAnchors(captured, trackIds);
+                var anchoredIds = anchors.OfType<YouTubeWritablePlaylistItem>().Select(item => item.Id)
+                    .ToHashSet(StringComparer.Ordinal);
+                // Only occurrences outside the anchors are moved or deleted. Verify their
+                // original positions and keep the same anchors for the write.
+                var affected = captured.Where(item => !anchoredIds.Contains(item.Id)).ToArray();
+                if (affected.Length is > 0 and <= ReconciliationTargetLimit
+                    && await VerifyRecentPlaylistAsync(account, playlistId, expected, affected, ct))
+                    return (captured, anchors);
+            }
+
+            current = await _client.GetPlaylistWritePreflightAsync(account, playlistId, expected, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new PlatformApiException("destination_unavailable", ex.Message, 409, innerException: ex);
+        }
+        if (current.Count != expected.Tracks.Count)
+            throw PlaylistWritePreflight.RemoteChanged();
+
+        for (var index = 0; index < current.Count; index++)
+        {
+            var item = current[index];
+            var track = expected.Tracks[index];
+            var externalId = item.VideoId ?? $"!unavailable:{item.Id}";
+            if (externalId != track.ExternalId || item.IsAvailable != track.IsAvailable || item.Position != track.Position
+                || (PlaylistSyncCoordinator.IsStableYouTubeItemId(track.RemoteItemId) && item.Id != track.RemoteItemId))
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
+        return (current, null);
+    }
+
+    private static bool RequiresInsert(IReadOnlyList<PlaylistRemoteTrack> captured, IReadOnlyList<string> desired)
+    {
+        // Moves and deletes can keep the total size unchanged even when a video needs another occurrence.
+        var existing = captured.ToLookup(track => track.ExternalId, StringComparer.Ordinal);
+        return desired.GroupBy(id => id, StringComparer.Ordinal).Any(group => group.Count() > existing[group.Key].Count());
     }
 
     private static YouTubeWritablePlaylistItem?[] FindAnchors(

@@ -12,14 +12,14 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
     private readonly Dictionary<Guid, LookupBudget> _budgets = [];
 
     public async Task<HashSet<Guid>> RefreshAsync(ApplicationDbContext db, PlaylistReadAccount account,
-        SpotifySyncReadSnapshot snapshot, CancellationToken ct)
+        SpotifySyncReadSnapshot snapshot, CancellationToken ct, PlaylistLoadedReceipt? receipt = null)
     {
         // Catalog writes use their own connection. Never issue them under a caller's transaction.
         if (db.Database.IsRelational()
             && (db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null))
             return [];
 
-        var records = await ReadAcknowledgedCatalogAsync(db, account, snapshot, catalog.GetUtcNow(), ct);
+        var records = await ReadAcknowledgedCatalogAsync(db, account, snapshot, catalog.GetUtcNow(), ct, receipt);
         var continuations = new HashSet<Guid>();
         foreach (var group in records.GroupBy(record => (record.MappingId, record.LeaseId)))
         {
@@ -77,7 +77,8 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
             && item.RevalidateAfter is { } expires && expires >= verified && expires <= now;
 
     private static async Task<List<AcknowledgedCatalogItem>> ReadAcknowledgedCatalogAsync(ApplicationDbContext db,
-        PlaylistReadAccount account, SpotifySyncReadSnapshot snapshot, DateTimeOffset now, CancellationToken ct)
+        PlaylistReadAccount account, SpotifySyncReadSnapshot snapshot, DateTimeOffset now, CancellationToken ct,
+        PlaylistLoadedReceipt? receipt)
     {
         var readable = snapshot.Items.Select(item => item.Track?.Id).OfType<string>()
             .ToLookup(id => id, StringComparer.Ordinal);
@@ -100,7 +101,7 @@ internal sealed class SpotifyPlaylistCatalogRefresh(ProviderCatalogAcquisition c
         foreach (var row in links)
         {
             var link = row.Mapping;
-            var receipts = (PlaylistSyncBaseline.Parse(link.BaselineJson)?.Items ?? [])
+            var receipts = ((await PlaylistReceiptStore.ReadAsync(db, link, ct, receipt))?.Items ?? [])
                 .Where(item => item.ExternalId is not null).ToLookup(item => item.ExternalId!, StringComparer.Ordinal);
             var groups = PlaylistDestinationReadBindings.FindUnambiguousSpotifyReceiptGroups(receipts,
                 id => readable[id].Count()).ToArray();

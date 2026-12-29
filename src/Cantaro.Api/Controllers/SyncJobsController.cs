@@ -66,7 +66,8 @@ public sealed class SyncJobsController(
     MusicSyncThrottleService throttleService,
     IServiceScopeFactory serviceScopeFactory,
     OutboundPlaylistSyncService outboundSync,
-    MusicSyncJobEvents events) : ControllerBase
+    MusicSyncJobEvents events,
+    MusicSyncJobWakeup wakeup) : ControllerBase
 {
     private sealed record JobCursor(DateTimeOffset CreatedAt, Guid Id);
 
@@ -238,6 +239,7 @@ public sealed class SyncJobsController(
             });
         }
 
+        wakeup.Signal();
         return AcceptedAtAction(nameof(Get), new { id = job.Id }, ToResponse(job));
     }
 
@@ -309,6 +311,7 @@ public sealed class SyncJobsController(
                 jobId = await FindActiveJobIdAsync(userId, service, cancellationToken)
             });
         }
+        wakeup.Signal();
         return AcceptedAtAction(nameof(Get), new { id = job.Id }, ToResponse(job));
     }
 
@@ -471,7 +474,7 @@ public sealed class SyncJobsController(
             PlaylistNames = playlists.Select(item => item.Name).Take(3).ToList(),
             CurrentPlaylistName = job.CurrentPlaylistName,
             CurrentSongName = job.CurrentSongName,
-            ErrorMessage = job.ErrorMessage,
+            ErrorMessage = MusicSyncFailureClassifier.DisplayMessage(job.ErrorMessage),
             CreatedAt = job.CreatedAt,
             UpdatedAt = job.UpdatedAt,
             StartedAt = job.StartedAt,

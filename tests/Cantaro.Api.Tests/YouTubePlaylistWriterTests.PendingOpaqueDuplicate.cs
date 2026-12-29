@@ -41,7 +41,7 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal("success", link.LastSyncStatus);
         Assert.Equal(0, client.WriteCount);
         var initialEntries = await db.PlaylistEntries.OrderBy(entry => entry.Position).ToListAsync(ct);
-        var initialReceipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var initialReceipts = (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items;
         Assert.Equal(["item-0", "item-1", "item-2", "item-3"], initialReceipts.Select(item => item.RemoteItemId));
         var firstCopy = initialEntries[1];
         var survivingCopy = initialEntries[3];
@@ -61,7 +61,7 @@ public sealed partial class YouTubePlaylistWriterTests
         await coordinator.RunAsync(Account.UserId, playlistId, "youtube", ct);
 
         var remaining = await db.PlaylistEntries.OrderBy(entry => entry.Position).ToListAsync(ct);
-        var receipts = PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items;
+        var receipts = (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items;
         var survivingReceipt = Assert.Single(receipts, item => item.RemoteItemId == "item-3");
         Assert.Multiple(
             () => Assert.Equal("success", link.LastSyncStatus),

@@ -1,7 +1,7 @@
 import { playlistSyncApi, type PlaylistMatchCandidate, type PlaylistMatchSearch } from '@cantaro/client-shared/music';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-export function usePlaylistMatchReview(playlistId: string, mappingId: string, entryId: string, onSync: () => Promise<boolean>, onResolved: () => void) {
+export function usePlaylistMatchReview(playlistId: string, mappingId: string, entryId: string, onSync: (() => Promise<boolean>) | null, onResolved: () => void) {
   const [result, setResult] = useState<PlaylistMatchSearch | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [searching, setSearching] = useState(true);
@@ -10,6 +10,8 @@ export function usePlaylistMatchReview(playlistId: string, mappingId: string, en
   const [selected, setSelected] = useState<PlaylistMatchCandidate | null>(null);
   const generation = useRef(0);
   const locked = useRef(false);
+  const latestSync = useRef(onSync);
+  useLayoutEffect(() => { latestSync.current = onSync; }, [onSync]);
 
   const search = useCallback(async (query?: string) => {
     const current = ++generation.current;
@@ -46,7 +48,9 @@ export function usePlaylistMatchReview(playlistId: string, mappingId: string, en
     setError(null);
     try {
       await saveMatch();
-      if (await onSync()) onResolved();
+      // Respect the queue availability at confirmation and after saving the match.
+      const queued = onSync && await latestSync.current?.();
+      if (queued !== false) onResolved();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not save this match. Try again.');
     } finally {

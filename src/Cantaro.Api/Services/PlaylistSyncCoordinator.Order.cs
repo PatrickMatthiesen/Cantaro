@@ -4,18 +4,21 @@ namespace Cantaro.Api.Services;
 
 public sealed partial class PlaylistSyncCoordinator
 {
-    public Task ResolveOrderAsync(int userId, Guid playlistId, Guid mappingId, string use, CancellationToken ct)
-        => WithLeaseAsync(userId, playlistId, async (playlist, token) =>
+    internal async Task ResolveOrderAsync(int userId, Guid playlistId, Guid mappingId, string use, CancellationToken ct,
+        string? previewToken = null)
+    {
+        await WithLeaseAsync(userId, playlistId, async (playlist, token) =>
         {
             if (use is not ("cantaro" or "platform"))
                 throw new PlatformApiException("invalid_order", "Choose which playlist order to keep.", 400);
             var link = await db.ServicePlaylistMappings.Include(item => item.ConnectedServiceAccount).SingleOrDefaultAsync(item => item.Id == mappingId
                 && item.PlaylistId == playlistId && item.UserId == userId && item.State == "active", token)
                 ?? throw new PlatformApiException("link_not_found", "Playlist link not found.", 404);
-            if (link.LastSyncStatus != "order_conflict" && PlaylistSyncBaseline.Parse(link.BaselineJson)?.OrderConflict != true)
+            if (link.LastSyncStatus != "order_conflict" && PlaylistReceiptStore.Header(link)?.OrderConflict != true)
                 throw new PlatformApiException("order_already_resolved", "This playlist no longer has an order conflict.", 409);
             var confirmedEntries = new HashSet<Guid>();
-            var read = await ReadLinkAsync(playlist, link, link.LastSyncStatus, confirmedEntries, token);
+            var read = await ReadLinkAsync(playlist, link, link.LastSyncStatus, confirmedEntries, token,
+                orderPreviewToken: previewToken);
             if (read.AmbiguousWrite)
                 throw new PlatformApiException("interrupted_playlist_write",
                     InterruptedWriteMessage, 409);
@@ -25,10 +28,14 @@ public sealed partial class PlaylistSyncCoordinator
             var current = await ReadItemsAsync(playlistId, token, link.Service);
             if (!read.HasRecoveryMembership(current))
                 throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
+            var (protectedEntries, unresolvedAppend, otherLinks) = await ReadProtectionAsync(playlist, [read], current, token);
+            confirmedEntries.UnionWith(protectedEntries);
+            var reserved = DeferredSiblings([read], current);
+            confirmedEntries.UnionWith(reserved);
+            reserved.UnionWith(protectedEntries);
+            current = PreserveEntries(current, reserved);
             var merged = link.SyncMode == "from_cantaro" ? current
-                : PlaylistSyncMerge.Merge(current, read.Previous, read.Items, playlist.AllowDuplicateTracks,
-                    read.Acknowledged, orderConflict: true, positioned: read.Positioned,
-                    confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences).Items;
+                : read.MergeMembership(current, protectedEntries, playlist.AllowDuplicateTracks, resolvingOrder: true).Items;
             if (use == "platform")
                 merged = PlaylistSyncMerge.UseRemoteOrder(merged,
                     read.YouTubeRecovery == YouTubeRecoveryMode.None ? read.Items : read.Acknowledged!,
@@ -36,7 +43,21 @@ public sealed partial class PlaylistSyncCoordinator
                     confirmedYouTubeOccurrences: read.ConfirmedYouTubeOccurrences);
             await PersistAtomicallyAsync(async () =>
             {
-                await SaveItemsAsync(playlist, merged, token, confirmedEntries);
+                if (previewToken is not null)
+                {
+                    // Matching workers can change entry identities without taking
+                    // the sync lease. Lock the revision through this transaction,
+                    // even if keeping Cantaro's order won't move any local rows.
+                    var scope = db.Playlists.Where(row => row.Id == playlist.Id && row.UserId == userId
+                        && row.SyncRevision == playlist.SyncRevision && row.SyncLeaseId == playlist.SyncLeaseId);
+                    var currentRevision = db.Database.IsRelational()
+                        ? await scope.ExecuteUpdateAsync(set => set.SetProperty(row => row.SyncRevision, row => row.SyncRevision), token) == 1
+                        : await scope.AnyAsync(token);
+                    if (!currentRevision || (await PlaylistOrderComparison.LoadAsync(db, link,
+                            read.SourceGeneration, token))?.PreviewToken != previewToken)
+                        throw PlaylistOrderComparison.Changed();
+                }
+                await SaveMergedItemsAsync(playlist, merged, confirmedEntries, [read], unresolvedAppend ? [] : otherLinks, token);
                 read.OrderConflict = false;
                 read.YouTubeLocalOrder = use == "platform" && read.YouTubeLocalOrder is not null
                     ? GetYouTubeLocalOrder(merged, read.Acknowledged!) : null;
@@ -46,15 +67,19 @@ public sealed partial class PlaylistSyncCoordinator
                     {
                         YouTubeRecovery = use == "cantaro" ? YouTubeRecoveryMode.AllowReorder : YouTubeRecoveryMode.KeepOrder
                     };
-                link.BaselineJson = baseline.Serialize();
+                await PlaylistReceiptStore.StageAsync(db, link, baseline, token);
                 link.PendingWriteJson = null;
                 ObserveRemoteName(playlist, link, read.Snapshot.Name);
                 link.LastSyncStatus = "pending";
+                link.AutomaticAttempt = false;
                 link.LastError = null;
+                link.LastSyncIssueCode = null;
                 link.NextAttemptAt = clock.GetUtcNow();
                 await db.SaveChangesAsync(token);
             }, token);
         }, ct);
+        wakeup?.Signal();
+    }
 
     private static string[] GetYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
         IReadOnlyList<PlaylistSyncItem> acknowledged)

@@ -9,7 +9,6 @@ public partial class MusicLibraryQueryService(ApplicationDbContext dbContext)
 {
     private readonly ApplicationDbContext _dbContext = dbContext;
     private static DateTimeOffset UtcNow => DateTimeOffset.UtcNow;
-    private static readonly TimeSpan PlaylistEditDelay = TimeSpan.FromSeconds(30);
 
     public async Task<MusicLibraryResponse> GetLibraryAsync(int userId, CancellationToken cancellationToken)
     {
@@ -440,17 +439,7 @@ public partial class MusicLibraryQueryService(ApplicationDbContext dbContext)
     {
         playlist.UpdatedAt = now;
         playlist.SyncRevision++;
-        if (playlist.SyncEnabled)
-        {
-            var linkRetries = await _dbContext.ServicePlaylistMappings
-                .Where(link => link.PlaylistId == playlist.Id && link.UserId == playlist.UserId
-                    && link.State == "active" && link.NextAttemptAt != null)
-                .Select(link => link.NextAttemptAt).ToListAsync(cancellationToken);
-            var scheduled = now + PlaylistEditDelay;
-            if (playlist.NextSyncAt < scheduled) scheduled = playlist.NextSyncAt.Value;
-            if (linkRetries.Max() is { } retry && retry > scheduled && retry > now) scheduled = retry;
-            playlist.NextSyncAt = scheduled;
-        }
+        PlaylistSyncScheduler.ScheduleAfterChange(playlist, now);
         await _dbContext.SaveChangesAsync(cancellationToken);
     }
 

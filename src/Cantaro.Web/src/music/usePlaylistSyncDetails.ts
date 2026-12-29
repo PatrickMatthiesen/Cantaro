@@ -1,9 +1,15 @@
 import { playlistSyncApi, type PlaylistSyncDetails } from '@cantaro/client-shared/music';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { hasCompletedPlaylistLinkSync, isPlaylistLinkSyncPending, requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
+import { hasCompletedPlaylistLinkSync, isPlaylistLinkSyncPending, playlistSyncPollDelay, requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
 
 type SyncOperation = () => Promise<PlaylistSyncDetails | void>;
 type SyncStatusResult = { details: PlaylistSyncDetails | null; error: string | null };
+const manualPollWindow = 12_000;
+
+function isQueuedRun(label: string, details: PlaylistSyncDetails | null) {
+  return details?.links.some((link) => (label === 'sync-all' || label === `sync-${link.mappingId}`)
+    && isPlaylistLinkSyncPending(link)) ?? false;
+}
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : 'Playlist sync failed.';
@@ -36,19 +42,35 @@ async function runOperation(playlistId: string, operation: SyncOperation) {
   return { ...await readStatus(playlistId), succeeded: true };
 }
 
-function usePendingSyncPolling(
+function useSyncPolling(
   details: PlaylistSyncDetails | null,
   busy: boolean,
   reload: (background?: boolean) => Promise<void>,
+  manualPollUntil: number,
 ) {
-  const enabled = !busy && Boolean(details?.links.some(isPlaylistLinkSyncPending));
   useEffect(() => {
-    if (!enabled) return;
-    const timer = window.setInterval(() => {
+    if (busy || !details || playlistSyncPollDelay(details, Date.now(), manualPollUntil) === null) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      const delay = playlistSyncPollDelay(details, Date.now(), manualPollUntil);
+      if (delay === null || document.visibilityState !== 'visible') return;
+      timer = window.setTimeout(() => {
+        void reload(true);
+        schedule();
+      }, delay);
+    };
+    function handleVisibilityChange() {
+      window.clearTimeout(timer);
       if (document.visibilityState === 'visible') void reload(true);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [enabled, reload]);
+      schedule();
+    }
+    schedule();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [busy, details, reload, manualPollUntil]);
 }
 
 function useSyncStatus() {
@@ -75,6 +97,7 @@ function useSyncStatus() {
 export function usePlaylistSyncDetails(playlistId: string) {
   const { details, isLoading, error, setError, setIsLoading, applyStatus } = useSyncStatus();
   const [busy, setBusy] = useState<string | null>(null);
+  const [manualPollUntil, setManualPollUntil] = useState(0);
   const generation = useRef(0);
   const locked = useRef(false);
   const statusRequest = useRef<AbortController | null>(null);
@@ -98,6 +121,7 @@ export function usePlaylistSyncDetails(playlistId: string) {
 
   useEffect(() => {
     setBusy(null);
+    setManualPollUntil(0);
     void reload(false);
     const generationRef = generation;
     const lockedRef = locked;
@@ -108,7 +132,7 @@ export function usePlaylistSyncDetails(playlistId: string) {
     };
   }, [cancelStatusRequest, reload]);
 
-  usePendingSyncPolling(details, isLoading || busy !== null, reload);
+  useSyncPolling(details, isLoading || busy !== null, reload, manualPollUntil);
 
   const perform = useCallback(async (label: string, operation: SyncOperation) => {
     if (locked.current) return false;
@@ -120,9 +144,13 @@ export function usePlaylistSyncDetails(playlistId: string) {
     setError(null);
     try {
       const result = await runOperation(playlistId, operation);
-      if (result.succeeded) requestPlaylistSyncDataRefresh();
+      // Queueing alone changes no songs. A fast worker may already have finished
+      // one link, so still check the response for completed work.
+      const queued = result.succeeded && current === generation.current && isQueuedRun(label, result.details);
+      if (result.succeeded && !queued) requestPlaylistSyncDataRefresh();
       if (current !== generation.current) return false;
-      applyStatus(result, !result.succeeded);
+      if (queued) setManualPollUntil(Date.now() + manualPollWindow);
+      applyStatus(result, !result.succeeded || queued);
       return result.succeeded;
     } finally {
       if (current === generation.current) {

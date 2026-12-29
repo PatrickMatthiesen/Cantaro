@@ -1,0 +1,190 @@
+using Cantaro.Api.Models;
+
+namespace Cantaro.Api.Services;
+
+public sealed partial class PlaylistSyncCoordinator
+{
+    // An observed occurrence can be moved without giving it export permission.
+    // Only a fully matched projection is eligible for a full-list write.
+    private sealed record PlaylistChanges(PlaylistSlotPlan? Slots, AdditionPlan Additions, bool Limited,
+        MatchedPlaylist? Projection = null, bool DeferredRepeatedEdit = false);
+
+    private async Task ApplyChangesAsync(Playlist playlist, LinkRead read, HashSet<Guid> protectedEntries,
+        List<PlaylistEntry> entries, CancellationToken ct)
+    {
+        if (read.AmbiguousWrite) return;
+        var link = read.Link;
+        var revision = playlist.SyncRevision;
+        var plan = await PlanChangesAsync(playlist, read, protectedEntries, entries, ct);
+        if (plan is null) return;
+        if (plan.Projection is { } projection)
+        {
+            await ReconcileAsync(playlist, read, projection, ct);
+            return;
+        }
+
+        if (plan.Slots is { Edits.Count: > 0 } edits)
+        {
+            if (await ApplySlotEditsAsync(playlist, read, (IPlaylistSlotWriter)Writer(link.Service),
+                edits, plan.Additions.Additions.Count > 0, ct)
+                is not { } updated) return;
+            read = updated;
+        }
+        var latest = read.Snapshot;
+        var additions = plan.Additions;
+        var more = additions.More;
+        if (additions.Additions.Count > 0)
+        {
+            if (await AppendAsync(playlist, read, additions, revision, ct) is not { } appended) return;
+            latest = appended;
+            if (!more && plan.Limited && plan.Slots is not null && CanMoveSlots(read)
+                && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots)
+            {
+                // Continue only if the verified membership admits a targeted
+                // move. The next merge plans it against a fresh snapshot.
+                var accepted = await PlaylistReceiptStore.ReadAsync(db, link, ct);
+                more = accepted is not null && PlaylistSlotPlan.Create(link, latest, [], accepted.Items, entries,
+                    protectedEntries, allowMoves: true).Edits.Count > 0;
+            }
+        }
+        if (link.SyncMode != "import_only" && link.DesiredName is { } desired)
+            await ApplyApprovedNameAsync(playlist, read, latest, desired, revision, ct);
+
+        // The planner protects disputed slots on every service. Report an
+        // issue only on a copy that still needs a decision or a deferred edit.
+        var issue = plan.Limited ? read.LimitedSyncIssue : null;
+        if (issue is null && plan.DeferredRepeatedEdit && protectedEntries.Count > 0)
+            issue = PlaylistSyncIssue.LinkedRecordingConflict;
+        if (issue is null && !read.OrderConflict && !more && !plan.DeferredRepeatedEdit) link.CanonicalRevision = revision;
+        link.UnresolvedCount = additions.Unresolved;
+        link.LastSyncedAt = clock.GetUtcNow();
+        link.LastSyncStatus = more ? "pending" : read.OrderConflict ? "order_conflict"
+            : issue is not null || additions.Unresolved > 0 ? "partial" : "success";
+        link.LastSyncIssueCode = issue;
+        if (!read.OrderConflict) link.LastError = null;
+        link.NextAttemptAt = more ? clock.GetUtcNow().AddSeconds(1) : null;
+        link.AttemptCount = 0;
+        link.MatchingProcessedCount = 0;
+        link.MatchingTotalCount = 0;
+        if (read.Snapshot.SpotifyCatalogContinuationLinks?.Contains(link.Id) == true)
+            ScheduleSpotifyCatalogContinuation(link);
+    }
+
+    private async Task<PlaylistChanges?> PlanChangesAsync(Playlist playlist, LinkRead read,
+        HashSet<Guid> protectedEntries, List<PlaylistEntry> entries, CancellationToken ct)
+    {
+        var link = read.Link;
+        var limited = protectedEntries.Count > 0 || read.PreserveRepeatedItems || read.HasOpaqueSpotifySlots
+            || read.OrderConflict && !read.DeferSpotifyOrder && read.Source?.Capture is not null;
+        if (!limited && read.DeferSpotifyOrder)
+        {
+            // A replacement would write expired Spotify identities.
+            link.UnresolvedCount = Math.Max(link.UnresolvedCount, read.Deferred.Count);
+            if (read.Snapshot.SpotifyCatalogContinuationLinks?.Contains(link.Id) == true)
+                ScheduleSpotifyCatalogContinuation(link);
+            else
+            {
+                link.LastSyncStatus = read.OrderConflict ? "order_conflict" : "partial";
+                link.LastSyncIssueCode = PlaylistSyncIssue.VerificationPending;
+                link.LastError = null;
+                link.NextAttemptAt = null;
+                link.AttemptCount = 0;
+            }
+            return null;
+        }
+        if (!limited && read.OrderConflict) return null;
+        if (link.SyncMode == "import_only") return new(null, new([], 0, false), limited);
+        if (limited && read.SpotifyPendingWrite is not null)
+            throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
+
+        PlaylistSlotPlan? slots = null;
+        var canPlanSlots = read.Source?.Capture is not null && read.SpotifyPendingWrite is null
+            && read.YouTubeRecovery != YouTubeRecoveryMode.KeepOrder
+            && Writer(link.Service) is IPlaylistSlotWriter;
+        var (repeatedRemovals, deferredRepeatedRemoval) = limited && playlist.AllowDuplicateTracks && link.Service == "youtube"
+            ? PlaylistSlotPlan.FindRepeatedYouTubeRemovals(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
+                protectedEntries, canPlanSlots && read.YouTubeRecovery == YouTubeRecoveryMode.None
+                    && link.PendingWriteJson is null && PlaylistAppendPlan.ValidSnapshot(link, read.Account, read.Snapshot)
+                    && PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, read.Account, "youtube"))
+            : ([], false);
+        if (canPlanSlots)
+        {
+            slots = PlaylistSlotPlan.Create(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
+                protectedEntries, CanMoveSlots(read), repeatedRemovals);
+            if (read.YouTubeRecovery != YouTubeRecoveryMode.None && slots.Edits.Any(edit => edit.MoveTo is null))
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
+
+        var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
+        int? insertAt = null;
+        var laterGaps = false;
+        var (candidates, deferredRepeatedAddition) = limited
+            ? MissingEntries(read, entries, protectedEntries, playlist.AllowDuplicateTracks)
+            : (VerifiedAdditions(read, slots, entries, progress, out insertAt, out laterGaps), false);
+        if (candidates is not null)
+        {
+            if (slots?.More == true) return new(slots, new([], 0, true), limited);
+            var additions = await MatchAdditionsAsync(playlist, read, protectedEntries, candidates, progress, limited, ct);
+            if (additions is not null)
+                return new(slots, additions with { InsertAt = insertAt, More = additions.More || laterGaps }, limited,
+                    DeferredRepeatedEdit: deferredRepeatedRemoval || deferredRepeatedAddition);
+        }
+
+        // A changed identity, deliberate duplicate, legacy recovery, or a
+        // destination requiring search needs the complete matching rules.
+        var projection = await MatchPlaylistAsync(playlist, read, entries, ct);
+        return projection is null ? null : new(null, new([], 0, false), false, projection);
+    }
+
+    private static bool CanMoveSlots(LinkRead read) => !read.OrderConflict && !read.KeepYouTubeSurvivorOrder
+        && (read.Link.Service != "spotify" || read.Deferred.Count == 0);
+
+    private List<PlaylistEntry>? VerifiedAdditions(LinkRead read, PlaylistSlotPlan? slots,
+        List<PlaylistEntry> entries, Dictionary<Guid, PlaylistMatchingResult> progress, out int? insertAt, out bool laterGaps)
+    {
+        insertAt = null;
+        laterGaps = false;
+        var link = read.Link;
+        if (read.Source?.Capture is null || read.YouTubeRecovery != YouTubeRecoveryMode.None
+            || read.YouTubeLocalOrder is not null || read.ProtectedYouTubeObservations is { Count: > 0 }
+            || read.SpotifyPendingWrite is not null || link.PendingWriteJson is not null || slots?.More == true
+            || read.Snapshot.UnavailableItemCount != 0 || read.Items.Count != read.Snapshot.Tracks.Count
+            || string.IsNullOrWhiteSpace(read.Snapshot.Revision)
+            || read.Items.Any(item => item.TrackId is null || item.DestinationBinding is null)
+            || !read.Items.Select(item => item.ExternalId).SequenceEqual(ReadableTrackIds(read.Snapshot))
+            || link.Service == "youtube" && !HasUniqueYouTubeSlots(read.Snapshot)
+            || Writer(link.Service) is not IPlaylistAppendWriter) return null;
+
+        var retained = slots?.Order.Select(index => read.Items[index]).ToList() ?? read.Items;
+        var extra = entries.Count - retained.Count;
+        if (extra < 0) return null;
+        // Keep every existing occurrence. Fill one contiguous gap per
+        // checkpoint and plan the next gap against the confirmed revision.
+        var next = 0;
+        var count = 0;
+        foreach (var item in retained)
+        {
+            var start = next;
+            while (next < entries.Count && entries[next].Id != item.DestinationBinding!.EntryId) next++;
+            if (next == entries.Count) return null;
+            if (next != start && insertAt is null)
+            {
+                if (Writer(link.Service) is not IPlaylistInsertWriter || read.Deferred.Count > 0
+                    || retained.Select(slot => slot.ExternalId).Distinct(StringComparer.Ordinal).Count() != retained.Count
+                    || !read.Snapshot.Tracks.Select(slot => slot.ExternalId)
+                        .SequenceEqual((read.Acknowledged ?? read.Items).Select(slot => slot.ExternalId))) return null;
+                insertAt = start;
+                count = next - start;
+            }
+            var entry = entries[next++];
+            if (entry.TrackId != item.TrackId || entry.TrackObservationId != item.ObservationId
+                || item.DestinationBinding != PlaylistDestinationBinding.From(link, entry)
+                || entry.TrackObservation?.MatchStatus == TrackMatchingStatuses.NotMusic
+                || progress.TryGetValue(entry.Id, out var saved) && (saved.ExternalId != item.ExternalId
+                    || !PlaylistMatchingProgress.CanReuse(saved, entry, link))) return null;
+        }
+        if (insertAt is not { } position) return entries.GetRange(next, extra);
+        laterGaps = count < extra;
+        return entries.GetRange(position, count);
+    }
+}

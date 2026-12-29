@@ -36,6 +36,9 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
     public DbSet<Playlist> Playlists => Set<Playlist>();
     public DbSet<PlaylistEntry> PlaylistEntries => Set<PlaylistEntry>();
     public DbSet<ServicePlaylistMapping> ServicePlaylistMappings => Set<ServicePlaylistMapping>();
+    public DbSet<PlaylistSourceSnapshot> PlaylistSourceSnapshots => Set<PlaylistSourceSnapshot>();
+    public DbSet<PlaylistSourceOccurrence> PlaylistSourceOccurrences => Set<PlaylistSourceOccurrence>();
+    public DbSet<PlaylistRecordingDecision> PlaylistRecordingDecisions => Set<PlaylistRecordingDecision>();
     public DbSet<PlaylistExportAttempt> PlaylistExportAttempts => Set<PlaylistExportAttempt>();
     public DbSet<SpotifyApiGateState> SpotifyApiGateStates => Set<SpotifyApiGateState>();
     public DbSet<SpotifySearchCacheEntry> SpotifySearchCacheEntries => Set<SpotifySearchCacheEntry>();
@@ -569,7 +572,6 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
         modelBuilder.Entity<ServicePlaylistMapping>(entity =>
         {
             entity.HasKey(e => e.Id);
-
             entity.HasIndex(e => new { e.UserId, e.Service, e.ExternalAccountId, e.ServicePlaylistId })
                 .IsUnique().HasFilter("\"State\" <> 'unlinked'");
             entity.HasIndex(e => new { e.PlaylistId, e.Service, e.ExternalAccountId })
@@ -587,6 +589,41 @@ public class ApplicationDbContext : IdentityDbContext<User, IdentityRole<int>, i
                 .HasForeignKey(e => new { e.ConnectedServiceAccountId, e.UserId, e.Service })
                 .HasPrincipalKey(e => new { e.Id, e.UserId, e.Service })
                 .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<PlaylistSourceSnapshot>(entity =>
+        {
+            entity.HasKey(item => item.MappingId);
+            entity.Property(item => item.Generation).IsConcurrencyToken();
+            entity.HasOne<ServicePlaylistMapping>().WithOne()
+                .HasForeignKey<PlaylistSourceSnapshot>(item => item.MappingId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.Property(item => item.CompletedAt)
+                .HasConversion(value => value.UtcTicks, value => new DateTimeOffset(value, TimeSpan.Zero));
+        });
+
+        modelBuilder.Entity<PlaylistRecordingDecision>(entity =>
+        {
+            entity.HasKey(item => new { item.MappingId, item.EntryId });
+            entity.Property(item => item.EvidenceFingerprint).HasMaxLength(64);
+            entity.Property(item => item.Version).IsConcurrencyToken();
+            entity.HasOne<PlaylistSourceSnapshot>().WithMany()
+                .HasForeignKey(item => item.MappingId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<PlaylistEntry>().WithMany()
+                .HasForeignKey(item => item.EntryId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<PlaylistSourceOccurrence>(entity =>
+        {
+            entity.HasKey(item => new { item.MappingId, item.Position });
+            entity.HasQueryFilter(item => !item.ReceiptOnly);
+            entity.Property(item => item.ReceiptOnly).IsConcurrencyToken();
+            entity.HasOne<ServicePlaylistMapping>().WithMany()
+                .HasForeignKey(item => item.MappingId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<PlaylistEntry>().WithMany()
+                .HasForeignKey(item => item.EntryId)
+                .OnDelete(DeleteBehavior.SetNull);
         });
 
         modelBuilder.Entity<PlaylistExportAttempt>(entity =>

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -7,9 +8,9 @@ namespace Cantaro.Api.Services.Spotify;
 public sealed class SpotifyPlaylistWriter(
     ApplicationDbContext dbContext,
     SpotifyApiClient apiClient,
-    SpotifyTokenManager tokenManager) : ISpotifyPlaylistBatchWriter
+    SpotifyTokenManager tokenManager) : ISpotifyPlaylistBatchWriter, IPlaylistInsertWriter, IPlaylistSlotWriter
 {
-    private const int WriteBatchSize = 100;
+    private const int WriteBatchSize = ISpotifyPlaylistBatchWriter.BatchSize;
 
     public string PlatformId => SpotifyService.ServiceName;
 
@@ -120,6 +121,226 @@ public sealed class SpotifyPlaylistWriter(
         CancellationToken cancellationToken)
         => ReconcileCoreAsync(account, playlistId, trackIds, expected, null, null, cancellationToken);
 
+    Task<string> IPlaylistAppendWriter.AppendAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> additions,
+        PlaylistRemoteSnapshot expected,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeSend)
+        => AddCoreAsync(account, playlistId, additions, null, expected, cancellationToken, beforeSend);
+
+    Task<string> IPlaylistInsertWriter.InsertAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> additions,
+        int position,
+        PlaylistRemoteSnapshot expected,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task> beforeSend)
+    {
+        ArgumentNullException.ThrowIfNull(beforeSend);
+        return AddCoreAsync(account, playlistId, additions, position, expected, cancellationToken, beforeSend);
+    }
+
+    private async Task<string> AddCoreAsync(
+        PlatformAccountContext account,
+        string playlistId,
+        IReadOnlyList<string> additions,
+        int? position,
+        PlaylistRemoteSnapshot expected,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeSend)
+    {
+        ArgumentNullException.ThrowIfNull(additions);
+        ArgumentNullException.ThrowIfNull(expected);
+        ValidateId(playlistId, "playlist");
+        if (additions.Count is < 1 or > WriteBatchSize)
+            throw new ArgumentOutOfRangeException(nameof(additions), "Spotify additions require 1 to 100 tracks.");
+
+        var batch = additions.ToArray();
+        var additionIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in batch)
+        {
+            ValidateId(id, "track");
+            if (!additionIds.Add(id))
+                throw new ArgumentException("Spotify addition track IDs must be distinct.", nameof(additions));
+        }
+
+        ValidatePinnedSnapshot(account, playlistId, expected);
+        if (position is { } index)
+        {
+            if (index < 0 || index >= expected.Tracks.Count
+                || expected.Tracks.Any(item => IsProtectedSlot(item) || !additionIds.Add(item.ExternalId)))
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
+        else if (expected.Tracks.Any(item => additionIds.Contains(item.ExternalId)))
+            throw PlaylistWritePreflight.RemoteChanged();
+
+        string successor = null!;
+        var mutationStarted = false;
+        await WithAuthorizedRetryAsync(
+            account,
+            async (accessToken, connectedAccount, ct) =>
+            {
+                await ValidateSnapshotMetadataAsync(accessToken, connectedAccount, playlistId, expected, ct);
+                successor = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct,
+                    async sendCt =>
+                    {
+                        await ReadActiveAccountAsync(account, connectedAccount.TokenVersion, sendCt);
+                        mutationStarted = true;
+                        if (beforeSend is not null) await beforeSend(sendCt);
+                    }, position);
+                RequireSuccessor(expected.Revision!, successor);
+            },
+            cancellationToken,
+            canRetry: () => !mutationStarted);
+        return successor;
+    }
+
+    private static void ValidatePinnedSnapshot(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected)
+    {
+        if (string.IsNullOrWhiteSpace(account.ExpectedExternalAccountId))
+            throw new PlatformApiException("spotify_account_changed", "Spotify playlist edits require the original connected account.", 409);
+        ValidateSnapshot(account, playlistId, expected);
+    }
+
+    private static void ValidateSnapshot(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected)
+    {
+        if (!expected.IsComplete || expected.Id != playlistId || string.IsNullOrWhiteSpace(expected.Revision)
+            || expected.UnavailableItemCount != expected.Tracks.Count(item => !item.IsAvailable)
+            || (expected.CapturedAccount is { } captured && (captured.Context != account
+                || captured.Service != SpotifyService.ServiceName || captured.ExternalAccountId != account.ExpectedExternalAccountId)))
+            throw PlaylistWritePreflight.RemoteChanged();
+        for (var index = 0; index < expected.Tracks.Count; index++)
+        {
+            var item = expected.Tracks[index];
+            var validId = IsSpotifyId(item.ExternalId) || (!item.IsAvailable
+                && item.ExternalId == $"!unavailable:{index.ToString(CultureInfo.InvariantCulture)}");
+            if (item.Position != index || !validId)
+                throw PlaylistWritePreflight.RemoteChanged();
+        }
+    }
+
+    private async Task ValidateSnapshotMetadataAsync(string accessToken, ConnectedServiceAccount account,
+        string playlistId, PlaylistRemoteSnapshot expected, CancellationToken ct)
+    {
+        var metadata = await ValidateMetadataAsync(accessToken, account, playlistId, ct);
+        if (expected.Name != metadata.Name || expected.Revision != metadata.SnapshotId)
+            throw PlaylistWritePreflight.RemoteChanged();
+    }
+
+    private static void RequireSuccessor(string snapshot, string successor)
+    {
+        if (successor == snapshot)
+            throw new PlatformApiException("spotify_playlist_write_unknown",
+                "Spotify returned the previous snapshot for the playlist write. Cantaro could not verify the outcome.", 409);
+    }
+
+    private static bool IsSpotifyId(string? id)
+        => id is { Length: > 0 and <= 100 } && id.All(char.IsAsciiLetterOrDigit);
+
+    private static bool IsProtectedSlot(PlaylistRemoteTrack item)
+        => !item.IsAvailable || item.ReadScope is { Held: not null } or { DeferredSpotify: not null };
+
+    Task IPlaylistSlotWriter.ApplyEditsAsync(
+        PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected,
+        IReadOnlyList<PlaylistSlotEdit> edits, Func<CancellationToken, Task> beforeSend,
+        Func<int, string?, CancellationToken, Task> checkpoint, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(edits);
+        ArgumentNullException.ThrowIfNull(beforeSend);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        ValidateId(playlistId, "playlist");
+        ValidatePinnedSnapshot(account, playlistId, expected);
+
+        var sequence = edits.ToArray();
+        if (sequence.Length == 0) return Task.CompletedTask;
+        var removalIds = ValidateSlotEdits(expected.Tracks, sequence);
+        var mutationStarted = false;
+        return WithAuthorizedRetryAsync(account, async (accessToken, connectedAccount, operationCt) =>
+        {
+            await ValidateSnapshotMetadataAsync(accessToken, connectedAccount, playlistId, expected, operationCt);
+            var snapshot = expected.Revision!;
+            var completed = 0;
+            while (completed < sequence.Length)
+            {
+                var edit = sequence[completed];
+                string successor;
+                if (edit.MoveTo is { } moveTo)
+                {
+                    // Spotify indexes the insertion point before extracting the source slot.
+                    var insertBefore = moveTo > edit.Position ? moveTo + 1 : moveTo;
+                    successor = await apiClient.MovePlaylistItemAsync(accessToken, playlistId,
+                        edit.Position, insertBefore, snapshot, PrepareSendAsync, operationCt);
+                    completed++;
+                }
+                else
+                {
+                    var removals = new List<string>();
+                    while (removals.Count < WriteBatchSize && completed < sequence.Length
+                        && removalIds[completed] is { } trackId)
+                    {
+                        removals.Add(trackId);
+                        completed++;
+                    }
+                    successor = await apiClient.RemovePlaylistItemsAsync(accessToken, playlistId,
+                        removals, snapshot, PrepareSendAsync, operationCt);
+                }
+
+                RequireSuccessor(snapshot, successor);
+                await checkpoint(completed, successor, operationCt);
+                snapshot = successor;
+            }
+
+            async Task PrepareSendAsync(CancellationToken sendCt)
+            {
+                await ReadActiveAccountAsync(account, connectedAccount.TokenVersion, sendCt);
+                if (mutationStarted) return;
+                mutationStarted = true;
+                await beforeSend(sendCt);
+            }
+        }, ct, canRetry: () => !mutationStarted);
+    }
+
+    private static string?[] ValidateSlotEdits(IReadOnlyList<PlaylistRemoteTrack> tracks, IReadOnlyList<PlaylistSlotEdit> edits)
+    {
+        var current = tracks.ToList();
+        // Deleting by URI addresses every occurrence. A duplicate cannot become unique
+        // through a valid edit, since moves do not change multiplicity.
+        var counts = current.CountBy(item => item.ExternalId, StringComparer.Ordinal)
+            .ToDictionary(item => item.Key, item => item.Value, StringComparer.Ordinal);
+        var removalIds = new string?[edits.Count];
+        for (var index = 0; index < edits.Count; index++)
+        {
+            var edit = edits[index];
+            if (edit.Position < 0 || edit.Position >= current.Count)
+                throw PlaylistWritePreflight.RemoteChanged();
+            var target = current[edit.Position];
+            if (!target.IsAvailable)
+                throw PlaylistWritePreflight.RemoteChanged();
+
+            if (edit.MoveTo is { } moveTo)
+            {
+                if (moveTo < 0 || moveTo >= current.Count || moveTo == edit.Position)
+                    throw PlaylistWritePreflight.RemoteChanged();
+                current.RemoveAt(edit.Position);
+                current.Insert(moveTo, target);
+            }
+            else
+            {
+                if (counts[target.ExternalId] != 1)
+                    throw PlaylistWritePreflight.RemoteChanged();
+                removalIds[index] = target.ExternalId;
+                current.RemoveAt(edit.Position);
+            }
+        }
+        return removalIds;
+    }
+
     Task ISpotifyPlaylistBatchWriter.ReconcileBatchesAsync(
         PlatformAccountContext account,
         string playlistId,
@@ -127,8 +348,11 @@ public sealed class SpotifyPlaylistWriter(
         PlaylistRemoteSnapshot expected,
         int? resumeOffset,
         Func<int, string, Task> checkpoint,
-        CancellationToken cancellationToken)
-        => ReconcileCoreAsync(account, playlistId, trackIds, expected, resumeOffset, checkpoint, cancellationToken);
+        CancellationToken cancellationToken,
+        Func<int?, Task>? beforeSend,
+        Func<Task>? onRejected)
+        => ReconcileCoreAsync(account, playlistId, trackIds, expected, resumeOffset, checkpoint, cancellationToken,
+            beforeSend, onRejected);
 
     private Task ReconcileCoreAsync(
         PlatformAccountContext account,
@@ -137,10 +361,13 @@ public sealed class SpotifyPlaylistWriter(
         PlaylistRemoteSnapshot expected,
         int? resumeOffset,
         Func<int, string, Task>? checkpoint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<int?, Task>? beforeSend = null,
+        Func<Task>? onRejected = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         ValidateId(playlistId, "playlist");
+        ValidateSnapshot(account, playlistId, expected);
         foreach (var trackId in trackIds)
         {
             ValidateId(trackId, "track");
@@ -151,15 +378,12 @@ public sealed class SpotifyPlaylistWriter(
             account,
             async (accessToken, connectedAccount, ct) =>
             {
-                var preflight = await ValidateMetadataAsync(accessToken, connectedAccount, playlistId, ct);
-                // Spotify's snapshot ID identifies a playlist's ordered items.
-                if (!expected.IsComplete || expected.Id != preflight.Id || expected.Name != preflight.Name
-                    || string.IsNullOrWhiteSpace(expected.Revision) || expected.Revision != preflight.SnapshotId)
-                    throw PlaylistWritePreflight.RemoteChanged();
+                await ValidateSnapshotMetadataAsync(accessToken, connectedAccount, playlistId, expected, ct);
 
-                var currentIds = expected.Tracks.Select(item => item.ExternalId);
+                var currentIds = expected.Tracks.Select(item => item.ExternalId).ToArray();
+                var hasProtectedSlots = expected.Tracks.Any(IsProtectedSlot);
                 if (resumeOffset is { } offset && (offset < 0 || offset > trackIds.Count
-                    || expected.Tracks.Count != offset || expected.Tracks.Any(item => !item.IsAvailable)
+                    || currentIds.Length != offset || hasProtectedSlots
                     || !currentIds.SequenceEqual(trackIds.Take(offset), StringComparer.Ordinal)))
                     throw PlaylistWritePreflight.RemoteChanged();
 
@@ -168,24 +392,77 @@ public sealed class SpotifyPlaylistWriter(
                     return;
                 }
 
-                mutationStarted = true;
-                var written = resumeOffset ?? 0;
-                if (resumeOffset is null)
+                if (hasProtectedSlots)
+                    throw PlaylistWritePreflight.RemoteChanged();
+
+                // A fully checked existing prefix can stay in place even
+                // when the matcher needed a full pass to establish the target.
+                // Preserve repeated occurrences and checkpoint absolute offsets.
+                var keepPrefix = currentIds.Length < trackIds.Count
+                    && currentIds.SequenceEqual(trackIds.Take(currentIds.Length), StringComparer.Ordinal);
+                var written = resumeOffset ?? (keepPrefix ? currentIds.Length : 0);
+                var previous = expected.Revision!;
+                if (resumeOffset is null && !keepPrefix)
                 {
+                    if (!string.IsNullOrWhiteSpace(account.ExpectedExternalAccountId)
+                        && FindInsertionPosition(currentIds, trackIds) is { } position)
+                    {
+                        var additions = trackIds.Skip(position).Take(trackIds.Count - currentIds.Length).ToArray();
+                        var successor = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, additions, ct,
+                            sendCt => StartMutationAsync(sendCt, trackIds.Count, checkAccount: true), position, onRejected);
+                        // The insertion reaches the full target in one request.
+                        await AcceptBatchAsync(trackIds.Count, successor);
+                        return;
+                    }
+
                     var firstBatch = trackIds.Take(WriteBatchSize).ToArray();
-                    var snapshot = await apiClient.ReplacePlaylistItemsAsync(accessToken, playlistId, firstBatch, ct);
+                    var snapshot = await apiClient.ReplacePlaylistItemsAsync(accessToken, playlistId, firstBatch, ct,
+                        sendCt => StartBatchAsync(sendCt, null), onRejected);
                     written = firstBatch.Length;
-                    if (checkpoint is not null) await checkpoint(written, snapshot);
+                    await AcceptBatchAsync(written, snapshot);
                 }
                 foreach (var batch in trackIds.Skip(written).Chunk(WriteBatchSize))
                 {
-                    var snapshot = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct);
-                    written += batch.Length;
-                    if (checkpoint is not null) await checkpoint(written, snapshot);
+                    var end = written + batch.Length;
+                    var snapshot = await apiClient.AddPlaylistItemsAsync(accessToken, playlistId, batch, ct,
+                        sendCt => StartBatchAsync(sendCt, end), onRejected: onRejected);
+                    written = end;
+                    await AcceptBatchAsync(written, snapshot);
+                }
+
+                Task StartBatchAsync(CancellationToken sendCt, int? appendOffset)
+                    => StartMutationAsync(sendCt, appendOffset, beforeSend is not null);
+
+                async Task StartMutationAsync(CancellationToken sendCt, int? appendOffset, bool checkAccount)
+                {
+                    if (checkAccount) await ReadActiveAccountAsync(account, connectedAccount.TokenVersion, sendCt);
+                    if (beforeSend is not null) await beforeSend(appendOffset);
+                    mutationStarted = true;
+                }
+
+                async Task AcceptBatchAsync(int offset, string successor)
+                {
+                    RequireSuccessor(previous, successor);
+                    if (checkpoint is not null) await checkpoint(offset, successor);
+                    previous = successor;
                 }
             },
             cancellationToken,
             canRetry: () => !mutationStarted);
+    }
+
+    private static int? FindInsertionPosition(string[] currentIds, IReadOnlyList<string> targetIds)
+    {
+        var added = targetIds.Count - currentIds.Length;
+        if (added is < 1 or > WriteBatchSize) return null;
+
+        var position = 0;
+        while (position < currentIds.Length && currentIds[position] == targetIds[position]) position++;
+        if (position == currentIds.Length
+            || !currentIds.Skip(position).SequenceEqual(targetIds.Skip(position + added), StringComparer.Ordinal)
+            || targetIds.Distinct(StringComparer.Ordinal).Count() != targetIds.Count) return null;
+
+        return position;
     }
 
     private async Task<SpotifyPlaylistResponse> ValidateMetadataAsync(
@@ -354,7 +631,7 @@ public sealed class SpotifyPlaylistWriter(
 
     private static void ValidateId(string? id, string kind)
     {
-        if (string.IsNullOrWhiteSpace(id) || id.Length > 100 || !id.All(char.IsLetterOrDigit))
+        if (!IsSpotifyId(id))
         {
             throw new PlatformApiException(
                 "spotify_invalid_id",

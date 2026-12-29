@@ -84,7 +84,10 @@ public sealed class PlaylistUnmatchedReviewProviderReadsTests : PlaylistUnmatche
         Assert.Equal(fixture.Scope.Entry.Id, entries[0].Id);
         Assert.All(entries, item => Assert.Equal((fixture.Scope.Entry.TrackId, fixture.Scope.Entry.TrackObservationId),
             (item.TrackId, item.TrackObservationId)));
-        Assert.Equal(Enumerable.Repeat("chosen-id", entries.Length), fixture.Handler.RemoteIds);
+        Assert.Equal(["chosen-id", "chosen-id"], fixture.Handler.RemoteIds);
+        Assert.Single(fixture.Writer.Writes);
+        var link = await fixture.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.Equal(duplicates ? null : PlaylistSyncIssue.RepeatedItems, link.LastSyncIssueCode);
         await fixture.AssertNoDestinationIngestionAsync();
     }
 

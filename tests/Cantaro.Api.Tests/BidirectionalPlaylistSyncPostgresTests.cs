@@ -24,7 +24,7 @@ using YouTubeClient = Google.Apis.YouTube.v3.YouTubeService;
 
 namespace Cantaro.Api.Tests;
 
-public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper output)
+public sealed partial class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper output)
 {
     private const int UserId = 420043;
     private const string PlaylistName = "Road songs";
@@ -40,7 +40,8 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
         await using var schema = await PostgresTestSchema.CreateAsync();
         var db = schema.Db;
         var clock = new TestClock(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-        var encryption = new TokenEncryptionService(new EphemeralDataProtectionProvider());
+        var encryptionProvider = new EphemeralDataProtectionProvider();
+        var encryption = new TokenEncryptionService(encryptionProvider);
         var configuration = new ConfigurationBuilder().Build();
         var amber = new Recording("Amber");
         var blue = new Recording("Blue");
@@ -68,9 +69,10 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
             NewLink(playlist.Id, 82, "youtube", YouTubePlaylistId, YouTubeOwner, "https://www.googleapis.com/auth/youtube.force-ssl"));
         await db.SaveChangesAsync();
 
+        var commands = new SyncCommands();
         var services = new ServiceCollection();
         services.AddDbContext<ApplicationDbContext>(options => options.UseNpgsql(db.Database.GetConnectionString(),
-            npgsql => npgsql.EnableRetryOnFailure(maxRetryCount: 1)));
+            npgsql => npgsql.EnableRetryOnFailure(maxRetryCount: 1)).AddInterceptors(commands));
         services.AddSingleton<TimeProvider>(clock);
         services.AddSingleton(encryption);
         services.AddSingleton(Options.Create(new TrackMatchingOptions()));
@@ -100,7 +102,7 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
             await scope.ServiceProvider.GetRequiredService<PlaylistSyncCoordinator>()
                 .RunAsync(UserId, playlist.Id, null, default);
         }
-        var initial = await AssertSyncedAsync(amber, blue);
+        var initial = await AssertSyncedAsync([amber, blue]);
         Assert.Empty(spotify.Replacements);
         Assert.Empty(youtube.InsertedVideoIds);
         Assert.Empty(youtube.DeletedVideoIds);
@@ -110,7 +112,7 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
         spotify.Edit(amber, copper);
         clock.AdvanceDay();
         Assert.True(await scheduler.ProcessNextAsync(default));
-        var afterSpotify = await AssertSyncedAsync(amber, copper);
+        var afterSpotify = await AssertSyncedAsync([amber, copper]);
         Assert.Equal(initial[0], afterSpotify[0]);
         Assert.Empty(spotify.Replacements);
         Assert.Equal(copper.VideoId, Assert.Single(youtube.InsertedVideoIds));
@@ -119,20 +121,44 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
         youtube.Edit(dusk, copper);
         clock.AdvanceDay();
         Assert.True(await scheduler.ProcessNextAsync(default));
-        var afterYouTube = await AssertSyncedAsync(dusk, copper);
+        var afterYouTube = await AssertSyncedAsync([dusk, copper]);
         Assert.Equal(afterSpotify[1], afterYouTube[1]);
-        Assert.Equal(new[] { dusk.SpotifyId, copper.SpotifyId }, Assert.Single(spotify.Replacements));
+        Assert.Empty(spotify.Replacements);
+        Assert.Equal(amber.SpotifyId, Assert.Single(spotify.Removed));
+        Assert.Equal((0, dusk.SpotifyId), Assert.Single(spotify.Inserted));
         Assert.Single(youtube.InsertedVideoIds);
         Assert.Single(youtube.DeletedVideoIds);
 
         Assert.False(await scheduler.ProcessNextAsync(default));
         clock.AdvanceDay();
+        commands.Start();
         Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal(afterYouTube, await AssertSyncedAsync(dusk, copper));
-        Assert.Single(spotify.Replacements);
+        var stable = commands.Stop();
+        WriteReadCounts("Stable sync", stable);
+        Assert.Equal(afterYouTube, await AssertSyncedAsync([dusk, copper]));
+        Assert.Empty(spotify.Replacements);
+        Assert.Single(spotify.Removed);
+        Assert.Single(spotify.Inserted);
         Assert.Single(youtube.InsertedVideoIds);
         Assert.Single(youtube.DeletedVideoIds);
         Assert.False(await scheduler.ProcessNextAsync(default));
+
+        AssertSharedEntryGraph(stable);
+
+        // Two separate insertions should leave both existing Spotify items intact.
+        youtube.Edit(amber, dusk, blue, copper);
+        clock.AdvanceDay();
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        Assert.Equal(new[] { amber.SpotifyId, dusk.SpotifyId, copper.SpotifyId }, spotify.TrackIds);
+        var fullRunAt = clock.GetUtcNow();
+        clock.AdvanceContinuation();
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        var expanded = await AssertSyncedAsync([amber, dusk, blue, copper], fullRunAt);
+        Assert.Equal(afterYouTube, new[] { expanded[1], expanded[3] });
+        Assert.Empty(spotify.Replacements);
+        Assert.Equal(new[] { (0, dusk.SpotifyId), (0, amber.SpotifyId), (2, blue.SpotifyId) }, spotify.Inserted);
+        Assert.Single(spotify.Removed);
+        await AssertCheapStatusAndQueueAsync(serviceProvider, encryptionProvider, configuration, commands, playlist.Id, clock.GetUtcNow());
 
         ServicePlaylistMapping NewLink(Guid playlistId, int accountId, string service, string externalPlaylistId,
             string owner, string scopes) => new()
@@ -149,7 +175,7 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
             }
         };
 
-        async Task<Guid[]> AssertSyncedAsync(params Recording[] expected)
+        async Task<Guid[]> AssertSyncedAsync(Recording[] expected, DateTimeOffset? lastFullRun = null)
         {
             var entries = await db.PlaylistEntries.AsNoTracking().Where(entry => entry.PlaylistId == playlist.Id)
                 .OrderBy(entry => entry.Position).ToArrayAsync();
@@ -162,24 +188,24 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
                 Assert.Equal(0, link.UnresolvedCount);
                 Assert.Null(link.PendingWriteJson);
                 Assert.Null(link.NextAttemptAt);
-                Assert.Equal(clock.GetUtcNow(), link.LastSyncedAt);
+                Assert.Equal(link.Service == "youtube" && lastFullRun is { } earlier ? earlier : clock.GetUtcNow(), link.LastSyncedAt);
             }
             Assert.Equal(expected.Select(recording => (Guid?)recording.TrackId), entries.Select(entry => entry.TrackId));
             Assert.Equal(Enumerable.Range(0, expected.Length), entries.Select(entry => entry.Position));
             Assert.Equal(expected.Select(recording => recording.SpotifyId), spotify.TrackIds);
             Assert.Equal(expected.Select(recording => recording.VideoId), youtube.VideoIds);
-            AssertBaseline(links["spotify"], spotify.Revision, spotify.TrackIds);
-            AssertBaseline(links["youtube"], youtube.Revision, youtube.VideoIds);
-            Assert.Equal(clock.GetUtcNow().AddDays(1), await db.Playlists.AsNoTracking()
+            await AssertBaselineAsync(db, links["spotify"], spotify.Revision, spotify.TrackIds);
+            await AssertBaselineAsync(db, links["youtube"], youtube.Revision, youtube.VideoIds);
+            Assert.Equal((lastFullRun ?? clock.GetUtcNow()).AddDays(1), await db.Playlists.AsNoTracking()
                 .Where(item => item.Id == playlist.Id).Select(item => item.NextSyncAt).SingleAsync());
             Assert.Empty(await db.TrackMatchQueueItems.AsNoTracking().ToArrayAsync());
             return entries.Select(entry => entry.Id).ToArray();
         }
     }
 
-    private static void AssertBaseline(ServicePlaylistMapping link, string revision, IEnumerable<string> ids)
+    private static async Task AssertBaselineAsync(ApplicationDbContext db, ServicePlaylistMapping link, string revision, IEnumerable<string> ids)
     {
-        var baseline = Assert.IsType<PlaylistSyncBaseline>(PlaylistSyncBaseline.Parse(link.BaselineJson));
+        var baseline = Assert.IsType<PlaylistSyncBaseline>(await PlaylistReceiptStore.ReadAsync(db, link, default));
         Assert.Equal(revision, baseline.ProviderRevision);
         Assert.Equal(ids, baseline.Items.Select(item => item.ExternalId));
     }
@@ -209,6 +235,7 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
     {
         public override DateTimeOffset GetUtcNow() => now;
         public void AdvanceDay() => now = now.AddDays(1);
+        public void AdvanceContinuation() => now = now.AddSeconds(2);
     }
 
     private sealed class CoordinatorLogger(ITestOutputHelper output) : ILogger<PlaylistSyncCoordinator>
@@ -232,6 +259,8 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
         public IReadOnlyList<string> TrackIds => _ids;
         public string Revision => $"spotify-{_revision}";
         public List<string[]> Replacements { get; } = [];
+        public List<string> Removed { get; } = [];
+        public List<(int Position, string Id)> Inserted { get; } = [];
 
         public void Edit(params Recording[] recordings)
         {
@@ -256,6 +285,28 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
                         is_local = false, item = new { id, name = _titles[id], type = "track", duration_ms = 160000,
                             artists = new[] { new { name = "Test artist" } } }
                     }) });
+                case ("DELETE", playlistPath + "/items"):
+                    using (var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)))
+                    {
+                        Assert.Equal(Revision, body.RootElement.GetProperty("snapshot_id").GetString());
+                        var item = Assert.Single(body.RootElement.GetProperty("items").EnumerateArray());
+                        var removed = item.GetProperty("uri").GetString()!["spotify:track:".Length..];
+                        Assert.Contains(removed, _ids);
+                        _ids = _ids.Where(id => id != removed).ToArray();
+                        Removed.Add(removed);
+                    }
+                    _revision++;
+                    return Json(new { snapshot_id = Revision });
+                case ("POST", playlistPath + "/items"):
+                    using (var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)))
+                    {
+                        var position = body.RootElement.GetProperty("position").GetInt32();
+                        var id = Assert.Single(body.RootElement.GetProperty("uris").EnumerateArray()).GetString()!["spotify:track:".Length..];
+                        Inserted.Add((position, id));
+                        _ids = [.. _ids[..position], id, .. _ids[position..]];
+                    }
+                    _revision++;
+                    return Json(new { snapshot_id = Revision });
                 case ("PUT", playlistPath + "/items"):
                     using (var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct)))
                     {
@@ -320,12 +371,15 @@ public sealed class BidirectionalPlaylistSyncPostgresTests(ITestOutputHelper out
                         snippet = new { title = PlaylistName, channelId = YouTubeOwner },
                         contentDetails = new { itemCount = _items.Count } } } });
                 case ("GET", "playlistItems"):
-                    Assert.Equal(YouTubePlaylistId, query["playlistId"].ToString());
+                    var ids = query.TryGetValue("id", out var filter) ? filter.ToString().Split(',') : null;
+                    if (ids is null) Assert.Equal(YouTubePlaylistId, query["playlistId"].ToString());
+                    else Assert.False(query.ContainsKey("playlistId"));
                     return Json(new { items = _items.Select((item, position) => new
                     {
-                        id = item.Id, snippet = new { title = _titles[item.VideoId], position, resourceId = new { videoId = item.VideoId } },
+                        id = item.Id, snippet = new { playlistId = YouTubePlaylistId, title = _titles[item.VideoId],
+                            position, resourceId = new { videoId = item.VideoId } },
                         contentDetails = new { videoId = item.VideoId }, status = new { privacyStatus = "public" }
-                    }) });
+                    }).Where(item => ids is null || ids.Contains(item.id)) });
                 case ("GET", "videos"):
                     return Json(new { items = query["id"].ToString().Split(',').Select(id => new
                     {

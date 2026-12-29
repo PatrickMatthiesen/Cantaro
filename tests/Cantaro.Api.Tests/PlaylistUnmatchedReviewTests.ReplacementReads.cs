@@ -30,16 +30,25 @@ public sealed class PlaylistUnmatchedReviewReplacementReadsTests : PlaylistUnmat
     {
         await using var fixture = await ReplacementReadFixture.CreateAsync(service, postgres);
         var scope = fixture.Scope;
-        var oldId = oldFirst ? Guid.Empty : Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff");
+        var oldId = Guid.Parse(oldFirst ? "00000000-0000-0000-0000-000000000001" : "ffffffff-ffff-ffff-ffff-ffffffffffff");
         var previousId = scope.Link.Id;
         var originalLink = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
-        var progress = originalLink.MatchingProgressJson!;
-        await scope.Db.ServicePlaylistMappings.ExecuteUpdateAsync(setters => setters.SetProperty(link => link.Id, oldId)
-            .SetProperty(link => link.MatchingProgressJson, progress.Replace(previousId.ToString(), oldId.ToString()))
-            .SetProperty(link => link.BaselineJson, originalLink.BaselineJson!.Replace(previousId.ToString(), oldId.ToString())));
-        scope.Link.Id = oldId;
+        // Recreate the setup mapping with a deterministic sort order. Deletion
+        // cascades to its receipts and source snapshot, which sync rebuilds.
+        var originalBaseline = (await PlaylistReceiptStore.ReadAsync(scope.Db, originalLink, default))!;
+        var baseline = originalBaseline.Serialize().Replace(previousId.ToString(), oldId.ToString());
         scope.Db.ChangeTracker.Clear();
+        await scope.Db.ServicePlaylistMappings.Where(link => link.Id == previousId).ExecuteDeleteAsync();
+        originalLink.Id = oldId;
+        originalLink.BaselineJson = baseline;
+        originalLink.MatchingProgressJson = originalLink.MatchingProgressJson!.Replace(previousId.ToString(), oldId.ToString());
+        scope.Db.ServicePlaylistMappings.Add(originalLink);
+        await scope.Db.SaveChangesAsync();
+        scope.Db.ChangeTracker.Clear();
+        scope.Link.Id = oldId;
         await fixture.SyncAsync(scope.Playlist.Id);
+        var afterSetup = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.True(afterSetup.LastSyncStatus == "success", afterSetup.LastError);
         // Exercise occurrence assignment as well as mapping ordering.
         (await scope.Db.Playlists.SingleAsync()).AllowDuplicateTracks = true;
         await scope.Db.SaveChangesAsync();
@@ -157,7 +166,8 @@ public sealed class PlaylistUnmatchedReviewReplacementReadsTests : PlaylistUnmat
             var old = await unlinkDb.ServicePlaylistMappings.SingleAsync();
             if (pending)
             {
-                old.PendingWriteJson = old.BaselineJson;
+                var accepted = (await PlaylistReceiptStore.ReadAsync(unlinkDb, old, default))!;
+                old.PendingWriteJson = accepted.Serialize();
                 old.BaselineJson = new PlaylistSyncBaseline([]).Serialize();
                 await unlinkDb.SaveChangesAsync();
             }
@@ -247,7 +257,7 @@ public sealed class PlaylistUnmatchedReviewReplacementReadsTests : PlaylistUnmat
             var entry = new PlaylistEntry { OwnerUserId = target.UserId, Id = Guid.NewGuid(), PlaylistId = target.Id, TrackId = track.Id };
             var old = new ServicePlaylistMapping
             {
-                Id = secondFirst ? Guid.Empty : Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+                Id = secondFirst ? Guid.Parse("00000000-0000-0000-0000-000000000001") : Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff"),
                 PlaylistId = target.Id, UserId = scope.UserId, ConnectedServiceAccountId = 51, ExternalAccountId = "account",
                 Service = service, ServicePlaylistId = "playlist", State = "unlinked", SyncMode = "bidirectional"
             };
@@ -260,6 +270,7 @@ public sealed class PlaylistUnmatchedReviewReplacementReadsTests : PlaylistUnmat
         {
             var error = await Assert.ThrowsAsync<PlatformApiException>(() => fixture.Lifecycle(readDb)
                 .PreviewAttachAsync(scope.UserId, target.Id, service, "playlist", default));
+            Assert.Equal("binding.conflicting_link_recordings", error.DiagnosticReason);
             Assert.Equal("remote_changed", error.Code);
             await readDb.SaveChangesAsync();
         }
@@ -449,7 +460,7 @@ public sealed class PlaylistUnmatchedReviewReplacementReadsTests : PlaylistUnmat
     private static async Task AssertOwnedReadReceiptsAsync(ApplicationDbContext db, ServicePlaylistMapping link, bool sameLocal)
     {
         var entries = await db.PlaylistEntries.Where(entry => entry.PlaylistId == link.PlaylistId).ToDictionaryAsync(entry => entry.Id);
-        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+        var baseline = (await PlaylistReceiptStore.ReadAsync(db, link, default))!;
         Assert.Equal(2, baseline.Items.Count);
         Assert.DoesNotContain("ReadScope", link.BaselineJson!);
         foreach (var item in baseline.Items)

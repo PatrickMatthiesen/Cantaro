@@ -22,20 +22,19 @@ public sealed class SpotifyArtistEnrichmentTests
         new { id = "second", name = "Second credited name", external_urls = new { spotify = "https://open.spotify.com/artist/second" } }
     ];
 
-    [Theory]
-    [InlineData("search")]
-    [InlineData("sync")]
-    public async Task Reads_EnrichFromFullArtistEndpointOncePerIdAfterRequiredReads(string ingress)
+    [Fact]
+    public async Task Search_EnrichesFromFullArtistEndpointOncePerIdAfterTrackRead()
     {
         var handler = new RoutingHandler((request, _) => Task.FromResult(
-            RequiredRead(request.RequestUri!) ?? Artist(request.RequestUri!.Segments.Last())));
+            SearchResults(request.RequestUri!) ?? Artist(request.RequestUri!.Segments.Last())));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
         var api = CreateApi(http);
 
-        var tracks = await ReadAsync(api, ingress);
+        var tracks = await api.SearchTracksAsync("token", "Song", 10, default);
 
         Assert.Equal(2, tracks.Count);
-        Assert.Equal(["first", "second"], handler.ArtistIds);
+        Assert.Equal(["/v1/search", "/v1/artists/first", "/v1/artists/second"],
+            handler.Requests.Select(request => request.Path));
         Assert.All(handler.Requests, request => Assert.Equal("Bearer token", request.Authorization));
         Assert.All(tracks, track =>
         {
@@ -54,15 +53,17 @@ public sealed class SpotifyArtistEnrichmentTests
             });
             Assert.Equal("https://images/album", track.ImageUrl);
         });
-        var firstArtistIndex = handler.Requests.FindIndex(request => request.Path.StartsWith("/v1/artists/"));
-        Assert.All(handler.Requests.Skip(firstArtistIndex), request => Assert.StartsWith("/v1/artists/", request.Path));
     }
 
     [Fact]
-    public async Task EnrichedAccountSnapshotDoesNotPromoteArtworkOrCredits()
+    public async Task SyncAccountSnapshotsDoNotPromotePlaylistCreditsToPublicCatalog()
     {
-        var handler = new RoutingHandler((request, _) => Task.FromResult(
-            RequiredRead(request.RequestUri!) ?? Artist(request.RequestUri!.Segments.Last())));
+        var handler = new RoutingHandler((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/v1/playlists/playlist" => Json(Details),
+            "/v1/playlists/playlist/items" => Page([Track("track1", Credits), Track("track2", Credits)], null, 2),
+            _ => throw new InvalidOperationException($"Unexpected sync request: {request.RequestUri}")
+        }));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
         var api = CreateApi(http);
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -74,10 +75,12 @@ public sealed class SpotifyArtistEnrichmentTests
         for (var iteration = 0; iteration < 2; iteration++)
         {
             var snapshot = await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", CancellationToken.None);
+            Assert.True(snapshot.IsComplete);
+            Assert.Equal(2, snapshot.Items.Count);
             foreach (var item in snapshot.Items)
             {
                 Assert.Equal(["First credited name", "Second credited name"], item.Track!.ArtistNames);
-                Assert.All(item.Track.ArtistIdentities, credit => Assert.NotNull(credit.ArtworkUrl));
+                Assert.Equal(["first", "second"], item.Track.ArtistIdentities.Select(credit => credit.ExternalId));
                 await resolver.ResolveAsync(item.Track, DateTimeOffset.UtcNow, CancellationToken.None, ownerUserId: 42);
             }
             await db.SaveChangesAsync();
@@ -88,7 +91,9 @@ public sealed class SpotifyArtistEnrichmentTests
         Assert.Empty(await db.ArtistProviderLinks.ToArrayAsync());
         Assert.Empty(await db.TrackArtistCredits.ToArrayAsync());
         Assert.Empty(await db.Artists.ToArrayAsync());
-        Assert.All(await db.Tracks.Include(track => track.ProviderItems).ToArrayAsync(), track =>
+        var resolvedTracks = await db.Tracks.Include(track => track.ProviderItems).ToArrayAsync();
+        Assert.NotEmpty(resolvedTracks);
+        Assert.All(resolvedTracks, track =>
         {
             Assert.Null(CatalogFixture.FactsJson(track));
             Assert.Null(ProviderCatalogPolicy.SharedSource(track, DateTimeOffset.UtcNow)?.Id);
@@ -124,12 +129,12 @@ public sealed class SpotifyArtistEnrichmentTests
     [InlineData(404, 2)]
     [InlineData(429, 1)]
     [InlineData(503, 1)]
-    public async Task OptionalHttpFailures_PreserveCompleteSyncAndCreditsWithoutRepeatedRequests(int status, int lookups)
+    public async Task OptionalHttpFailures_PreserveSearchResultsAndCreditsWithoutRepeatedRequests(int status, int lookups)
     {
         var cooldown = new SpotifyCooldown(TimeProvider.System);
         var handler = new RoutingHandler((request, _) =>
         {
-            var response = RequiredRead(request.RequestUri!) ?? Json("""{"error":{"message":"Unavailable"}}""", (HttpStatusCode)status);
+            var response = SearchResults(request.RequestUri!) ?? Json("""{"error":{"message":"Unavailable"}}""", (HttpStatusCode)status);
             if ((int)response.StatusCode == 429)
                 response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromHours(1));
             return Task.FromResult(response);
@@ -137,12 +142,11 @@ public sealed class SpotifyArtistEnrichmentTests
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
         var api = CreateApi(http, cooldown);
 
-        var result = await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", CancellationToken.None);
+        var result = await api.SearchTracksAsync("token", "Song", 10, default);
 
-        Assert.True(result.IsComplete);
-        Assert.Equal([0, 1], result.Items.Select(item => item.Position));
+        Assert.Equal([0, 1], result.Select(track => track.Position));
         Assert.Equal(lookups, handler.ArtistIds.Count());
-        Assert.All(result.Items, item => Assert.All(item.Track!.ArtistIdentities, credit =>
+        Assert.All(result, track => Assert.All(track.ArtistIdentities, credit =>
         {
             Assert.Null(credit.ArtworkUrl);
             Assert.Equal($"https://open.spotify.com/artist/{credit.ExternalId}", credit.ProfileUrl);
@@ -152,6 +156,9 @@ public sealed class SpotifyArtistEnrichmentTests
             var requestCount = handler.Requests.Count;
             var failure = await Assert.ThrowsAsync<PlatformApiException>(() => api.SearchTracksAsync("other-token", "Song", 10, CancellationToken.None));
             Assert.Equal("spotify_rate_limited", failure.Code);
+            var syncFailure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default));
+            Assert.Equal("spotify_rate_limited", syncFailure.Code);
             Assert.Equal(requestCount, handler.Requests.Count);
             Assert.True(cooldown.NotBefore > DateTimeOffset.UtcNow.AddMinutes(59));
         }
@@ -169,7 +176,7 @@ public sealed class SpotifyArtistEnrichmentTests
     {
         var handler = new RoutingHandler((request, _) =>
         {
-            if (RequiredRead(request.RequestUri!) is { } read) return Task.FromResult(read);
+            if (SearchResults(request.RequestUri!) is { } read) return Task.FromResult(read);
             return problem switch
             {
                 "missing" => Task.FromResult(Json($$"""{"id":"{{request.RequestUri!.Segments.Last()}}","images":[]}""")),
@@ -183,29 +190,28 @@ public sealed class SpotifyArtistEnrichmentTests
         });
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
 
-        var tracks = await ReadAsync(CreateApi(http), "search");
+        var tracks = await CreateApi(http).SearchTracksAsync("token", "Song", 10, default);
 
         Assert.Equal(2, tracks.Count);
         Assert.All(tracks, track => Assert.All(track.ArtistIdentities, credit => Assert.Null(credit.ArtworkUrl)));
         Assert.Equal(problem is "malformed" or "transport" or "timeout" ? 1 : 2, handler.ArtistIds.Count());
     }
 
-    [Theory]
-    [InlineData("search")]
-    [InlineData("sync")]
-    public async Task CallerCancellationDuringOptionalLookup_Propagates(string ingress)
+    [Fact]
+    public async Task CallerCancellationDuringSearchEnrichment_Propagates()
     {
         using var cancellation = new CancellationTokenSource();
         var handler = new RoutingHandler((request, ct) =>
         {
-            if (RequiredRead(request.RequestUri!) is { } response) return Task.FromResult(response);
+            if (SearchResults(request.RequestUri!) is { } response) return Task.FromResult(response);
             cancellation.Cancel();
             ct.ThrowIfCancellationRequested();
             return Task.FromResult(Artist("first"));
         });
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ReadAsync(CreateApi(http), ingress, cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CreateApi(http).SearchTracksAsync("token", "Song", 10, cancellation.Token));
 
         Assert.Single(handler.ArtistIds);
     }
@@ -261,55 +267,84 @@ public sealed class SpotifyArtistEnrichmentTests
         Assert.Equal(2, handler.Requests.Count);
     }
 
-    [Fact]
-    public async Task LargeSyncReadUsesPlaylistCreditsWithoutCallingArtistEndpoints()
+    [Theory]
+    [InlineData(8)]
+    [InlineData(51)]
+    public async Task SyncReadUsesPlaylistCreditsWithoutCallingArtistEndpoints(int count)
     {
-        var tracks = Enumerable.Range(0, 51).Select(index => Track($"track{index}",
-            [new { id = $"artist{index}", name = $"Artist {index}" }])).ToArray();
-        var handler = new RoutingHandler((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        var tracks = Enumerable.Range(0, count).Select(index => Track($"track{index}",
+        [
+            new { id = $"artist{index}", name = $"Artist {index}" },
+            new { id = $"guest{index}", name = $"Guest {index}", external_urls = new { spotify = $"https://open.spotify.com/artist/guest{index}" } }
+        ])).ToArray();
+        var handler = new RoutingHandler((request, _) => Task.FromResult(request.RequestUri!.PathAndQuery switch
         {
             "/v1/playlists/playlist" => Json(Details),
-            "/v1/playlists/playlist/items" => request.RequestUri.Query.Contains("offset=0")
-                ? Page(tracks.Take(50).ToArray(), "next", tracks.Length)
-                : Page(tracks.Skip(50).ToArray(), null, tracks.Length),
-            _ => throw new InvalidOperationException("The sync read sent an optional request.")
+            "/v1/playlists/playlist/items?limit=50&offset=0&additional_types=episode"
+                => Page(tracks.Take(50).ToArray(), count > 50 ? "next" : null, count),
+            "/v1/playlists/playlist/items?limit=50&offset=50&additional_types=episode"
+                => Page(tracks[50..], null, count),
+            _ => throw new InvalidOperationException($"Unexpected sync request: {request.RequestUri}")
         }));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
 
         var snapshot = await CreateApi(http).GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
 
         Assert.True(snapshot.IsComplete);
-        Assert.Equal(51, snapshot.Items.Count);
-        Assert.Equal("Artist 50", Assert.Single(snapshot.Items[^1].Track!.ArtistIdentities).Name);
+        Assert.Equal("revision", snapshot.SnapshotId);
+        Assert.Equal(count, snapshot.Items.Count);
+        Assert.All(snapshot.Items, (item, index) =>
+        {
+            Assert.Equal(index, item.Position);
+            var track = Assert.IsType<SpotifyTrackSnapshot>(item.Track);
+            Assert.Equal($"track{index}", track.Id);
+            Assert.Equal($"Artist {index}, Guest {index}", track.Artist);
+            Assert.Equal([$"Artist {index}", $"Guest {index}"], track.ArtistNames);
+            Assert.Equal(track.ArtistNames, track.ArtistIdentities.Select(credit => credit.Name));
+            Assert.Equal([$"artist{index}", $"guest{index}"], track.ArtistIdentities.Select(credit => credit.ExternalId));
+            Assert.All(track.ArtistIdentities, credit =>
+            {
+                Assert.Equal("spotify", credit.Provider);
+                Assert.Null(credit.ArtworkUrl);
+            });
+            Assert.Equal($"https://open.spotify.com/artist/guest{index}", track.ArtistIdentities[1].ProfileUrl);
+            Assert.Equal("https://images/album", track.ImageUrl);
+        });
+        Assert.Equal(count > 50 ? 4 : 3, handler.Requests.Count);
         Assert.Empty(handler.ArtistIds);
     }
 
     [Fact]
-    public async Task SyncArtistCacheReusesSuccessfulLookupsUntilExpiryOrTokenChange()
+    public async Task SyncReadPropagatesCancellationDuringClosingRevisionRead()
     {
-        var handler = new RoutingHandler((request, _) => Task.FromResult(
-            RequiredRead(request.RequestUri!) ?? Artist(request.RequestUri!.Segments.Last())));
+        using var cancellation = new CancellationTokenSource();
+        var metadataReads = 0;
+        var handler = new RoutingHandler((request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/v1/playlists/playlist/items")
+                return Task.FromResult(Page([Track("track1", Credits)], null, 1));
+            Assert.Equal("/v1/playlists/playlist", request.RequestUri.AbsolutePath);
+            if (++metadataReads == 2)
+            {
+                cancellation.Cancel();
+                ct.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("The closing revision request did not receive caller cancellation.");
+            }
+            return Task.FromResult(Json(Details));
+        });
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
-        var time = new MutableTimeProvider();
-        var api = new SpotifyApiClient(http, Options.Create(new SpotifyOptions()), new NoDelay(),
-            new SpotifyCooldown(TimeProvider.System), timeProvider: time);
 
-        await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
-        await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
-        Assert.Equal(["first", "second"], handler.ArtistIds);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CreateApi(http).GetPlaylistSyncReadSnapshotAsync("token", "playlist", cancellation.Token));
 
-        time.Now = time.Now.AddMinutes(6);
-        await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", default);
-        Assert.Equal(4, handler.ArtistIds.Count());
-
-        await api.GetPlaylistSyncReadSnapshotAsync("reconnected", "playlist", default);
-        Assert.Equal(6, handler.ArtistIds.Count());
+        Assert.Equal(2, metadataReads);
+        Assert.Equal(3, handler.Requests.Count);
     }
 
     [Fact]
-    public async Task ForbiddenLookup_DoesNotPoisonAnotherUsersOperation()
+    public async Task SearchEnrichment_KeepsAuthorizationResultsWithinEachOperation()
     {
-        var handler = new RoutingHandler((request, _) => Task.FromResult(RequiredRead(request.RequestUri!)
+        var handler = new RoutingHandler((request, _) => Task.FromResult(SearchResults(request.RequestUri!)
             ?? (request.Headers.Authorization!.Parameter == "token" ? Json("{}", HttpStatusCode.Forbidden)
                 : Artist(request.RequestUri!.Segments.Last()))));
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://api.spotify.com") };
@@ -317,10 +352,12 @@ public sealed class SpotifyArtistEnrichmentTests
 
         var first = await api.SearchTracksAsync("token", "Song", 10, CancellationToken.None);
         var second = await api.SearchTracksAsync("other-token", "Song", 10, CancellationToken.None);
+        var third = await api.SearchTracksAsync("token", "Song", 10, CancellationToken.None);
 
         Assert.All(first, track => Assert.All(track.ArtistIdentities, credit => Assert.Null(credit.ArtworkUrl)));
         Assert.All(second, track => Assert.All(track.ArtistIdentities, credit => Assert.NotNull(credit.ArtworkUrl)));
-        Assert.Equal(["first", "first", "second"], handler.ArtistIds);
+        Assert.All(third, track => Assert.All(track.ArtistIdentities, credit => Assert.Null(credit.ArtworkUrl)));
+        Assert.Equal(["first", "first", "second", "first"], handler.ArtistIds);
     }
 
     [Theory]
@@ -367,26 +404,10 @@ public sealed class SpotifyArtistEnrichmentTests
         => new(http, Options.Create(new SpotifyOptions { ClientId = "client", ClientSecret = "secret" }),
             new NoDelay(), cooldown ?? new SpotifyCooldown(TimeProvider.System));
 
-    private static async Task<IReadOnlyList<SpotifyTrackSnapshot>> ReadAsync(
-        SpotifyApiClient api, string ingress, CancellationToken ct = default)
-    {
-        if (ingress == "search") return await api.SearchTracksAsync("token", "Song", 10, ct);
-        var snapshot = await api.GetPlaylistSyncReadSnapshotAsync("token", "playlist", ct);
-        Assert.True(snapshot.IsComplete);
-        Assert.Equal([0, 1], snapshot.Items.Select(item => item.Position));
-        return snapshot.Items.Select(item => item.Track!).ToArray();
-    }
-
-    private static HttpResponseMessage? RequiredRead(Uri uri)
-    {
-        if (uri.AbsolutePath == "/v1/search")
-            return Json(JsonSerializer.Serialize(new { tracks = new { items = new[] { Track("track1", Credits), Track("track2", Credits) } } }));
-        if (uri.AbsolutePath == "/v1/playlists/playlist") return Json(Details);
-        if (uri.AbsolutePath == "/v1/playlists/playlist/items")
-            return uri.Query.Contains("offset=0") ? Page([Track("track1", Credits)], "next", 2)
-                : Page([Track("track2", Credits)], null, 2);
-        return null;
-    }
+    private static HttpResponseMessage? SearchResults(Uri uri)
+        => uri.AbsolutePath == "/v1/search"
+            ? Json(JsonSerializer.Serialize(new { tracks = new { items = new[] { Track("track1", Credits), Track("track2", Credits) } } }))
+            : null;
 
     // Track artists deliberately contain only the SimplifiedArtistObject fields.
     private static object Track(string id, object[] artists, string isrc = "USABC2400001") => new
@@ -422,11 +443,5 @@ public sealed class SpotifyArtistEnrichmentTests
     private sealed class NoDelay : ISpotifyRetryDelay
     {
         public Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken) => Task.CompletedTask;
-    }
-
-    private sealed class MutableTimeProvider : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = new(2026, 9, 24, 12, 0, 0, TimeSpan.Zero);
-        public override DateTimeOffset GetUtcNow() => Now;
     }
 }

@@ -31,7 +31,7 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal(["b"], client.InsertedVideoIds);
         Assert.Equal(1, client.WriteCount);
         Assert.Equal("b", Assert.Single(await db.PlaylistExportAttempts.ToListAsync()).ExternalTrackId);
-        Assert.Equal(["a", "b"], PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.Select(item => item.ExternalId));
+        Assert.Equal(["a", "b"], (await PlaylistReceiptStore.ReadAsync(db, link, default))!.Items.Select(item => item.ExternalId));
     }
 
     [Theory]
@@ -74,7 +74,7 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal(["b"], client.InsertedVideoIds);
         Assert.Equal("b", Assert.Single(await db.PlaylistExportAttempts.ToListAsync()).ExternalTrackId);
         string[] expected = removeReadableCopy ? ["a", "b"] : ["a", "a", "b"];
-        Assert.Equal(expected, PlaylistSyncBaseline.Parse(savedLink.BaselineJson)!.Items.Select(item => item.ExternalId));
+        Assert.Equal(expected, (await PlaylistReceiptStore.ReadAsync(db, savedLink, default))!.Items.Select(item => item.ExternalId));
         Assert.Equal(expected.Select(id => tracks[id]), await db.PlaylistEntries.OrderBy(item => item.Position)
             .Select(item => item.TrackId!.Value).ToListAsync());
     }
@@ -137,6 +137,7 @@ public sealed partial class YouTubePlaylistWriterTests
             }
             return snapshot with
             {
+                CapturedAccount = new(account, PlatformId, account.ExpectedExternalAccountId!, 0),
                 Tracks = raw.Select(item => item.ReadScope is not null ? item : item with
                 {
                     TrackId = item.IsAvailable || unavailableHasTrack ? tracks[item.ExternalId] : null

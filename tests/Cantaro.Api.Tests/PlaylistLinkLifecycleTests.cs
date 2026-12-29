@@ -209,30 +209,64 @@ public sealed class PlaylistLinkLifecycleTests
 
         var status = await scope.Lifecycle.RunAsync(scope.UserId, scope.Playlist.Id, null, default);
 
-        Assert.Equal("success", Assert.Single(status.Links).LastSyncStatus);
-        Assert.Equal(1, scope.Provider.Reads);
+        Assert.Equal("pending", Assert.Single(status.Links).LastSyncStatus);
+        Assert.Equal(0, scope.Provider.Reads);
         Assert.Null(status.NextSyncAt);
+        using var services = new ServiceCollection().AddSingleton(scope.Db).AddSingleton(scope.Coordinator)
+            .BuildServiceProvider();
+        using var scheduler = new PlaylistSyncScheduler(services.GetRequiredService<IServiceScopeFactory>(),
+            new ConfigurationManager { ["MusicPlaylistSync:AutomaticEnabled"] = "false" },
+            TimeProvider.System, NullLogger<PlaylistSyncScheduler>.Instance);
+
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        Assert.False(await scheduler.ProcessNextAsync(default));
+        Assert.Equal("success", (await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).LastSyncStatus);
+        Assert.Equal(1, scope.Provider.Reads);
+        Assert.Null((await scope.Db.Playlists.AsNoTracking().SingleAsync()).NextSyncAt);
     }
 
     [Theory]
-    [InlineData(true, "playlist_sync_backoff")]
-    [InlineData(false, "playlist_sync_disabled")]
-    public async Task FullRun_ReportsCooldownAndDisabledState(bool enabled, string expectedCode)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FullRun_QueuesForTheCooldownExpiryWhenEnabled(bool enabled)
     {
-        await using var scope = await Scope.CreateAsync("youtube", configuration: new ConfigurationBuilder()
+        var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["MusicPlaylistSync:Enabled"] = enabled.ToString() })
-            .Build());
+            .Build();
+        await using var scope = await Scope.CreateAsync("youtube", clock, configuration);
         var mapping = scope.AddMapping();
+        mapping.SyncMode = "import_only";
         mapping.LastSyncStatus = "quota_limited";
-        mapping.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(2);
+        var due = clock.GetUtcNow().AddMinutes(2);
+        mapping.NextAttemptAt = due;
         await scope.Db.SaveChangesAsync();
 
-        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
-            scope.Lifecycle.RunAsync(scope.UserId, scope.Playlist.Id, null, default));
+        if (!enabled)
+        {
+            var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                scope.Lifecycle.RunAsync(scope.UserId, scope.Playlist.Id, null, default));
+            Assert.Equal("playlist_sync_disabled", error.Code);
+            Assert.Null(scope.Playlist.ManualSyncRequestedAt);
+            Assert.Equal(0, scope.Provider.Reads);
+            return;
+        }
 
-        Assert.Equal(expectedCode, error.Code);
-        if (enabled) Assert.NotNull(error.RetryAfter);
+        var status = await scope.Lifecycle.RunAsync(scope.UserId, scope.Playlist.Id, null, default);
+        var link = Assert.Single(status.Links);
+        Assert.Equal("quota_limited", link.LastSyncStatus);
+        Assert.Equal(due, link.NextAttemptAt);
+        using var services = new ServiceCollection().AddSingleton(scope.Db).AddSingleton(scope.Coordinator)
+            .BuildServiceProvider();
+        using var scheduler = new PlaylistSyncScheduler(services.GetRequiredService<IServiceScopeFactory>(),
+            configuration, clock, NullLogger<PlaylistSyncScheduler>.Instance);
+        clock.Advance(TimeSpan.FromMinutes(2) - TimeSpan.FromSeconds(1));
+        Assert.False(await scheduler.ProcessNextAsync(default));
         Assert.Equal(0, scope.Provider.Reads);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        Assert.False(await scheduler.ProcessNextAsync(default));
+        Assert.Equal(1, scope.Provider.Reads);
     }
 
     [Fact]
@@ -423,7 +457,7 @@ public sealed class PlaylistLinkLifecycleTests
     }
 
     [Fact]
-    public async Task Scheduler_RetriesFailedFullReadAcrossBothLinksAtLatestBackoff()
+    public async Task Scheduler_RetriesEachFailedCopyAtItsOwnBackoff()
     {
         var start = DateTimeOffset.UtcNow;
         var clock = new ManualTimeProvider(start);
@@ -457,15 +491,24 @@ public sealed class PlaylistLinkLifecycleTests
             new ConfigurationBuilder().Build(), clock, NullLogger<PlaylistSyncScheduler>.Instance);
 
         Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal(start.AddMinutes(5), scope.Playlist.NextSyncAt);
-        clock.Advance(TimeSpan.FromMinutes(2));
-        Assert.False(await scheduler.ProcessNextAsync(default));
+        var attempts = await scope.Db.ServicePlaylistMappings.AsNoTracking()
+            .ToDictionaryAsync(link => link.Service, link => link.NextAttemptAt);
+        Assert.Equal(start.AddMinutes(2), attempts["youtube"]);
+        Assert.Equal(start.AddMinutes(5), attempts["spotify"]);
 
         scope.Provider.ReadFailure = null;
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.True(await scheduler.ProcessNextAsync(default));
+        Assert.False(await scheduler.ProcessNextAsync(default));
+        Assert.Equal(2, scope.Provider.Reads);
+        Assert.Equal(1, secondProvider.Reads);
+        Assert.Equal("success", (await scope.Db.ServicePlaylistMappings.AsNoTracking()
+            .SingleAsync(link => link.Id == firstLink.Id)).LastSyncStatus);
+
         secondProvider.ReadFailure = null;
         clock.Advance(TimeSpan.FromMinutes(3));
         Assert.True(await scheduler.ProcessNextAsync(default));
-        Assert.Equal(2, scope.Provider.Reads);
+        Assert.False(await scheduler.ProcessNextAsync(default));
         Assert.Equal(2, secondProvider.Reads);
         Assert.All(await scope.Db.ServicePlaylistMappings.ToListAsync(),
             link => Assert.Equal("success", link.LastSyncStatus));
@@ -594,6 +637,224 @@ public sealed class PlaylistLinkLifecycleTests
     }
 
     [Fact]
+    public async Task Status_PersistsTrackVerificationThroughBackoffAndClearsItAfterRecovery()
+    {
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualTimeProvider(start);
+        await using var scope = await Scope.CreateAsync("youtube", clock);
+        var mapping = scope.AddMapping();
+        mapping.NextAttemptAt = start;
+        scope.Provider.ReadFailure = new PlatformApiException("remote_changed", "Internal verification details", 409)
+        {
+            DiagnosticReason = "binding.ambiguous"
+        };
+        await scope.Db.SaveChangesAsync();
+
+        await scope.Coordinator.RunScheduledLinkAsync(scope.UserId, scope.Playlist.Id,
+            mapping.Id, automaticEnabled: false, default);
+
+        var failed = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId,
+            scope.Playlist.Id, default)).Links);
+        Assert.Equal("error", status.LastSyncStatus);
+        Assert.Equal("track_verification", failed.LastSyncIssueCode);
+        Assert.Equal(failed.LastSyncIssueCode, status.IssueCode);
+        Assert.Equal("Cantaro couldn't verify which songs match this playlist.", status.LastError);
+        Assert.Equal(1, failed.AttemptCount);
+        Assert.Equal(start.AddMinutes(2), status.NextAttemptAt);
+        Assert.Equal(failed.NextAttemptAt, status.NextAttemptAt);
+
+        scope.Provider.ReadFailure = null;
+        var blocked = await Assert.ThrowsAsync<PlatformApiException>(() => scope.Lifecycle.RunAsync(
+            scope.UserId, scope.Playlist.Id, "youtube", default));
+        Assert.Equal("playlist_sync_backoff", blocked.Code);
+        Assert.Equal(TimeSpan.FromMinutes(2), blocked.RetryAfter);
+        Assert.Equal(1, scope.Provider.Reads);
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await scope.Coordinator.RunScheduledLinkAsync(scope.UserId, scope.Playlist.Id,
+            mapping.Id, automaticEnabled: false, default);
+
+        var recovered = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId,
+            scope.Playlist.Id, default)).Links);
+        Assert.Equal("success", status.LastSyncStatus);
+        Assert.Null(status.IssueCode);
+        Assert.Null(status.LastError);
+        Assert.Null(status.NextAttemptAt);
+        Assert.Null(recovered.LastSyncIssueCode);
+        Assert.Equal(0, recovered.AttemptCount);
+    }
+
+    [Theory]
+    [InlineData("remote_changed", "playlist_changed", "The playlist changed during sync.")]
+    [InlineData("interrupted_playlist_write", "write_uncertain",
+        "Cantaro paused updates to avoid sending the same change twice. Check the linked playlist, then retry sync to verify it.")]
+    [InlineData("spotify_api_error", "sync_failed", "Cantaro couldn't sync this playlist.")]
+    [InlineData("youtube_manual_sort_required", "sync_failed",
+        "Set the YouTube playlist order to Manual, then retry synchronization.")]
+    public async Task Status_ReplacesPreviousIssueWithCurrentFailure(string failureCode, string issueCode, string message)
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var mapping = scope.AddMapping();
+        mapping.LastSyncStatus = "error";
+        mapping.LastSyncIssueCode = "track_verification";
+        scope.Provider.ReadFailure = new PlatformApiException(failureCode, "Raw provider details", 409);
+        await scope.Db.SaveChangesAsync();
+
+        await scope.Coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default);
+
+        var persisted = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId,
+            scope.Playlist.Id, default)).Links);
+        Assert.Equal("error", status.LastSyncStatus);
+        Assert.Equal(issueCode, persisted.LastSyncIssueCode);
+        Assert.Equal(issueCode, status.IssueCode);
+        Assert.Equal(message, status.LastError);
+    }
+
+    [Theory]
+    [InlineData("The playlist binding changed during its read. Cantaro will refresh before syncing.",
+        "track_verification", "Cantaro couldn't verify which songs match this playlist.")]
+    [InlineData("The playlist binding changed during its read. Cantaro will refresh before syncing. Internal details.",
+        "sync_failed", "Cantaro couldn't sync this playlist.")]
+    [InlineData("Cantaro could not verify an interrupted write. Review the platform playlist, then unlink and reattach it to resume sync.",
+        "write_uncertain", "Cantaro paused updates to avoid sending the same change twice. Check the linked playlist, then retry sync to verify it.")]
+    public async Task Status_ClassifiesLegacyErrorsWithoutChangingRetry(string lastError, string issueCode, string message)
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var mapping = scope.AddMapping();
+        mapping.LastSyncStatus = "error";
+        mapping.LastError = lastError;
+        mapping.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(4);
+        await scope.Db.SaveChangesAsync();
+
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId,
+            scope.Playlist.Id, default)).Links);
+
+        Assert.Equal("error", status.LastSyncStatus);
+        Assert.Equal(issueCode, status.IssueCode);
+        Assert.Equal(message, status.LastError);
+        Assert.Equal(mapping.NextAttemptAt, status.NextAttemptAt);
+        Assert.Null((await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).LastSyncIssueCode);
+    }
+
+    [Theory]
+    [InlineData("active", "running", "pending")]
+    [InlineData("active", "partial", "partial")]
+    [InlineData("active", "order_conflict", "order_conflict")]
+    [InlineData("active", "rate_limited", "rate_limited")]
+    [InlineData("active", "reconnect_required", "reconnect_required")]
+    [InlineData("missing", "error", "error")]
+    public async Task Status_OmitsIssueOutsideActiveError(string state, string lastStatus, string displayedStatus)
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var mapping = scope.AddMapping();
+        mapping.State = state;
+        mapping.LastSyncStatus = lastStatus;
+        mapping.LastSyncIssueCode = "track_verification";
+        mapping.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(4);
+        await scope.Db.SaveChangesAsync();
+
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId,
+            scope.Playlist.Id, default)).Links);
+
+        Assert.Equal(displayedStatus, status.LastSyncStatus);
+        Assert.Equal(mapping.NextAttemptAt, status.NextAttemptAt);
+        Assert.Null(status.IssueCode);
+    }
+
+    [Theory]
+    [InlineData("pending", null, PlaylistSyncIssue.SyncInterrupted)]
+    [InlineData("running", null, PlaylistSyncIssue.SyncInterrupted)]
+    [InlineData("running", "pending-intent", PlaylistSyncIssue.WriteUncertain)]
+    public async Task Status_InterruptedRequestCanBeRetriedWithoutDiscardingTheWrite(
+        string previous, string? pendingWrite, string expected)
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var link = scope.AddMapping();
+        link.LastSyncStatus = previous;
+        link.PendingWriteJson = pendingWrite;
+        scope.Playlist.SyncLeaseId = Guid.NewGuid();
+        scope.Playlist.SyncLeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        scope.Playlist.SyncEnabled = false;
+        await scope.Db.SaveChangesAsync();
+
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default)).Links);
+        Assert.Equal(("error", expected), (status.LastSyncStatus, status.IssueCode));
+        Assert.Null(status.NextAttemptAt);
+        Assert.Contains("retry sync", status.LastError, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(previous, link.LastSyncStatus);
+
+        var queued = Assert.Single((await scope.Lifecycle.RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default)).Links);
+        Assert.Equal("pending", queued.LastSyncStatus);
+        Assert.NotNull(queued.NextAttemptAt);
+        Assert.Equal(pendingWrite, link.PendingWriteJson);
+    }
+
+    [Fact]
+    public async Task Status_ActiveRequestWithNoDueTimeIsStillRunning()
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var link = scope.AddMapping();
+        link.LastSyncStatus = "running";
+        scope.Playlist.SyncLeaseId = Guid.NewGuid();
+        scope.Playlist.SyncLeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2);
+        await scope.Db.SaveChangesAsync();
+
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default)).Links);
+        Assert.Equal("running", status.LastSyncStatus);
+        Assert.Null(status.IssueCode);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Status_PausedAutomaticContinuationAcceptsManualWorkButKeepsCooldown(
+        bool serverAutomatic, bool playlistAutomatic)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["MusicPlaylistSync:AutomaticEnabled"] = serverAutomatic.ToString() }).Build();
+        await using var scope = await Scope.CreateAsync("youtube", configuration: config);
+        var link = scope.AddMapping();
+        link.LastSyncStatus = "pending";
+        link.AutomaticAttempt = true;
+        link.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        scope.Playlist.SyncEnabled = playlistAutomatic;
+        await scope.Db.SaveChangesAsync();
+        var status = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default)).Links);
+        Assert.Equal(("partial", PlaylistSyncIssue.AutomaticPaused), (status.LastSyncStatus, status.IssueCode));
+        Assert.Null(status.NextAttemptAt);
+        Assert.NotNull(link.NextAttemptAt);
+        link.LastSyncStatus = "rate_limited";
+        link.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(2);
+        await scope.Db.SaveChangesAsync();
+        var cooldown = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default)).Links);
+        Assert.Equal(link.NextAttemptAt, cooldown.NextAttemptAt);
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Lifecycle.RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default));
+        Assert.Equal("playlist_sync_backoff", failure.Code);
+        link.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await scope.Db.SaveChangesAsync();
+        var after = Assert.Single((await scope.Lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default)).Links);
+        Assert.Equal(("partial", PlaylistSyncIssue.AutomaticPaused), (after.LastSyncStatus, after.IssueCode));
+        Assert.Null(after.NextAttemptAt);
+    }
+
+    [Fact]
+    public async Task OrderChoice_RequiresAReviewedSnapshotEvenForAnExistingConflict()
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var link = scope.AddMapping();
+        link.LastSyncStatus = "order_conflict";
+        await scope.Db.SaveChangesAsync();
+        var failure = await Assert.ThrowsAsync<PlatformApiException>(() => scope.Lifecycle.ResolveOrderAsync(
+            scope.UserId, scope.Playlist.Id, link.Id, "platform", default, null));
+        Assert.Equal("order_preview_required", failure.Code);
+        Assert.Equal("order_conflict", link.LastSyncStatus);
+    }
+
+    [Fact]
     public async Task Status_DoesNotClaimLegacySuccessBeforeFirstBaseline()
     {
         await using var scope = await Scope.CreateAsync("youtube");
@@ -606,6 +867,7 @@ public sealed class PlaylistLinkLifecycleTests
             scope.Playlist.Id, default)).Links);
 
         Assert.Equal("awaiting_first_sync", link.LastSyncStatus);
+        Assert.Null(link.IssueCode);
         Assert.Null(link.LastSyncedAt);
         Assert.Equal(0, link.ResolvedCount);
     }
@@ -1027,6 +1289,122 @@ public sealed class PlaylistLinkLifecycleTests
         Assert.Equal("Local songs", (await scope.Db.Playlists.SingleAsync()).Name);
     }
 
+    [Theory]
+    [InlineData("youtube", "bidirectional")]
+    [InlineData("spotify", "from_cantaro")]
+    [InlineData("youtube", "import_only")]
+    public async Task Recheck_VerifiesSavedCopyThenQueuesNormalSyncWithoutReplacingEvidence(string service, string mode)
+    {
+        await using var scope = await Scope.CreateAsync(service);
+        var link = scope.AddMapping();
+        link.State = "missing";
+        link.SyncMode = mode;
+        link.LastSyncStatus = "error";
+        link.LastError = "Unavailable";
+        link.AutomaticAttempt = true;
+        link.AttemptCount = 5;
+        link.BaselineJson = new PlaylistSyncBaseline([], "prior") { OrderConflict = true }.Serialize();
+        link.PendingWriteJson = new PlaylistSyncBaseline([], "pending").Serialize();
+        link.MatchingProgressJson = "{}";
+        var evidence = (link.BaselineJson, link.PendingWriteJson, link.MatchingProgressJson);
+        await scope.Db.SaveChangesAsync();
+
+        var result = Assert.Single((await scope.Lifecycle.RecheckAsync(scope.UserId, scope.Playlist.Id, link.Id, default)).Links);
+
+        Assert.Equal(link.Id, result.MappingId);
+        Assert.Equal("remote-playlist", result.ServicePlaylistId);
+        Assert.Equal("active", result.State);
+        Assert.Equal("pending", result.LastSyncStatus);
+        Assert.Null(result.LastError);
+        Assert.NotNull(result.NextAttemptAt);
+        var saved = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.False(saved.AutomaticAttempt);
+        Assert.Equal(0, saved.AttemptCount);
+        Assert.Equal(evidence, (saved.BaselineJson, saved.PendingWriteJson, saved.MatchingProgressJson));
+        if (mode == "import_only")
+        {
+            Assert.Equal(1, scope.Provider.Reads);
+            Assert.Empty(scope.Writer.Checks);
+        }
+        else
+        {
+            var check = Assert.Single(scope.Writer.Checks);
+            Assert.Equal(new PlatformAccountContext(scope.UserId, scope.Account.Id, link.ExternalAccountId), check.Account);
+            Assert.Equal("remote-playlist", check.Id);
+        }
+        Assert.Equal(0, scope.Writer.Creates);
+        Assert.Equal(0, scope.Writer.Writes);
+    }
+
+    [Theory]
+    [InlineData("unlinked")]
+    [InlineData("paused")]
+    [InlineData("creation_uncertain")]
+    [InlineData("active")]
+    [InlineData("missing", true)]
+    public async Task Recheck_RejectsWrongStateOrReplacedAccountBeforeContactingProvider(string state, bool replaced = false)
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var link = scope.AddMapping();
+        link.State = state;
+        if (replaced) scope.Account.ExternalAccountId = "other-channel";
+        await scope.Db.SaveChangesAsync();
+        await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Lifecycle.RecheckAsync(scope.UserId, scope.Playlist.Id, link.Id, default));
+        Assert.Empty(scope.Writer.Checks);
+        Assert.Equal(0, scope.Provider.Reads);
+        Assert.Equal(state, (await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).State);
+    }
+
+    [Theory]
+    [InlineData(404)]
+    [InlineData(429)]
+    public async Task Recheck_LeavesInaccessiblePlaylistsAloneAndHonorsProviderBackoff(int status)
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var link = scope.AddMapping();
+        link.State = "missing";
+        scope.Writer.OnValidate = () => throw new PlatformApiException("provider_failure", "raw provider error", status,
+            status == 429 ? TimeSpan.FromMinutes(3) : null);
+        await scope.Db.SaveChangesAsync();
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Lifecycle.RecheckAsync(scope.UserId, scope.Playlist.Id, link.Id, default));
+        if (status == 429)
+        {
+            var cooldown = await Assert.ThrowsAsync<PlatformApiException>(() =>
+                scope.Lifecycle.RecheckAsync(scope.UserId, scope.Playlist.Id, link.Id, default));
+            Assert.Equal("playlist_sync_backoff", cooldown.Code);
+            Assert.True(cooldown.RetryAfter > TimeSpan.FromMinutes(2));
+        }
+        else
+        {
+            Assert.Equal("playlist_unavailable", error.Code);
+            Assert.Null(link.NextAttemptAt);
+        }
+        Assert.Single(scope.Writer.Checks);
+        Assert.Equal(0, scope.Writer.Creates);
+        Assert.Equal(0, scope.Writer.Writes);
+        Assert.Equal("missing", (await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).State);
+    }
+
+    [Fact]
+    public async Task Recheck_RejectsAccountChangeDuringValidation()
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        var link = scope.AddMapping();
+        link.State = "missing";
+        await scope.Db.SaveChangesAsync();
+        scope.Writer.OnValidate = () =>
+        {
+            scope.Account.TokenVersion++;
+            scope.Db.SaveChanges();
+        };
+        var ex = await Assert.ThrowsAsync<PlatformApiException>(() =>
+            scope.Lifecycle.RecheckAsync(scope.UserId, scope.Playlist.Id, link.Id, default));
+        Assert.Equal("youtube_account_changed", ex.Code);
+        Assert.Equal("missing", (await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync()).State);
+    }
+
     private sealed class Scope : IAsyncDisposable
     {
         private Scope(ApplicationDbContext db, Playlist playlist, ConnectedServiceAccount account,
@@ -1168,6 +1546,8 @@ public sealed class PlaylistLinkLifecycleTests
     private sealed class FakeWriter(string platformId) : IPlaylistWriter
     {
         public string PlatformId => platformId;
+        public List<(PlatformAccountContext Account, string Id)> Checks { get; } = [];
+        public Action? OnValidate { get; set; }
         public int Creates { get; private set; }
         public int Writes { get; private set; }
         public IReadOnlyList<string> LastWrittenIds { get; private set; } = [];
@@ -1179,7 +1559,11 @@ public sealed class PlaylistLinkLifecycleTests
             return Task.FromResult("created-playlist");
         }
         public Task ValidateDestinationAsync(PlatformAccountContext account, string playlistId, CancellationToken ct)
-            => Task.CompletedTask;
+        {
+            Checks.Add((account, playlistId));
+            OnValidate?.Invoke();
+            return Task.CompletedTask;
+        }
         public Task ReconcileAsync(PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
             PlaylistRemoteSnapshot expected, CancellationToken ct)
         {
