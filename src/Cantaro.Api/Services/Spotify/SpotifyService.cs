@@ -172,7 +172,11 @@ public sealed class SpotifyService
         {
             var query = _dbContext.ConnectedServiceAccounts
                 .Where(candidate => candidate.UserId == userId && candidate.Service == ServiceName);
-            return encryptedRefreshToken is null
+            var oldBindings = _dbContext.ServicePlaylistMappings.Where(mapping => mapping.UserId == userId
+                && mapping.Service == ServiceName && mapping.ExternalAccountId != externalAccountId);
+            return PlaylistSourceRetirement.SaveAsync(_dbContext, oldBindings, cancellationToken, ReplaceCredentialsAsync);
+
+            Task<int> ReplaceCredentialsAsync() => encryptedRefreshToken is null
                 ? query.ExecuteUpdateAsync(
                     setters => setters
                         .SetProperty(candidate => candidate.ExternalAccountId, externalAccountId)
@@ -288,10 +292,10 @@ public sealed class SpotifyService
             cancellationToken);
         if (account is null) return;
 
-        var mappings = await _dbContext.ServicePlaylistMappings
+        var accountMappings = _dbContext.ServicePlaylistMappings
             .Where(mapping => mapping.ConnectedServiceAccountId == account.Id
-                && mapping.UserId == userId && mapping.Service == ServiceName)
-            .ToListAsync(cancellationToken);
+                && mapping.UserId == userId && mapping.Service == ServiceName);
+        var mappings = await accountMappings.ToListAsync(cancellationToken);
         foreach (var mapping in mappings.Where(mapping => mapping.State == "active"))
         {
             mapping.State = "paused";
@@ -311,7 +315,7 @@ public sealed class SpotifyService
         account.ReconnectRequiredAt = null;
         account.ReconnectReason = null;
         account.UpdatedAt = _timeProvider.GetUtcNow().UtcDateTime;
-        await _dbContext.SaveChangesAsync(cancellationToken);
+        await PlaylistSourceRetirement.SaveAsync(_dbContext, accountMappings, cancellationToken);
     }
 
     private async Task<T> WithAuthorizedRetryAsync<T>(

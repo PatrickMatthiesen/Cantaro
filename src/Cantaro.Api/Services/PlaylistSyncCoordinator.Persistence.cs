@@ -71,17 +71,25 @@ public sealed partial class PlaylistSyncCoordinator
                         {
                             await db.ServicePlaylistMappings.Where(link => link.PlaylistId == playlistId
                                     && link.LastSyncStatus == "running" && link.Playlist!.SyncLeaseId == leaseId)
-                                .ExecuteUpdateAsync(setters => setters.SetProperty(link => link.LastSyncStatus, "pending"),
+                                .ExecuteUpdateAsync(setters => setters.SetProperty(link => link.LastSyncStatus, "pending")
+                                    .SetProperty(link => link.LastSyncIssueCode, (string?)null),
                                     CancellationToken.None);
                             foreach (var link in db.ServicePlaylistMappings.Local.Where(link => link.PlaylistId == playlistId
                                          && link.LastSyncStatus == "running"))
+                            {
                                 link.LastSyncStatus = "pending";
+                                link.LastSyncIssueCode = null;
+                            }
                         }
                         else
                         {
                             var running = await db.ServicePlaylistMappings.Where(link => link.PlaylistId == playlistId
                                 && link.LastSyncStatus == "running").ToListAsync(CancellationToken.None);
-                            foreach (var link in running) link.LastSyncStatus = "pending";
+                            foreach (var link in running)
+                            {
+                                link.LastSyncStatus = "pending";
+                                link.LastSyncIssueCode = null;
+                            }
                             if (running.Count > 0) await db.SaveChangesAsync(CancellationToken.None);
                         }
                     }
@@ -109,11 +117,14 @@ public sealed partial class PlaylistSyncCoordinator
         }
     }
 
-    private async Task<List<PlaylistSyncItem>> ReadItemsAsync(Guid playlistId, CancellationToken ct,
-        string? mergingService = null)
-    {
-        var entries = await db.PlaylistEntries.AsNoTracking().Include(item => item.TrackObservation)
+    private Task<List<PlaylistEntry>> ReadEntriesAsync(Guid playlistId, CancellationToken ct)
+        => db.PlaylistEntries.Include(item => item.TrackObservation)
             .Where(item => item.PlaylistId == playlistId).OrderBy(item => item.Position).ToListAsync(ct);
+
+    private async Task<List<PlaylistSyncItem>> ReadItemsAsync(Guid playlistId, CancellationToken ct,
+        string? mergingService = null, List<PlaylistEntry>? entries = null)
+    {
+        entries ??= await ReadEntriesAsync(playlistId, ct);
         // A Spotify-only merge has no YouTube read to supply the recovery guards.
         var guarded = new HashSet<Guid>();
         if (mergingService == "spotify" && entries.Any(entry => entry.TrackObservation?.SourceType == "youtube"))
@@ -126,19 +137,20 @@ public sealed partial class PlaylistSyncCoordinator
                     ProtectedYouTubeObservations: { } sources })
                     guarded.UnionWith(sources);
         }
-        return await NormalizeIdentitiesAsync(entries.Select(entry => PlaylistSyncItem.From(entry) with
+        return entries.Select(entry => PlaylistSyncItem.From(entry) with
         {
             LocalEntryId = entry.Id,
             PreserveLocalEntry = entry.TrackObservationId is { } source && guarded.Contains(source)
-        }), ct);
+        }).ToList();
     }
 
     private Task<List<PlaylistSyncItem>> BindDestinationChoicesAsync(ServicePlaylistMapping link,
         PlatformAccountContext account, List<PlaylistSyncItem> incoming, CancellationToken ct,
         HashSet<Guid>? confirmedEntries = null, IReadOnlyList<PlaylistSyncItem>? acknowledged = null,
-        PlaylistRemoteSnapshot? spotifyAliasRead = null, PlaylistRemoteSnapshot? youtubeRead = null)
+        PlaylistRemoteSnapshot? spotifyAliasRead = null, PlaylistRemoteSnapshot? youtubeRead = null,
+        List<PlaylistEntry>? localEntries = null)
         => PlaylistDestinationReadBindings.BindAsync(db, link, account, incoming, ct, confirmedEntries, acknowledged,
-            spotifyAliasRead: spotifyAliasRead, youtubeRead: youtubeRead);
+            spotifyAliasRead: spotifyAliasRead, youtubeRead: youtubeRead, localEntries: localEntries);
 
     private async Task<(List<PlaylistSyncItem> Confirmed, HashSet<PlaylistSyncItem> Comparisons)> ConfirmYouTubeOccurrencesAsync(
         ServicePlaylistMapping link, IReadOnlyList<PlaylistSyncItem> previous, List<PlaylistSyncItem> exactOccurrences,
@@ -229,7 +241,8 @@ public sealed partial class PlaylistSyncCoordinator
     private async Task<List<PlaylistSyncItem>> NormalizeIdentitiesAsync(IEnumerable<PlaylistSyncItem> source, CancellationToken ct)
     {
         var items = source.ToList();
-        var ids = items.Where(item => item.ObservationId.HasValue).Select(item => item.ObservationId!.Value).Distinct().ToList();
+        var ids = items.Where(item => item.DestinationBinding is null && item.ReadScope is null
+            && item.ObservationId.HasValue).Select(item => item.ObservationId!.Value).Distinct().ToList();
         if (ids.Count == 0) return items;
         var observations = await db.TrackObservations.AsNoTracking().Where(item => ids.Contains(item.Id))
             .Select(item => new { item.Id, item.SourceType, item.ExternalId }).ToDictionaryAsync(item => item.Id, ct);
@@ -239,12 +252,11 @@ public sealed partial class PlaylistSyncCoordinator
             : item).ToList();
     }
 
-    private async Task SaveItemsAsync(Playlist playlist, IReadOnlyList<PlaylistSyncItem> target, CancellationToken ct,
-        IReadOnlySet<Guid>? confirmedEntries = null)
+    private async Task<bool> SaveItemsAsync(Playlist playlist, IReadOnlyList<PlaylistSyncItem> target, CancellationToken ct,
+        IReadOnlySet<Guid>? confirmedEntries = null, List<PlaylistEntry>? entries = null)
     {
         var normalized = PlaylistSyncMerge.Normalize(target, playlist.AllowDuplicateTracks);
-        var entries = await db.PlaylistEntries.Include(item => item.TrackObservation)
-            .Where(item => item.PlaylistId == playlist.Id).OrderBy(item => item.Position).ToListAsync(ct);
+        entries ??= await ReadEntriesAsync(playlist.Id, ct);
         var existing = entries.Select(entry => (Entry: entry, Item: PlaylistSyncItem.From(entry))).ToArray();
         var byIdentity = existing.GroupBy(candidate => candidate.Item.Identity)
             .ToDictionary(group => group.Key, group => new Queue<PlaylistEntry>(group.Select(item => item.Entry)));
@@ -290,7 +302,8 @@ public sealed partial class PlaylistSyncCoordinator
         }
 
         var available = entries.Where(entry => !consumed.Contains(entry.Id)).ToArray();
-        var changed = available.Length > 0 || retained.Any(entry => entry is null);
+        var playlistChanged = available.Length > 0 || retained.Any(entry => entry is null);
+        var observationChanged = false;
         var positionsChanged = false;
         for (var index = 0; index < normalized.Count; index++)
         {
@@ -302,19 +315,45 @@ public sealed partial class PlaylistSyncCoordinator
             if (entry.TrackId == item.TrackId && confirmedEntries?.Contains(entry.Id) == true)
                 normalized[index] = item = item with { ObservationId = entry.TrackObservationId };
             positionsChanged |= entry.Position != index;
-            changed |= entry.Position != index || entry.TrackId != item.TrackId
-                || entry.TrackObservationId != item.ObservationId;
+            playlistChanged |= entry.Position != index || entry.TrackId != item.TrackId;
+            observationChanged |= entry.TrackObservationId != item.ObservationId;
         }
-        if (!changed) return;
+        if (!playlistChanged && !observationChanged) return false;
 
-        db.PlaylistEntries.RemoveRange(available);
-        // PostgreSQL checks the unique (PlaylistId, Position) index for each row update.
-        // Move survivors above both the old and final ranges before assigning final positions.
-        if (positionsChanged)
+        // The shared graph is read-only. Track only playlist rows for the
+        // change, never attach the provider metadata brought in with them.
+        if (entries.Count > 0 && db.Entry(entries[0]).State == EntityState.Detached)
         {
-            var temporaryPosition = checked(Math.Max(entries.Count == 0 ? -1 : entries.Max(entry => entry.Position), normalized.Count - 1) + 1);
-            foreach (var entry in retained)
-                if (entry is not null) entry.Position = checked(temporaryPosition++);
+            var tracked = db.PlaylistEntries.Local.Where(row => row.PlaylistId == playlist.Id).ToDictionary(row => row.Id);
+            for (var index = 0; index < retained.Length; index++)
+                if (retained[index] is { } entry) retained[index] = Track(entry);
+            available = available.Select(Track).ToArray();
+
+            PlaylistEntry Track(PlaylistEntry entry)
+            {
+                if (tracked.TryGetValue(entry.Id, out var current))
+                {
+                    if (current.Position != entry.Position || current.TrackId != entry.TrackId
+                        || current.TrackObservationId != entry.TrackObservationId)
+                        throw PlaylistWritePreflight.RemoteChanged();
+                    return current;
+                }
+                db.Entry(entry).State = EntityState.Unchanged;
+                return entry;
+            }
+        }
+        db.PlaylistEntries.RemoveRange(available);
+        if (positionsChanged && db.Database.IsNpgsql())
+        {
+            if (available.Length > 0) await db.SaveChangesAsync(ct);
+            await MoveEntriesAsync(playlist, retained, ct);
+        }
+        else if (positionsChanged)
+        {
+            // SQLite enforces uniqueness per row. Park just the changing rows.
+            var temporaryPosition = checked(Math.Max(entries.Max(entry => entry.Position), normalized.Count - 1) + 1);
+            for (var i = 0; i < retained.Length; i++)
+                if (retained[i] is { } entry && entry.Position != i) entry.Position = checked(temporaryPosition++);
             await db.SaveChangesAsync(ct);
         }
         else if (available.Length > 0)
@@ -342,20 +381,101 @@ public sealed partial class PlaylistSyncCoordinator
         playlist.SyncRevision++;
         playlist.UpdatedAt = clock.GetUtcNow();
         await db.SaveChangesAsync(ct);
+        return playlistChanged;
     }
 
-    private void RecordFailure(ServicePlaylistMapping link, Exception exception)
+    private async Task MoveEntriesAsync(Playlist playlist, PlaylistEntry?[] retained, CancellationToken ct)
     {
+        var positions = Enumerable.Range(0, retained.Length)
+            .Where(i => retained[i] is { } entry && entry.Position != i).ToArray();
+        var ids = positions.Select(i => retained[i]!.Id).ToArray();
+        // The deferrable unique constraint checks the complete statement's result.
+        var moved = await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "PlaylistEntries" AS entry SET "Position" = moved.position
+              FROM unnest({ids}::uuid[], {positions}::int[]) AS moved(id, position)
+             WHERE entry."Id" = moved.id AND entry."PlaylistId" = {playlist.Id}
+               AND entry."OwnerUserId" = {playlist.UserId}
+            """, ct);
+        if (moved != positions.Length) throw PlaylistWritePreflight.RemoteChanged();
+        foreach (var position in positions)
+        {
+            var entry = retained[position]!;
+            var property = db.Entry(entry).Property(item => item.Position);
+            entry.Position = position;
+            property.OriginalValue = position;
+        }
+    }
+
+    private bool TryDeferYouTubeVisibility(ServicePlaylistMapping link, Exception exception)
+    {
+        if (exception is not PlatformApiException { Code: "youtube_playlist_unavailable", StatusCode: 404 }
+            || link is not { Service: "youtube", State: "active", LastSyncedAt: null, PendingWriteJson: null }
+            || PlaylistReceiptStore.Header(link) is not
+                { YouTubeVisibilityDeadline: { } deadline, Items.Count: 0, ProviderRevision: null, ReceiptIndex: null })
+            return false;
+
+        return ScheduleConfirmationRead(link, PlaylistSyncIssue.AwaitingPlaylist, deadline);
+    }
+
+    private bool ScheduleConfirmationRead(ServicePlaylistMapping link, string issue, DateTimeOffset deadline)
+    {
+        if (link.AttemptCount >= 4) return false;
+        var delay = link.AttemptCount switch { 0 => 1, 1 => 5, 2 => 15, _ => 30 };
+        var due = clock.GetUtcNow().AddSeconds(delay);
+        if (due > deadline) return false;
+
+        link.AttemptCount++;
+        link.LastSyncStatus = "pending";
+        link.LastSyncIssueCode = issue;
+        link.LastError = null;
+        link.NextAttemptAt = due;
+        logger.LogInformation("Waiting for {Platform} for mapping {MappingId}. Reason {Issue}, read attempt {AttemptCount}, retry at {NextAttemptAt}",
+            link.Service, link.Id, issue, link.AttemptCount, due);
+        return true;
+    }
+
+    private static DateTimeOffset? ConfirmationTime(ServicePlaylistMapping link, Exception exception)
+    {
+        if (link is not { State: "active", PendingWriteJson: not null }
+            || exception is not PlatformApiException { StatusCode: 503 } error
+            || PlaylistSyncBaseline.Parse(link.PendingWriteJson) is not { TrackWrite: { Completed: false } write } pending)
+            return null;
+        return link.Service switch
+        {
+            "youtube" when error.Code is "incomplete_playlist" or "youtube_changes_not_visible" => write.YouTubeAcceptedAt,
+            "spotify" when error.Code is "incomplete_playlist" or "spotify_changes_not_visible"
+                && SpotifyConfirmationRevision(link, pending) is not null => write.SpotifyAcceptedAt,
+            _ => null
+        };
+    }
+
+    private void RecordFailure(ServicePlaylistMapping link, Exception exception, string stage = "lifecycle")
+    {
+        if (stage == "read" && TryDeferYouTubeVisibility(link, exception)) return;
+        if (stage is "read" or "write" && ConfirmationTime(link, exception) is { } acceptedAt)
+        {
+            if (ScheduleConfirmationRead(link, PlaylistSyncIssue.VerifyingChanges, acceptedAt.AddMinutes(2))) return;
+            link.LastSyncStatus = "error";
+            link.LastSyncIssueCode = PlaylistSyncIssue.WriteUncertain;
+            link.LastError = PlaylistSyncIssue.UnverifiedChangeMessage;
+            link.NextAttemptAt = null;
+            logger.LogWarning("{Platform} changes could not be verified for mapping {MappingId}. Keeping the pending write",
+                link.Service, link.Id);
+            return;
+        }
+        link.LastSyncIssueCode = null;
+        var diagnosticReason = (exception as PlatformApiException)?.DiagnosticReason;
         if (exception is Spotify.SpotifyCatalogContinuationRequired continuation && continuation.MappingId == link.Id)
         {
             ScheduleSpotifyCatalogContinuation(link);
             return;
         }
-        if (exception is PlatformReconnectRequiredException)
+        if (exception is PlatformReconnectRequiredException reconnect)
         {
             link.LastSyncStatus = "reconnect_required";
             link.LastError = exception.Message;
             link.NextAttemptAt ??= clock.GetUtcNow();
+            LogFailure(reconnect.Code);
             return;
         }
         if (exception is PlatformApiException { StatusCode: 429 } rateLimit)
@@ -366,14 +486,23 @@ public sealed partial class PlaylistSyncCoordinator
                 ? retryAfter : link.Service == "spotify"
                     ? (IsSpotifyQuotaExceeded(rateLimit) ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30))
                     : TimeSpan.FromMinutes(1));
-            logger.LogWarning(exception, "Playlist link {MappingId} was deferred after a provider 429 response", link.Id);
+            LogFailure(rateLimit.Code);
             return;
         }
         var failure = MusicSyncFailureClassifier.Classify(exception);
         link.LastSyncStatus = "error";
         link.LastError = failure.Message;
         link.AttemptCount++;
-        var retryable = failure.Retryable || failure.Code is "remote_changed" or "sync_in_progress";
+        var verifyMutation = stage == "write" && PlaylistSyncBaseline.Parse(link.PendingWriteJson)?.TrackWrite
+            is { Append: not null } or { Edit: not null };
+        var issue = verifyMutation ? PlaylistSyncIssue.WriteUncertain : PlaylistSyncIssue.Classify(failure.Code, diagnosticReason);
+        // A catalog disagreement or duplicate will survive a short backoff.
+        // Leave daily and manual reads enabled. Preserve interrupted write recovery.
+        var persistentReadConflict = stage == "read" && link.PendingWriteJson is null
+            && issue is PlaylistSyncIssue.RecordingConflict or PlaylistSyncIssue.DuplicateMatch;
+        var retryable = failure.Retryable || failure.Code == "sync_in_progress"
+            || verifyMutation && exception is PlatformApiException { StatusCode: 401 or 409 }
+            || failure.Code == "remote_changed" && !persistentReadConflict;
         var delay = TimeSpan.FromMinutes(Math.Min(60, Math.Pow(2, link.AttemptCount)));
         if (exception is PlatformApiException { RetryAfter: { } providerDelay } && providerDelay > delay) delay = providerDelay;
         link.NextAttemptAt = retryable && link.AttemptCount < 5
@@ -383,10 +512,21 @@ public sealed partial class PlaylistSyncCoordinator
         {
             link.ArtworkUrl = null;
             link.State = "missing";
-            link.LastError = "The linked playlist is missing or inaccessible. Check the platform before removing this link.";
+            link.LastError = PlaylistSyncIssue.MissingPlaylistMessage;
             link.NextAttemptAt = null;
         }
-        logger.LogWarning(exception, "Playlist link {MappingId} could not sync", link.Id);
+        if (link.State == "active")
+        {
+            link.LastSyncIssueCode = issue;
+            link.LastError = verifyMutation ? PlaylistSyncIssue.UnverifiedChangeMessage
+                : PlaylistSyncIssue.FailureMessage(link.LastSyncIssueCode, failure.Code, failure.Message);
+        }
+        LogFailure(failure.Code, exception is PlatformApiException or HttpRequestException or OperationCanceledException
+            ? null : exception);
+
+        void LogFailure(string reason, Exception? unexpectedException = null) => logger.LogWarning(unexpectedException,
+            "Playlist sync failed at {Stage} on {Platform} for mapping {MappingId}. Reason {Reason}, attempt {AttemptCount}, retry at {NextAttemptAt}",
+            stage, link.Service, link.Id, diagnosticReason ?? reason, link.AttemptCount, link.NextAttemptAt);
     }
 
     private static bool IsSpotifyQuotaExceeded(PlatformApiException exception)
@@ -397,6 +537,7 @@ public sealed partial class PlaylistSyncCoordinator
     {
         link.LastSyncStatus = "pending";
         link.LastError = null;
+        link.LastSyncIssueCode = null;
         link.NextAttemptAt = clock.GetUtcNow() + Spotify.SpotifyPlaylistCatalogRefresh.ContinuationDelay;
         link.AttemptCount = 0;
     }

@@ -29,7 +29,6 @@ function PendingInitializationRetry({ playlistId, link, busy, onAction }: {
     if (succeeded) setPreview(null);
   };
   return <div className="mt-2 space-y-2 text-sm text-warning-content">
-    <p>First sync did not finish.</p>
     {preview ? <p>{preview.additions} provider-only tracks; {preview.removals} Cantaro-only tracks. The saved initial choices will be reused.</p> : null}
     {error ? <p role="alert" className="text-danger-content">{error}</p> : null}
     <RetryActions preview={preview} preparing={preparing} busy={busy} onConfirm={() => void confirm()} onPrepare={() => void prepare(() => playlistSyncApi.previewInitialization(playlistId, link.mappingId))} onCancel={() => setPreview(null)} />

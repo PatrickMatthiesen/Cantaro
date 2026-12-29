@@ -110,12 +110,25 @@ internal sealed record PlaylistReadAccount(PlatformAccountContext Context, strin
 
     public async Task ValidateAsync(ApplicationDbContext db, CancellationToken ct, bool lockUntilCommit = false)
     {
+        if (lockUntilCommit && db.Database.IsNpgsql())
+        {
+            var locked = await db.Database.SqlQuery<int>($"""
+                SELECT 1 AS "Value"
+                FROM "ConnectedServiceAccounts"
+                WHERE "Id" = {Context.ConnectedServiceAccountId} AND "UserId" = {Context.UserId}
+                    AND "Service" = {Service} AND "ConnectionState" = 'connected'
+                    AND "ExternalAccountId" = {ExternalAccountId} AND "TokenVersion" = {TokenVersion}
+                FOR UPDATE
+                """).ToListAsync(ct);
+            if (locked.Count != 1) throw Changed(Service);
+            return;
+        }
+
         var current = db.ConnectedServiceAccounts.Where(item => item.Id == Context.ConnectedServiceAccountId
             && item.UserId == Context.UserId && item.Service == Service && item.ConnectionState == "connected"
             && item.ExternalAccountId == ExternalAccountId && item.TokenVersion == TokenVersion);
-        // A conditional no-op update holds the account row through commit. A
-        // concurrent disconnect/replacement cannot pass the last check then race
-        // the metadata commit. Nonrelational stores have no transaction locks.
+        // SQLite uses a conditional write to hold the writer lock through commit,
+        // including when the caller supplied a deferred transaction.
         var valid = lockUntilCommit && db.Database.IsRelational()
             ? await current.ExecuteUpdateAsync(set => set.SetProperty(item => item.TokenVersion, item => item.TokenVersion), ct) == 1
             : await current.AsNoTracking().AnyAsync(ct);

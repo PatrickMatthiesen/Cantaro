@@ -12,7 +12,7 @@ public sealed class YouTubePlaylistSyncProvider(
     TrackMatchQueue matchQueue,
     TrackMatchingService matchingService,
     PlaylistCanonicalReconciliationService playlistReconciler,
-    IOptions<TrackMatchingOptions> matchingOptions) : IPlaylistSyncProvider
+    IOptions<TrackMatchingOptions> matchingOptions) : IPlaylistSyncProvider, IPlaylistSnapshotSource
 {
     public string PlatformId => "youtube";
 
@@ -24,18 +24,45 @@ public sealed class YouTubePlaylistSyncProvider(
     public async Task<PlaylistRemoteSnapshot> ReadAsync(
         PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
     {
-        var raw = await youtubeService.GetSyncReadSnapshotAsync(account, playlistId, cancellationToken);
+        var captured = await CaptureAsync(account, playlistId, cancellationToken);
+        return await captured.MaterializeAsync(null, cancellationToken);
+    }
+
+    Task<PlaylistCapturedRead> IPlaylistSnapshotSource.CaptureAsync(
+        PlatformAccountContext account, string playlistId, CancellationToken ct)
+        => CaptureAsync(account, playlistId, ct);
+
+    private async Task<PlaylistCapturedRead> CaptureAsync(
+        PlatformAccountContext account, string playlistId, CancellationToken cancellationToken)
+    {
+        var captured = await youtubeService.CaptureSyncReadSnapshotAsync(account, playlistId, cancellationToken);
+        var raw = captured.Snapshot;
         if (!raw.IsComplete)
             throw new PlatformApiException("incomplete_playlist", "The platform returned an incomplete playlist. Its missing items were not treated as removals.", 503);
-        account = account with { ExpectedExternalAccountId = raw.Account.ExternalAccountId };
+        await raw.Account.ValidateAsync(dbContext, cancellationToken);
+        var tracks = raw.Items.Select(item => new PlaylistRemoteTrack(item.ExternalId, null, null, item.Title,
+            item.Position, item.IsAvailable, RemoteItemId: item.PlaylistItemId)).ToArray();
+        var membership = new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.Revision, raw.IsComplete,
+            raw.UnavailableItemCount) { ArtworkUrl = raw.ArtworkUrl };
+        return new(raw.Account, membership,
+            (syncingMappingId, entries, ct) => MaterializeAsync(captured, membership, syncingMappingId, entries, ct));
+    }
+
+    private async Task<PlaylistRemoteSnapshot> MaterializeAsync(YouTubeService.SyncReadCapture captured,
+        PlaylistRemoteSnapshot membership, Guid? syncingMappingId, PlaylistReadEntries? entries,
+        CancellationToken cancellationToken)
+    {
+        var raw = await youtubeService.MaterializeSyncReadCatalogAsync(captured, cancellationToken);
+        var account = raw.Account.Context;
+        var playlistId = membership.Id;
+        var localEntries = entries is null ? null : await entries.GetAsync(cancellationToken);
         Func<Task>? validateProvenance = null;
         return await PlaylistReadIngestion.RunWithTrackMatchingAsync(dbContext, raw.Account, async readDb =>
         {
             var sourceSlots = new HashSet<int>();
             var bound = await PlaylistDestinationReadBindings.BindReadAsync(readDb, account, PlatformId, playlistId,
-                raw.Items.Select(item => new PlaylistRemoteTrack(item.ExternalId, null, null, item.Title,
-                    item.Position, item.IsAvailable, RemoteItemId: item.PlaylistItemId)).ToArray(), cancellationToken,
-                sourceSlots);
+                membership.Tracks, cancellationToken, sourceSlots, syncingMappingId: syncingMappingId, localEntries: localEntries,
+                receipt: entries?.Receipt);
             validateProvenance = await PlaylistExportAttemptStore.GuardReadAsync(readDb, raw.Account, playlistId, bound, cancellationToken);
             var unboundIds = bound.Where(item => item.ReadScope is null
                 && !item.ExternalId.StartsWith("!unavailable:", StringComparison.Ordinal))
@@ -44,6 +71,7 @@ public sealed class YouTubePlaylistSyncProvider(
             var independentlyReadIds = bound.Where(item => item.IsAvailable && item.ReadScope is null)
                 .Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
             var recoveryIds = raw.Items.Where(item => item.IsAvailable && item.ProviderCatalogItemId is not null
+                && bound[item.Position].ReadScope?.Held is null
                 && sourceSlots.Contains(item.Position) && !independentlyReadIds.Contains(item.ExternalId))
                 .Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
             var boundIds = bound.Where(item => item.ReadScope is not null
@@ -73,6 +101,7 @@ public sealed class YouTubePlaylistSyncProvider(
                 && item.MatchStatus == TrackMatchingStatuses.NotMusic)
                 .ToDictionary(item => item.ExternalId, item => item.Id, StringComparer.Ordinal);
             var publicIds = raw.Items.Where(item => item.IsAvailable
+                    && bound[item.Position].ReadScope?.Held is null
                     && (bound[item.Position].ReadScope is null || recoveryIds.Contains(item.ExternalId)))
                 .Select(item => item.ProviderCatalogItemId).OfType<Guid>().Distinct().ToArray();
             var publicItems = new Dictionary<Guid, ProviderCatalogItem>();
@@ -121,6 +150,11 @@ public sealed class YouTubePlaylistSyncProvider(
             foreach (var item in raw.Items)
             {
                 var binding = bound[item.Position];
+                if (binding.ReadScope?.Held is not null)
+                {
+                    tracks.Add(binding);
+                    continue;
+                }
                 if (!item.IsAvailable)
                 {
                     var existing = binding.ReadScope is null ? unavailableIdentities.GetValueOrDefault(item.ExternalId)
@@ -197,8 +231,7 @@ public sealed class YouTubePlaylistSyncProvider(
             var trackMatchesQueued = await queue.EnqueueManyAsync(enqueue, cancellationToken);
             trackMatchesQueued |= await queue.EnqueueNewlyUsableAsync(recovered, matchingOptions.Value.MaximumAutomaticAttempts,
                 cancellationToken);
-            return (new PlaylistRemoteSnapshot(raw.Id, raw.Name, tracks, raw.Revision, raw.IsComplete,
-                raw.UnavailableItemCount) { ArtworkUrl = raw.ArtworkUrl }, trackMatchesQueued);
+            return (membership with { Tracks = tracks }, trackMatchesQueued);
         }, cancellationToken, () => validateProvenance!());
     }
 

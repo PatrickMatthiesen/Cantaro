@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -45,6 +46,7 @@ public sealed class OutboundSyncJobsControllerTests
             CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
         });
         await fixture.Db.SaveChangesAsync();
+        var signal = fixture.Wakeup.Capture();
 
         var result = await fixture.Controller.CreateOutbound(
             new OutboundSyncRequest("youtube", source.Id), CancellationToken.None);
@@ -52,6 +54,7 @@ public sealed class OutboundSyncJobsControllerTests
         Assert.IsType<ConflictObjectResult>(result.Result);
         Assert.Equal(0, fixture.Writer.ValidateCount);
         Assert.Equal(0, fixture.Writer.WriteCount);
+        Assert.False(signal.IsCompleted);
     }
 
     [Fact]
@@ -139,23 +142,56 @@ public sealed class OutboundSyncJobsControllerTests
         Assert.Equal(0, fixture.Writer.WriteCount);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Enqueue_SignalsAfterSavingJob(bool outbound)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var source = fixture.AddPlaylist();
+        await fixture.Db.SaveChangesAsync();
+        var signal = fixture.Wakeup.Capture();
+        fixture.SaveObserver.OnSaved = () => Assert.False(signal.IsCompleted);
+
+        var result = outbound
+            ? await fixture.Controller.CreateOutbound(new OutboundSyncRequest("youtube", source.Id), default)
+            : await fixture.Controller.Create(new BatchSyncRequest { Service = "youtube" }, default);
+
+        Assert.IsType<AcceptedAtActionResult>(result.Result);
+        Assert.True(signal.IsCompletedSuccessfully);
+        Assert.Equal(MusicSyncJobStatuses.Queued, (await fixture.Db.MusicSyncJobs.AsNoTracking().SingleAsync()).Status);
+    }
+
+    private sealed class SaveObserver : SaveChangesInterceptor
+    {
+        public Action? OnSaved { get; set; }
+
+        public override ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result,
+            CancellationToken cancellationToken = default)
+        {
+            OnSaved?.Invoke();
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly ServiceProvider _services;
         private readonly UserManager<User> _userManager;
 
         private Fixture(ApplicationDbContext db, ServiceProvider services, UserManager<User> userManager,
-            FakePlatform platform, FakeWriter writer)
+            FakePlatform platform, FakeWriter writer, SaveObserver saveObserver)
         {
             Db = db;
             _services = services;
             _userManager = userManager;
             Writer = writer;
+            SaveObserver = saveObserver;
             var coordinator = new PlaylistSyncCoordinator(db, [], [writer], TimeProvider.System,
                 NullLogger<PlaylistSyncCoordinator>.Instance);
             Controller = new SyncJobsController(db, userManager, new PlatformRegistry([platform]),
                 new MusicSyncThrottleService(), services.GetRequiredService<IServiceScopeFactory>(),
-                new OutboundPlaylistSyncService(db, [writer], coordinator), new MusicSyncJobEvents())
+                new OutboundPlaylistSyncService(db, [writer], coordinator), new MusicSyncJobEvents(), Wakeup)
             {
                 ControllerContext = new ControllerContext
                 {
@@ -173,11 +209,15 @@ public sealed class OutboundSyncJobsControllerTests
         public ApplicationDbContext Db { get; }
         public SyncJobsController Controller { get; }
         public FakeWriter Writer { get; }
+        public SaveObserver SaveObserver { get; }
+        public MusicSyncJobWakeup Wakeup { get; } = new();
 
         public static async Task<Fixture> CreateAsync()
         {
+            var saveObserver = new SaveObserver();
             var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseInMemoryDatabase($"outbound-job-{Guid.NewGuid()}").Options;
+                .UseInMemoryDatabase($"outbound-job-{Guid.NewGuid()}")
+                .AddInterceptors(saveObserver).Options;
             var db = new ApplicationDbContext(options);
             await db.Database.EnsureCreatedAsync();
             var userManager = CreateUserManager(db);
@@ -191,7 +231,7 @@ public sealed class OutboundSyncJobsControllerTests
             db.ConnectedServiceAccounts.Add(account);
             await db.SaveChangesAsync();
             var services = new ServiceCollection().BuildServiceProvider();
-            return new Fixture(db, services, userManager, new FakePlatform(account), new FakeWriter());
+            return new Fixture(db, services, userManager, new FakePlatform(account), new FakeWriter(), saveObserver);
         }
 
         public Playlist AddPlaylist(int? userId = null)
@@ -271,7 +311,7 @@ public sealed class OutboundSyncJobsControllerTests
             string redirectUri) => throw new NotImplementedException();
         public Task DisconnectAsync(int userId) => throw new NotImplementedException();
         public Task<IReadOnlyList<PlatformPlaylistDto>> GetPlaylistsAsync(int userId)
-            => Task.FromResult<IReadOnlyList<PlatformPlaylistDto>>([]);
+            => Task.FromResult<IReadOnlyList<PlatformPlaylistDto>>([new() { Id = "remote", Title = "Remote songs" }]);
         public Task<IReadOnlyList<PlatformSongDto>> GetPlaylistSongsAsync(int userId, string playlistId)
             => throw new NotImplementedException();
         public Task<Guid> SyncPlaylistAsync(PlatformAccountContext context, string playlistId,

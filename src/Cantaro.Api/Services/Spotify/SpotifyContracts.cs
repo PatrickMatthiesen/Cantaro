@@ -128,7 +128,7 @@ internal sealed record SpotifySyncReadItem(int Position, SpotifyTrackSnapshot? T
 internal sealed record SpotifySyncReadSnapshot(
     string Id, string Name, string? SnapshotId, string? OwnerId,
     bool? IsPublic, bool IsCollaborative, IReadOnlyList<SpotifySyncReadItem> Items, bool IsComplete,
-    string? ArtworkUrl = null);
+    bool IsMembershipComplete, string? ArtworkUrl = null);
 
 internal sealed class SpotifyPlaylistWritePage
 {
@@ -137,6 +137,9 @@ internal sealed class SpotifyPlaylistWritePage
 
     [JsonPropertyName("next")]
     public string? Next { get; init; }
+
+    [JsonPropertyName("offset")]
+    public int? Offset { get; init; }
 
     [JsonPropertyName("total")]
     public int? Total { get; init; }

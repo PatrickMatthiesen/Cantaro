@@ -1,6 +1,33 @@
 export type PlaylistSyncService = 'youtube' | 'spotify';
 export type PlaylistSyncMode = 'bidirectional' | 'import_only' | 'from_cantaro';
 export type PlaylistInitialMode = 'combine' | 'platform' | 'cantaro';
+export type PlaylistRecordingDecision = 'keep' | 'undo';
+
+export interface PlaylistHeldSong {
+  position: number;
+  entryId: string;
+  reason: string;
+  title: string;
+  artist: string | null;
+  platformUrl: string | null;
+  localPosition: number | null;
+  otherTitle: string | null;
+  otherArtist: string | null;
+  otherPosition: number | null;
+  otherEntryId?: string | null;
+  previewToken?: string | null;
+  decision?: 'keep' | null;
+}
+
+export interface PlaylistOrderComparison {
+  previewToken: string;
+  differences: {
+    cantaroEntryId: string;
+    cantaroPosition: number;
+    platformEntryId: string;
+    platformPosition: number;
+  }[];
+}
 
 export interface PlaylistSyncLink {
   mappingId: string;
@@ -18,6 +45,11 @@ export interface PlaylistSyncLink {
   totalCount: number;
   resolvedCount: number;
   lastError: string | null;
+  issueCode?: string | null;
+  heldSongs?: PlaylistHeldSong[] | null;
+  orderComparison?: PlaylistOrderComparison | null;
+  sourceCount?: number | null;
+  sourceObservedAt?: string | null;
   reconnectRequired?: boolean;
   pendingName: string | null;
   canDeleteRemote: boolean;
@@ -119,20 +151,32 @@ function requestOptions(method: string, body: unknown): RequestInit {
   };
 }
 
-async function responseError(response: Response): Promise<Error> {
+function unavailable(method: string) {
+  return method === 'GET'
+    ? 'Couldn’t load playlist details. Check your connection and try again.'
+    : 'Cantaro couldn’t confirm the result. Refresh sync status before trying again.';
+}
+
+async function responseError(response: Response, method: string): Promise<Error> {
   const result = await response.json().catch(() => null);
-  const message = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
-    ? result.error
-    : `Playlist sync request failed (${response.status})`;
-  return new Error(message);
+  if (result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' && result.error.trim()) {
+    return new Error(result.error);
+  }
+  if (response.status === 401) return new Error('Sign in to Cantaro again to continue.');
+  return new Error(unavailable(method));
 }
 
 async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, { ...requestOptions(method, body), signal });
-  if (!response.ok) {
-    throw await responseError(response);
+  function failed(error: unknown): never {
+    if (signal?.aborted) throw error;
+    throw new Error(unavailable(method), { cause: error });
   }
-  return response.status === 204 ? undefined as T : response.json();
+  const response = await fetch(path, { ...requestOptions(method, body), signal }).catch(failed);
+  if (!response.ok) {
+    throw await responseError(response, method);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json().catch(failed);
 }
 
 function base(playlistId: string) {
@@ -164,7 +208,9 @@ export const playlistSyncApi = {
     request<PlaylistAttachPreview>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/initialization/preview`, 'POST'),
   confirmInitialization: (playlistId: string, mappingId: string, previewToken: string) =>
     request<PlaylistSyncDetails>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/initialization/confirm`, 'POST', { previewToken }),
-  run: (playlistId: string, service: PlaylistSyncService) =>
+  recheckLink: (playlistId: string, mappingId: string) =>
+    request<PlaylistSyncDetails>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/recheck`, 'POST'),
+  run: (playlistId: string, service: PlaylistSyncService | null) =>
     request<PlaylistSyncDetails>(`${base(playlistId)}/run`, 'POST', { service }),
   setEnabled: (playlistId: string, syncEnabled: boolean) =>
     request<PlaylistSyncDetails>(`${base(playlistId)}/enabled`, 'PUT', { syncEnabled }),
@@ -178,8 +224,10 @@ export const playlistSyncApi = {
     request<PlaylistNameProposalPreview>(`${base(playlistId)}/rename/proposals/${encodeURIComponent(mappingId)}/preview`, 'POST'),
   decideNameProposal: (playlistId: string, mappingId: string, accept: boolean, previewToken: string) =>
     request<PlaylistSyncDetails>(`${base(playlistId)}/rename/proposals/${encodeURIComponent(mappingId)}/decision`, 'POST', { accept, previewToken }),
-  resolveOrder: (playlistId: string, mappingId: string, use: 'cantaro' | 'platform') =>
-    request<PlaylistSyncDetails>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/order`, 'POST', { use }),
+  resolveOrder: (playlistId: string, mappingId: string, use: 'cantaro' | 'platform', previewToken: string) =>
+    request<PlaylistSyncDetails>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/order`, 'POST', { use, previewToken }),
+  decideRecording: (playlistId: string, mappingId: string, entryId: string, previewToken: string, decision: PlaylistRecordingDecision) =>
+    request<PlaylistSyncDetails>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}/recording`, 'POST', { entryId, previewToken, decision }),
   unlink: (playlistId: string, mappingId: string, deleteRemote: boolean, deleteCanonicalIfLast: boolean) =>
     request<void>(`${base(playlistId)}/links/${encodeURIComponent(mappingId)}`, 'DELETE', { deleteRemote, deleteCanonicalIfLast }),
   previewDisconnect: (service: PlaylistSyncService, signal?: AbortSignal) =>

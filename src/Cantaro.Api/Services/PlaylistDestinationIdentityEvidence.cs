@@ -28,21 +28,22 @@ internal static class PlaylistDestinationIdentityEvidence
     // entry even when several entries share the same canonical track.
     public static Task<Dictionary<Guid, string>> FindManyAsync(ApplicationDbContext db,
         PlatformAccountContext account, string service, IReadOnlyList<PlaylistEntry> entries,
-        ServicePlaylistMapping link, CancellationToken ct)
-        => FindCoreAsync(db, account, service, entries, [link], ct);
+        ServicePlaylistMapping link, CancellationToken ct, IReadOnlyDictionary<Guid, PlaylistMatchingResult>? progress = null)
+        => FindCoreAsync(db, account, service, entries, [link], ct, progress);
 
     private static async Task<Dictionary<Guid, string>> FindCoreAsync(ApplicationDbContext db,
         PlatformAccountContext account, string service, IReadOnlyList<PlaylistEntry> entries,
-        IReadOnlyList<ServicePlaylistMapping> links, CancellationToken ct)
+        IReadOnlyList<ServicePlaylistMapping> links, CancellationToken ct,
+        IReadOnlyDictionary<Guid, PlaylistMatchingResult>? progress = null)
     {
         var savedByEntry = new Dictionary<Guid, List<PlaylistMatchingResult>>();
         foreach (var link in links)
         {
             if (!IsCurrentAccount(link, account, service)) continue;
-            var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
+            var linkProgress = progress ?? PlaylistMatchingProgress.Read(link.MatchingProgressJson);
             foreach (var entry in entries)
             {
-                if (link.PlaylistId != entry.PlaylistId || !progress.TryGetValue(entry.Id, out var saved)
+                if (link.PlaylistId != entry.PlaylistId || !linkProgress.TryGetValue(entry.Id, out var saved)
                     || string.IsNullOrWhiteSpace(saved.ExternalId)
                     || !PlaylistMatchingProgress.CanReuse(saved, entry, link)) continue;
                 if (!savedByEntry.TryGetValue(entry.Id, out var savedResults))

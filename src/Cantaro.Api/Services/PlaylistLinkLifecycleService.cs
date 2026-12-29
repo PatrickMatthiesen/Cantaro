@@ -5,6 +5,7 @@ using Cantaro.Api.Data;
 using Cantaro.Api.Models;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Cantaro.Api.Services;
 
@@ -13,7 +14,9 @@ public sealed record PlaylistLinkStatus(
     string SyncMode, string State, string? LastSyncStatus, DateTimeOffset? LastSyncedAt,
     DateTimeOffset? NextAttemptAt, int UnresolvedCount, int ResolvedCount, int TotalCount,
     string? LastError, string? PendingName, bool CanDeleteRemote, bool ReconnectRequired = false,
-    int MatchingProcessedCount = 0, int MatchingTotalCount = 0);
+    int MatchingProcessedCount = 0, int MatchingTotalCount = 0, string? IssueCode = null,
+    IReadOnlyList<PlaylistHeldSong>? HeldSongs = null, int? SourceCount = null, DateTimeOffset? SourceObservedAt = null,
+    PlaylistOrderComparison? OrderComparison = null);
 
 public sealed record PlaylistSyncStatus(
     Guid PlaylistId, string Name, bool SyncEnabled, bool AllowDuplicateTracks,
@@ -47,13 +50,13 @@ public sealed record PlaylistDisconnectLinkPreview(
 
 public sealed record PlaylistDisconnectChoice(Guid MappingId, bool DeleteRemote, bool DeleteCanonicalIfLast);
 
-public sealed class PlaylistLinkLifecycleService(
+public sealed partial class PlaylistLinkLifecycleService(
     ApplicationDbContext db,
     IPlatformRegistry platforms,
     IEnumerable<IPlaylistSyncProvider> providers,
     PlaylistSyncCoordinator coordinator,
     IDataProtectionProvider dataProtectionProvider,
-    IConfiguration? configuration = null)
+    IConfiguration? configuration = null, IMemoryCache? cache = null)
 {
     private readonly IDataProtector _protector = dataProtectionProvider.CreateProtector("Cantaro.PlaylistSync.Preview.v1");
     private readonly IReadOnlyDictionary<string, IPlaylistSyncProvider> _providers =
@@ -68,28 +71,53 @@ public sealed class PlaylistLinkLifecycleService(
             .Where(link => link.UserId == userId && link.PlaylistId == playlistId && link.State != "unlinked")
             .OrderBy(link => link.Service).ThenBy(link => link.ServicePlaylistId)
             .ToListAsync(ct);
-        var links = mappings.Select(link => new PlaylistLinkStatus(
+        var sourceStatuses = await PlaylistHeldSongs.LoadAsync(db, userId, playlistId, mappings, ct, cache: cache);
+        var now = DateTimeOffset.UtcNow;
+        var automatic = playlist.SyncEnabled && configuration?.GetValue("MusicPlaylistSync:AutomaticEnabled", true) != false;
+        var running = playlist.SyncLeaseId is not null && playlist.SyncLeaseExpiresAt > now;
+        var links = mappings.Select(link =>
+        {
+            var (status, issueCode, lastError, nextAttempt) = PlaylistSyncIssue.Present(link, running, automatic, now);
+            var source = sourceStatuses.GetValueOrDefault(link.Id);
+            if (source?.HeldSongs is { Count: > 0 } songs)
+            {
+                // Keep and Undo take effect immediately, including when a
+                // previous successful run had no outstanding comparisons.
+                var review = songs.FirstOrDefault(song => song.Decision != "keep");
+                if (issueCode is PlaylistSyncIssue.RecordingConflict or PlaylistSyncIssue.DuplicateMatch)
+                {
+                    if (review is null)
+                    {
+                        lastError = null;
+                        issueCode = null;
+                        if (status == "error") status = "partial";
+                        else if (status == "partial" && link.UnresolvedCount == 0 && link.PendingWriteJson is null
+                            && PlaylistReceiptStore.Header(link) is { DeferredRemovals: null, PreserveRepeatedItems: not true })
+                            status = "success";
+                    }
+                    else issueCode = review.Reason;
+                }
+                else if (review is not null && issueCode is null && status is "success" or "partial")
+                {
+                    status = "partial";
+                    issueCode = review.Reason;
+                }
+            }
+            return new PlaylistLinkStatus(
                 link.Id, link.Service, link.ServicePlaylistId, link.ExternalAccountId,
-                link.SyncMode, link.State,
-                link is { State: "paused", InitialMode: not null, LastSyncStatus: "error" }
-                    ? "initialization_pending"
-                    : link.LastSyncStatus == "running" && (playlist.SyncLeaseId is null
-                    || playlist.SyncLeaseExpiresAt is null
-                    || playlist.SyncLeaseExpiresAt <= DateTimeOffset.UtcNow)
-                    ? "pending"
-                    : link.BaselineJson == null && link.LastSyncStatus == "success"
-                        ? "awaiting_first_sync" : link.LastSyncStatus,
+                link.SyncMode, link.State, status,
                 link.BaselineJson == null ? null : link.LastSyncedAt,
-                link.NextAttemptAt, link.UnresolvedCount,
+                nextAttempt, link.UnresolvedCount,
                 link.BaselineJson != null && link.LastSyncedAt != null
                     ? Math.Max(0, count - link.UnresolvedCount) : 0,
                 count,
-                link.LastError, link.PendingName,
+                lastError, link.PendingName,
                 link.Service == "youtube" && link.ConnectedServiceAccount != null
                     && link.ConnectedServiceAccount.ConnectionState == "connected"
                     && link.ConnectedServiceAccount.ExternalAccountId == link.ExternalAccountId,
-                NeedsReconnect(link), link.MatchingProcessedCount, link.MatchingTotalCount))
-            .ToList();
+                NeedsReconnect(link), link.MatchingProcessedCount, link.MatchingTotalCount, issueCode,
+                source?.HeldSongs, source?.Count, source?.ObservedAt, source?.OrderComparison);
+        }).ToList();
         return new PlaylistSyncStatus(playlist.Id, playlist.Name, playlist.SyncEnabled,
             playlist.AllowDuplicateTracks, playlist.NextSyncAt, links);
     }
@@ -214,12 +242,12 @@ public sealed class PlaylistLinkLifecycleService(
             link.InitialMode = initialMode;
             link.SyncMode = syncMode;
             link.ConnectedServiceAccountId = account.Id;
-            if (!retainReadProvenance) link.BaselineJson = null;
             link.BaselineName = null;
             link.PendingName = null;
             link.RejectedName = null;
             link.DesiredName = null;
             link.LastError = null;
+            link.LastSyncIssueCode = null;
             link.LastSyncStatus = "initializing";
             if (!retainReadProvenance)
             {
@@ -230,7 +258,7 @@ public sealed class PlaylistLinkLifecycleService(
             link.MatchingTotalCount = 0;
             link.NextAttemptAt = null;
             link.AttemptCount = 0;
-            await db.SaveChangesAsync(ct);
+            await SaveRetiredSourceAsync(link, ct, clearReceipt: !retainReadProvenance);
         }
         else if (existing is null)
         {
@@ -287,10 +315,22 @@ public sealed class PlaylistLinkLifecycleService(
 
     public async Task<PlaylistSyncStatus> RunAsync(int userId, Guid playlistId, string? service, CancellationToken ct)
     {
-        if (configuration?.GetValue("MusicPlaylistSync:Enabled", true) == false)
-            throw new PlatformApiException("playlist_sync_disabled", "Playlist sync is disabled on this server.", 409);
+        RequireSyncEnabled();
         await coordinator.RequestLinkSyncAsync(userId, playlistId, service, ct);
         return await GetStatusAsync(userId, playlistId, ct);
+    }
+
+    public async Task<PlaylistSyncStatus> RecheckAsync(int userId, Guid playlistId, Guid mappingId, CancellationToken ct)
+    {
+        RequireSyncEnabled();
+        await coordinator.RecheckMissingLinkAsync(userId, playlistId, mappingId, ct);
+        return await GetStatusAsync(userId, playlistId, ct);
+    }
+
+    private void RequireSyncEnabled()
+    {
+        if (configuration?.GetValue("MusicPlaylistSync:Enabled", true) == false)
+            throw new PlatformApiException("playlist_sync_disabled", "Playlist sync is disabled on this server.", 409);
     }
 
     public async Task<PlaylistCreatePreview> PreviewCreateAsync(
@@ -406,9 +446,12 @@ public sealed class PlaylistLinkLifecycleService(
         => name.Trim().Normalize(NormalizationForm.FormKC).ToUpperInvariant();
 
     public async Task<PlaylistSyncStatus> ResolveOrderAsync(
-        int userId, Guid playlistId, Guid mappingId, string use, CancellationToken ct)
+        int userId, Guid playlistId, Guid mappingId, string use, CancellationToken ct, string? previewToken)
     {
-        await coordinator.ResolveOrderAsync(userId, playlistId, mappingId, use, ct);
+        if (string.IsNullOrWhiteSpace(previewToken))
+            throw new PlatformApiException("order_preview_required",
+                "Sync this playlist to check its current order before choosing.", 409);
+        await coordinator.ResolveOrderAsync(userId, playlistId, mappingId, use, ct, previewToken);
         return await GetStatusAsync(userId, playlistId, ct);
     }
 
@@ -540,6 +583,7 @@ public sealed class PlaylistLinkLifecycleService(
 
     private static void QueueRename(ServicePlaylistMapping link, DateTimeOffset now)
     {
+        link.AutomaticAttempt = false;
         if (link.NextAttemptAt is null || link.NextAttemptAt < now)
             link.NextAttemptAt = now;
     }
@@ -577,12 +621,20 @@ public sealed class PlaylistLinkLifecycleService(
         link.State = "unlinked";
         link.NextAttemptAt = null;
         link.InitialMode = null;
-        await db.SaveChangesAsync(ct);
+        await SaveRetiredSourceAsync(link, ct);
         if (deleteCanonicalIfLast)
         {
             await DeleteCanonicalIfLastAsync(playlist, ct);
         }
     }
+
+    private Task SaveRetiredSourceAsync(ServicePlaylistMapping link, CancellationToken ct, bool clearReceipt = false)
+        => PlaylistSourceRetirement.SaveAsync(db,
+            db.ServicePlaylistMappings.Where(item => item.Id == link.Id), ct, async () =>
+            {
+                if (clearReceipt) await PlaylistReceiptStore.ClearAsync(db, link, ct);
+                return await db.SaveChangesAsync(ct);
+            });
 
     public async Task<PlaylistDisconnectPreview> PreviewDisconnectAsync(
         int userId, string service, CancellationToken ct)
@@ -670,7 +722,7 @@ public sealed class PlaylistLinkLifecycleService(
             link.ArtworkUrl = null;
             link.State = "unlinked";
             link.NextAttemptAt = null;
-            await db.SaveChangesAsync(ct);
+            await SaveRetiredSourceAsync(link, ct);
         }
 
         await platforms.GetRequired(service).DisconnectAsync(userId, ct);
@@ -787,9 +839,22 @@ public sealed class PlaylistLinkLifecycleService(
         var account = await RequireAccountAsync(playlist.UserId, mapping.Service, ct);
         if (account.Id != mapping.ConnectedServiceAccountId || account.ExternalAccountId != mapping.ExternalAccountId)
             throw new PlatformApiException("account_changed", "Reconnect the original linked account before reviewing its rename.", 409);
-        var remote = await Provider(mapping.Service).ReadAsync(new(playlist.UserId, account.Id, account.ExternalAccountId),
-            mapping.ServicePlaylistId, ct);
-        if (!remote.IsComplete || remote.Name != mapping.PendingName) throw StalePreview();
+        // A provider rename is independent of which recordings its songs
+        // represent. Check the account and name without running the matcher.
+        var context = new PlatformAccountContext(playlist.UserId, account.Id, account.ExternalAccountId);
+        var provider = Provider(mapping.Service);
+        PlaylistRemoteSnapshot remote;
+        if (provider is IPlaylistSnapshotSource source)
+        {
+            var captured = await source.CaptureAsync(context, mapping.ServicePlaylistId, ct);
+            if (captured.Account.Context != context || captured.Account.Service != mapping.Service
+                || captured.Account.ExternalAccountId != mapping.ExternalAccountId) throw StalePreview();
+            await captured.Account.ValidateAsync(db, ct);
+            remote = captured.Membership;
+        }
+        else remote = await provider.ReadAsync(context, mapping.ServicePlaylistId, ct);
+        if (!remote.IsComplete || remote.Id != mapping.ServicePlaylistId || remote.Name != mapping.PendingName)
+            throw StalePreview();
         var fingerprint = Fingerprint(JsonSerializer.Serialize(new
         {
             playlist.Name, playlist.SyncRevision, mapping.Id, mapping.PendingName,

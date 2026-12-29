@@ -46,8 +46,11 @@ public sealed class PlaylistUnmatchedReviewService(
     public async Task<IReadOnlyList<PlaylistUnmatchedEntry>> ListAsync(
         int userId, Guid playlistId, Guid mappingId, CancellationToken ct)
     {
-        var link = await RequireLinkAsync(userId, playlistId, mappingId, ct);
+        var (links, protectedSongs) = await PlaylistRecordingProtection.LoadAsync(db, userId, playlistId, ct);
+        var link = links.SingleOrDefault(item => item.Id == mappingId)
+            ?? throw new PlatformApiException("playlist_link_not_found", "Playlist link not found or disconnected.", 404);
         var entries = await LoadEntriesAsync(playlistId, ct);
+        entries.RemoveAll(entry => protectedSongs.Includes(entry.Id, entry.TrackId));
         var identities = await PlaylistDestinationIdentityEvidence.FindManyAsync(db,
             new PlatformAccountContext(link.UserId, link.ConnectedServiceAccountId, link.ExternalAccountId),
             link.Service, entries, link, ct);
@@ -352,7 +355,9 @@ public sealed class PlaylistUnmatchedReviewService(
             .Include(item => item.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem)
             .Include(item => item.Track).ThenInclude(item => item!.ProviderItems)
             .SingleOrDefaultAsync(item => item.PlaylistId == playlistId && item.Id == entryId, ct);
-        if (entry is null || requireUnmatched && await HasDestinationIdentityAsync(entry, link, ct)
+        if (entry is null || entry.OwnerUserId != link.UserId
+            || (await PlaylistRecordingProtection.LoadAsync(db, link.UserId, playlistId, ct)).Protection.Includes(entryId, entry.TrackId)
+            || requireUnmatched && await HasDestinationIdentityAsync(entry, link, ct)
             || (entry.TrackId is null && entry.TrackObservation is null))
             throw new PlatformApiException("unmatched_entry_not_found", "That playlist entry no longer needs a match.", 404);
         return entry;

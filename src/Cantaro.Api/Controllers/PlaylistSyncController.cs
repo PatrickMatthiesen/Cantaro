@@ -18,7 +18,8 @@ public sealed record ConfirmPlaylistRenameRequest(string Name, string PreviewTok
 public sealed record PlaylistRenameProposalDecisionRequest(bool Accept, string PreviewToken);
 public sealed record DeletePlaylistLinkRequest(bool DeleteRemote, bool DeleteCanonicalIfLast);
 public sealed record RetryPlaylistInitializationRequest(string PreviewToken);
-public sealed record ResolvePlaylistOrderRequest(string Use);
+public sealed record ResolvePlaylistOrderRequest(string Use, string? PreviewToken = null);
+public sealed record PlaylistRecordingDecisionRequest(Guid EntryId, string PreviewToken, string Decision);
 public sealed record SearchPlaylistMatchRequest(string? Query);
 public sealed record ConfirmPlaylistMatchRequest(string CandidateToken);
 
@@ -51,6 +52,10 @@ public sealed class PlaylistSyncController(
     public Task<ActionResult<PlaylistSyncStatus>> Run(
         Guid playlistId, [FromBody] RunPlaylistSyncRequest request, CancellationToken ct)
         => ExecuteAsync(() => lifecycle.RunAsync(UserId(), playlistId, request.Service, ct));
+
+    [HttpPost("links/{mappingId:guid}/recheck")]
+    public Task<ActionResult<PlaylistSyncStatus>> Recheck(Guid playlistId, Guid mappingId, CancellationToken ct)
+        => ExecuteAsync(() => lifecycle.RecheckAsync(UserId(), playlistId, mappingId, ct));
 
     [HttpGet("links/{mappingId:guid}/unmatched")]
     public Task<ActionResult<IReadOnlyList<PlaylistUnmatchedEntry>>> Unmatched(
@@ -92,7 +97,13 @@ public sealed class PlaylistSyncController(
     [HttpPost("links/{mappingId:guid}/order")]
     public Task<ActionResult<PlaylistSyncStatus>> ResolveOrder(
         Guid playlistId, Guid mappingId, [FromBody] ResolvePlaylistOrderRequest request, CancellationToken ct)
-        => ExecuteAsync(() => lifecycle.ResolveOrderAsync(UserId(), playlistId, mappingId, request.Use, ct));
+        => ExecuteAsync(() => lifecycle.ResolveOrderAsync(UserId(), playlistId, mappingId, request.Use, ct, request.PreviewToken));
+
+    [HttpPost("links/{mappingId:guid}/recording")]
+    public Task<ActionResult<PlaylistSyncStatus>> DecideRecording(
+        Guid playlistId, Guid mappingId, [FromBody] PlaylistRecordingDecisionRequest request, CancellationToken ct)
+        => ExecuteAsync(() => lifecycle.DecideRecordingAsync(UserId(), playlistId, mappingId, request.EntryId,
+            request.PreviewToken, request.Decision, ct));
 
     [HttpPost("links/create")]
     public Task<ActionResult<PlaylistSyncStatus>> CreateLink(

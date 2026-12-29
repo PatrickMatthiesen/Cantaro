@@ -7,6 +7,18 @@ public sealed record MusicSyncFailure(string Code, string Message, bool Retryabl
 
 public static class MusicSyncFailureClassifier
 {
+    private const string SyncFailedMessage =
+        "Cantaro couldn't finish syncing. Check your library and the platform playlist before trying again.";
+    internal const string ExportFailedMessage =
+        "Cantaro couldn't finish exporting. Check the destination playlist before trying again.";
+
+    internal static string? DisplayMessage(string? message) => message switch
+    {
+        "Playlist could not be synced. Check the server logs for details." => SyncFailedMessage,
+        "Playlist could not be exported. Check the server logs for details." => ExportFailedMessage,
+        _ => message
+    };
+
     public static MusicSyncFailure Classify(Exception exception)
     {
         if (exception is HttpRequestException or OperationCanceledException)
@@ -30,10 +42,7 @@ public static class MusicSyncFailureClassifier
                 databaseException.IsTransient);
         }
 
-        return new MusicSyncFailure(
-            "sync_failed",
-            "Playlist could not be synced. Check the server logs for details.",
-            Retryable: false);
+        return new MusicSyncFailure("sync_failed", SyncFailedMessage, Retryable: false);
     }
 
     private static DbException? FindDatabaseException(Exception exception)
@@ -58,9 +67,10 @@ public static class MusicSyncFailureClassifier
         if (string.IsNullOrWhiteSpace(result.ErrorCode))
         {
             result.ErrorCode = "sync_failed";
-            result.Error = "Playlist could not be synced. Check the server logs for details.";
+            result.Error = SyncFailedMessage;
             result.Retryable = false;
         }
+        else result.Error = DisplayMessage(result.Error);
 
         return result;
     }

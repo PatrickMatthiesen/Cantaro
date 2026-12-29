@@ -46,7 +46,8 @@ public sealed class PlaylistUnmatchedReviewDurableExportsTests : PlaylistUnmatch
             Assert.Empty(fixture.RemoteIds);
             await using var lifecycleDb = scope.NewContext();
             var link = await lifecycleDb.ServicePlaylistMappings.SingleAsync();
-            Assert.Empty(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items);
+            var baseline = await PlaylistReceiptStore.ReadAsync(lifecycleDb, link, default);
+            Assert.Empty(baseline!.Items);
             Assert.Empty(PlaylistMatchingProgress.Read(link.MatchingProgressJson));
             Assert.Null(link.PendingWriteJson);
             await fixture.Lifecycle(lifecycleDb).UnlinkAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, false, false, default);
@@ -290,7 +291,8 @@ public sealed class PlaylistUnmatchedReviewDurableExportsTests : PlaylistUnmatch
         {
             Assert.Equal(new[] { "chosen-id", "replacement-id" }, await setup.PlaylistExportAttempts.OrderBy(row => row.ExternalTrackId).Select(row => row.ExternalTrackId).ToArrayAsync());
             var link = await setup.ServicePlaylistMappings.SingleAsync();
-            Assert.Equal("replacement-id", Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items).ExternalId);
+            var baseline = await PlaylistReceiptStore.ReadAsync(setup, link, default);
+            Assert.Equal("replacement-id", Assert.Single(baseline!.Items).ExternalId);
             Assert.DoesNotContain(PlaylistMatchingProgress.Read(link.MatchingProgressJson).Values, proof => proof.ExternalId == "chosen-id");
             // Expire the current choice while retaining its local membership.
             CatalogFixture.SetTitle((await setup.Tracks.Include(track => track.ProviderItems).SingleAsync()), (CatalogFixture.Facts((await setup.Tracks.Include(track => track.ProviderItems).SingleAsync()))?.Title ?? "") + " edited", "musicbrainz");
@@ -411,7 +413,9 @@ public sealed class PlaylistUnmatchedReviewDurableExportsTests : PlaylistUnmatch
         Assert.False(mutated);
         await using (var deleteDb = scope.NewContext())
         {
-            Assert.NotNull(Assert.Single(PlaylistSyncBaseline.Parse((await deleteDb.ServicePlaylistMappings.SingleAsync()).BaselineJson)!.Items).DestinationBinding);
+            var link = await deleteDb.ServicePlaylistMappings.SingleAsync();
+            var baseline = await PlaylistReceiptStore.ReadAsync(deleteDb, link, default);
+            Assert.NotNull(Assert.Single(baseline!.Items).DestinationBinding);
             await fixture.Lifecycle(deleteDb).UnlinkAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, false, true, default);
         }
         await using var readDb = scope.NewContext();

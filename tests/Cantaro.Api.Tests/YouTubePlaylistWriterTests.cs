@@ -402,7 +402,8 @@ public sealed partial class YouTubePlaylistWriterTests
         public PlaylistRemoteSnapshot Snapshot(string playlistId = "owned")
             => new(playlistId, "Owned", _items.Select((item, index) => new PlaylistRemoteTrack(
                 item.VideoId ?? $"!unavailable:{item.Id}", null, null, item.VideoId ?? "Unavailable",
-                index, item.IsAvailable, RemoteItemId: item.Id)).ToArray(), "etag");
+                index, item.IsAvailable, RemoteItemId: item.Id)).ToArray(), "etag",
+                UnavailableItemCount: _items.Count(item => !item.IsAvailable));
 
         public async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
             PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken)

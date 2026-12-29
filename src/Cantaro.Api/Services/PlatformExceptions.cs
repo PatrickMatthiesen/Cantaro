@@ -15,6 +15,8 @@ public class PlatformApiException : Exception
         RetryAfter = retryAfter;
     }
 
+    // Stable diagnostic identifier for server logs. Never include account or track data.
+    internal string? DiagnosticReason { get; init; }
     public string Code { get; }
     public int StatusCode { get; }
     public TimeSpan? RetryAfter { get; }

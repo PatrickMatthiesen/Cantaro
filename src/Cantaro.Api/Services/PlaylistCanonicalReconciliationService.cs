@@ -68,11 +68,7 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             .ToListAsync(cancellationToken);
         // A scoped manual choice protects membership even when later input changes
         // make its destination proof ineligible for reuse. This does not grant export permission.
-        var protectedEntryIds = allPlaylistEntries.Where(entry => links.Any(link => link.PlaylistId == entry.PlaylistId
-            && PlaylistMatchingProgress.Read(link.MatchingProgressJson).TryGetValue(entry.Id, out var saved)
-            && saved.ManualConfirmation && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
-            && saved.Scope == PlaylistMatchingProgress.ScopeFor(link, entry)))
-            .Select(entry => entry.Id).ToHashSet();
+        var (protectedEntryIds, disputed) = await ProtectedEntriesAsync(ownerId, links, allPlaylistEntries, cancellationToken);
         entries = entries.Where(entry => !protectedEntryIds.Contains(entry.Id)).ToList();
 
         if (trackId == null)
@@ -90,16 +86,13 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             return;
         }
 
-        var entryIds = entries.Select(entry => entry.Id).ToArray();
+        var entryIds = entries.Select(entry => entry.Id).ToHashSet();
         var playlistIds = entries.Select(entry => entry.PlaylistId).Distinct().ToArray();
-        var existingCanonicalEntries = playlistIds.Length == 0
-            ? []
-            : await _dbContext.PlaylistEntries
-                .Where(entry =>
-                    playlistIds.Contains(entry.PlaylistId)
-                    && entry.TrackId == trackId
-                    && !entryIds.Contains(entry.Id) && !protectedEntryIds.Contains(entry.Id))
-                .ToListAsync(cancellationToken);
+        // A protected row still owns its place in the playlist. Assigning its
+        // recording to an earlier row would let normalization drop the owner.
+        var existingCanonicalEntries = allPlaylistEntries
+            .Where(entry => entry.TrackId == trackId && !entryIds.Contains(entry.Id) && !protectedEntryIds.Contains(entry.Id))
+            .ToLookup(entry => entry.PlaylistId);
 
         foreach (var playlistId in playlistIds)
         {
@@ -107,11 +100,13 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             var playlist = await _dbContext.Playlists.SingleAsync(item => item.Id == playlistId, cancellationToken);
             if (playlist.AllowDuplicateTracks)
             {
+                if (observationEntries.All(entry => entry.TrackId == trackId)) continue;
                 RecordIdentityChange(playlist);
                 foreach (var entry in observationEntries) entry.TrackId = trackId;
                 continue;
             }
-            var canonicalEntries = existingCanonicalEntries.Where(entry => entry.PlaylistId == playlistId);
+            var canonicalEntries = existingCanonicalEntries[playlistId];
+            if (disputed.Contains((playlistId, trackId.Value))) continue;
             var candidates = observationEntries
                 .Concat(canonicalEntries)
                 .OrderBy(entry => entry.Position)
@@ -122,6 +117,7 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             if (candidates.Count > 1 && links.Any(link => link.PlaylistId == playlistId
                 && ProtectsRecoveryRows(link, candidates)))
                 continue;
+            if (candidates.Count == 1 && candidates[0].TrackId == trackId) continue;
             RecordIdentityChange(playlist);
             var retainedEntry = candidates[0];
             retainedEntry.TrackId = trackId;
@@ -146,14 +142,11 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             .ToDictionaryAsync(item => item.Id, ct);
         var links = await _dbContext.ServicePlaylistMappings.AsNoTracking()
             .Where(item => item.UserId == ownerId && playlistIds.Contains(item.PlaylistId)).ToListAsync(ct);
-        var manualChoices = links.ToLookup(link => link.PlaylistId, link =>
-            (Link: link, Progress: PlaylistMatchingProgress.Read(link.MatchingProgressJson)));
+        var byPlaylist = links.ToLookup(link => link.PlaylistId);
         var entries = await _dbContext.PlaylistEntries
             .Where(entry => entry.OwnerUserId == ownerId && playlistIds.Contains(entry.PlaylistId)).ToListAsync(ct);
-        var eligible = entries.Where(entry => !manualChoices[entry.PlaylistId].Any(choice =>
-            choice.Progress.TryGetValue(entry.Id, out var saved)
-            && saved.ManualConfirmation && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
-            && saved.Scope == PlaylistMatchingProgress.ScopeFor(choice.Link, entry))).ToArray();
+        var (protectedEntryIds, disputed) = await ProtectedEntriesAsync(ownerId, links, entries, ct);
+        var eligible = entries.Where(entry => !protectedEntryIds.Contains(entry.Id)).ToArray();
         var byObservation = eligible.ToLookup(entry => entry.TrackObservationId);
         var byRecording = eligible.Where(entry => entry.TrackId is not null)
             .GroupBy(entry => (entry.PlaylistId, entry.TrackId!.Value))
@@ -165,16 +158,19 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             foreach (var group in byObservation[id].Where(entry => !removed.Contains(entry.Id)).GroupBy(entry => entry.PlaylistId))
             {
                 var playlist = playlists[group.Key];
+                if (!playlist.AllowDuplicateTracks && trackId is { } recording && disputed.Contains((playlist.Id, recording)))
+                    continue;
                 var candidates = group.ToHashSet();
                 if (trackId is not null && !playlist.AllowDuplicateTracks
                     && byRecording.TryGetValue((playlist.Id, trackId.Value), out var canonical))
                     candidates.UnionWith(canonical);
-                if (trackId is null && candidates.All(entry => entry.TrackId is null)) continue;
+                if ((trackId is null || playlist.AllowDuplicateTracks || candidates.Count == 1)
+                    && candidates.All(entry => entry.TrackId == trackId)) continue;
                 if (trackId is not null && !playlist.AllowDuplicateTracks && candidates.Count > 1)
                 {
                     // Roll back a conflicting read of this playlist. A read of
                     // another playlist must also leave the recovering rows intact.
-                    var recovering = manualChoices[group.Key].Select(choice => choice.Link)
+                    var recovering = byPlaylist[group.Key]
                         .Where(link => ProtectsRecoveryRows(link, candidates)).ToList();
                     if (recovering.Any(link => link.ConnectedServiceAccountId == account.ConnectedServiceAccountId
                         && link.ServicePlaylistId == youtubePlaylistId))
@@ -212,7 +208,7 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
     internal static bool ProtectsRecoveryRows(ServicePlaylistMapping link, IEnumerable<PlaylistEntry> candidates)
     {
         if (link is not { Service: "youtube", State: "active", SyncMode: "bidirectional" }) return false;
-        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson);
+        var baseline = PlaylistReceiptStore.Header(link);
         if (baseline is { YouTubeRecovery: not YouTubeRecoveryMode.None }
             || PlaylistSyncBaseline.Parse(link.PendingWriteJson) is { TrackWrite: null, ProviderRevision: null })
             return true;
@@ -220,9 +216,31 @@ public sealed class PlaylistCanonicalReconciliationService(ApplicationDbContext 
             entry.TrackId is null && entry.TrackObservationId is { } id && guarded.Contains(id));
     }
 
+    private async Task<(HashSet<Guid> Protected, HashSet<(Guid PlaylistId, Guid Recording)> Disputed)>
+        ProtectedEntriesAsync(int ownerId, IReadOnlyList<ServicePlaylistMapping> links, List<PlaylistEntry> entries,
+            CancellationToken ct)
+    {
+        var decisions = links.ToLookup(link => link.PlaylistId, link =>
+            (Link: link, Progress: PlaylistMatchingProgress.Read(link.MatchingProgressJson)));
+        var disputed = links.GroupBy(link => link.PlaylistId)
+            .ToDictionary(group => group.Key, group => PlaylistRecordingProtection.FromAcknowledgments(group));
+        await PlaylistRecordingProtection.AddClassifiedAsync(_dbContext, ownerId,
+            links.Where(link => link.State == "active").Select(link => link.Id).ToArray(), disputed, ct);
+        var held = entries.Where(entry =>
+            disputed.GetValueOrDefault(entry.PlaylistId)?.Includes(entry.Id, entry.TrackId) == true).ToArray();
+        var protectedIds = held.Select(entry => entry.Id).ToHashSet();
+        protectedIds.UnionWith(entries.Where(entry => decisions[entry.PlaylistId].Any(choice =>
+                    choice.Progress.TryGetValue(entry.Id, out var saved)
+                    && saved.ManualConfirmation && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
+                    && saved.Scope == PlaylistMatchingProgress.ScopeFor(choice.Link, entry)))
+            .Select(entry => entry.Id));
+        return (protectedIds, held.Where(entry => entry.TrackId.HasValue)
+            .Select(entry => (entry.PlaylistId, entry.TrackId!.Value)).ToHashSet());
+    }
+
     private static void RecordIdentityChange(Playlist playlist)
     {
         playlist.SyncRevision++;
-        if (playlist.SyncEnabled) playlist.NextSyncAt ??= DateTimeOffset.UtcNow.AddDays(1);
+        PlaylistSyncScheduler.ScheduleAfterChange(playlist, DateTimeOffset.UtcNow);
     }
 }

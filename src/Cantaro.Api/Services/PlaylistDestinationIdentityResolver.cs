@@ -268,7 +268,9 @@ internal static class PlaylistDestinationIdentityResolver
     {
         var assessment = TrackMatchDecisionEngine.Evaluate(evidence, candidates, options);
         var decision = assessment.Decision;
-        return new PlaylistDestinationMatchAssessment(assessment.Ranked, decision.AcceptedCandidate,
+        var ranked = decision.AcceptedCandidate is { Candidate.CandidateSource: "youtube" } selected
+            ? assessment.Ranked.OrderByDescending(item => item == selected).ToArray() : assessment.Ranked;
+        return new PlaylistDestinationMatchAssessment(ranked, decision.AcceptedCandidate,
             decision.AcceptedCandidate is not null ? "A matching recording was found."
                 : assessment.Ranked.Count == 0 ? "No results were found on this platform."
                 : DescribeCandidate(assessment.Ranked[0], options) ?? decision.ResolutionNotes);
@@ -276,6 +278,8 @@ internal static class PlaylistDestinationIdentityResolver
 
     internal static string? DescribeCandidate(TrackMatchScoredCandidate candidate, TrackMatchingOptions options)
     {
+        if (candidate.IsPromotional)
+            return candidate.AutoMatchEligibilityReason;
         if (candidate.ObservationMetadata.HasConflictingArtistEvidence || candidate.CandidateMetadata.HasConflictingArtistEvidence)
             return "The source has conflicting artist credits.";
         if (!candidate.HasCompatibleSemantics)

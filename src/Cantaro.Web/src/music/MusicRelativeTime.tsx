@@ -18,3 +18,8 @@ export function MusicRelativeTime({ value }: { value: string }) {
   const seconds = (date.getTime() - now) / 1000;
   return <time dateTime={value} title={date.toLocaleString()}>{relativeLabel(seconds)}</time>;
 }
+
+export function MusicDateTime({ timestamp }: { timestamp: number }) {
+  const date = new Date(timestamp);
+  return <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time>;
+}

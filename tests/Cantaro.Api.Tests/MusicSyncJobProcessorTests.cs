@@ -99,12 +99,14 @@ public sealed class MusicSyncJobProcessorTests
     }
 
     private static MusicSyncJobProcessor CreateProcessor(
-        ApplicationDbContext db, IPlatformService platform, MusicSyncThrottleService? throttle = null)
+        ApplicationDbContext db, IPlatformService platform, MusicSyncThrottleService? throttle = null,
+        MusicSyncJobWakeup? wakeup = null)
     {
         var coordinator = new PlaylistSyncCoordinator(db, [], [], TimeProvider.System,
             NullLogger<PlaylistSyncCoordinator>.Instance);
         return new(db, new PlatformRegistry([platform]), throttle ?? new MusicSyncThrottleService(),
-            NullLogger<MusicSyncJobProcessor>.Instance, new OutboundPlaylistSyncService(db, [], coordinator));
+            NullLogger<MusicSyncJobProcessor>.Instance, new OutboundPlaylistSyncService(db, [], coordinator),
+            wakeup: wakeup);
     }
 
     [PostgresTheory]
@@ -378,6 +380,36 @@ public sealed class MusicSyncJobProcessorTests
         Assert.Equal(3, completed.ProcessedSongCount);
         Assert.Null(completed.CurrentPlaylistName);
         Assert.Null(completed.CurrentSongName);
+    }
+
+    [Fact]
+    public async Task ProcessNextAsync_CancellationSignalsAfterRequeuing()
+    {
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new ApplicationDbContext(options);
+        var job = CreateQueuedJob(42, "test", DateTimeOffset.UtcNow);
+        job.ConnectedServiceAccountId = 99;
+        job.PlaylistsJson = JsonSerializer.Serialize(new[] { new MusicSyncJobPlaylist("one", "First", 1) });
+        db.MusicSyncJobs.Add(job);
+        await db.SaveChangesAsync();
+
+        var platform = new BlockingPlatformService(db);
+        var wakeup = new MusicSyncJobWakeup();
+        var signal = wakeup.Capture();
+        var processor = CreateProcessor(db, platform, wakeup: wakeup);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var processing = processor.ProcessNextAsync(cancellation.Token);
+        await platform.SyncStarted.Task.WaitAsync(cancellation.Token);
+        Assert.False(signal.IsCompleted);
+
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processing);
+
+        Assert.True(signal.IsCompletedSuccessfully);
+        var requeued = await db.MusicSyncJobs.AsNoTracking().SingleAsync();
+        Assert.Equal(MusicSyncJobStatuses.Queued, requeued.Status);
+        Assert.Null(requeued.CurrentPlaylistName);
     }
 
     [Fact]

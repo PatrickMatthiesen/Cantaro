@@ -28,9 +28,11 @@ internal static class TrackMatchIdentityFamilyResolver
             .Select(group =>
             {
                 var members = group.ToArray();
+                var youtubeCopies = members.Length > 1 && members.All(member => member.Candidate.CandidateSource == "youtube");
                 var representative = members
                     .OrderByDescending(candidate => candidate.HasConfirmedRecordingIdentity)
                     .ThenByDescending(candidate => GetProviderConsensus(candidate, providerConsensusByIsrc))
+                    .ThenByDescending(candidate => youtubeCopies && candidate.Upload?.HasArtistReleaseEvidence(candidate) == true)
                     .ThenBy(candidate => candidate.DurationDifferenceSeconds ?? int.MaxValue)
                     .ThenByDescending(candidate => candidate.Score)
                     .ThenByDescending(candidate => !string.IsNullOrWhiteSpace(candidate.Candidate.MbidRecording))
@@ -56,7 +58,8 @@ internal static class TrackMatchIdentityFamilyResolver
 
     private static string CreateFamilyId(TrackMatchScoredCandidate candidate)
     {
-        var title = TrackTextNormalizer.Normalize(candidate.CandidateMetadata.SearchTitle);
+        var title = TrackTextNormalizer.Normalize(candidate.Candidate.CandidateSource == "youtube"
+            ? YouTubeCandidatePresentation.FamilyTitle(candidate) : candidate.CandidateMetadata.SearchTitle);
         var credits = string.Join("+", TrackMatchClusterer.GetCandidateCredits(candidate));
         var versions = string.Join("+", candidate.CandidateMetadata.VersionMarkers.Order(StringComparer.Ordinal));
         var playback = string.Join("+", candidate.CandidateMetadata.PlaybackModifiers.Order(StringComparer.Ordinal));

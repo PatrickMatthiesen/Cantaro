@@ -116,7 +116,8 @@ public sealed class PlaylistUnmatchedReviewReadRecoveryTests : PlaylistUnmatched
         await new PlaylistSyncCoordinator(scope.Db, [provider], [writer], TimeProvider.System,
             NullLogger<PlaylistSyncCoordinator>.Instance).RunAsync(scope.UserId, scope.Playlist.Id, null, default);
         var link = await scope.Db.ServicePlaylistMappings.SingleAsync();
-        var bound = Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items);
+        var baseline = await PlaylistReceiptStore.ReadAsync(scope.Db, link, default);
+        var bound = Assert.Single(baseline!.Items);
         Assert.Equal(scope.Entry.TrackId, bound.TrackId);
         Assert.Equal(scope.Entry.Id, bound.DestinationBinding!.EntryId);
         provider.SearchResults = [];

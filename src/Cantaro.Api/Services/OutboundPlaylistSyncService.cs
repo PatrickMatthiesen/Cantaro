@@ -109,15 +109,25 @@ public sealed class OutboundPlaylistSyncService(
 
     internal static ServicePlaylistMapping RequireSyncSuccess(ServicePlaylistMapping? link)
     {
+        if (link is { State: "missing", InitialMode: null })
+            throw new PlatformApiException("playlist_sync_failed", PlaylistSyncIssue.MissingPlaylistMessage, 409);
         if (link is not { State: "active" })
             throw new PlatformApiException("playlist_sync_failed",
                 link?.LastError ?? "The linked playlist is unavailable. Review its connection before retrying.", 409);
         if (link.LastSyncStatus == "partial")
-            throw new PlatformApiException("unmatched_tracks",
-                $"{link.UnresolvedCount} tracks remain unmatched. Matched tracks were synced; resolve the remaining matches.", 422);
+        {
+            var review = PlaylistSyncIssue.PartialJobMessage(link.LastSyncIssueCode);
+            if (review is not null || link.UnresolvedCount <= 0)
+                throw new PlatformApiException("playlist_review_required",
+                    review ?? "Open the playlist in Cantaro to review the changes that didn't sync.", 409);
+            var count = link.UnresolvedCount == 1 ? "One song needs a match." : $"{link.UnresolvedCount} songs need a match.";
+            throw new PlatformApiException("unmatched_tracks", $"{count} Open the playlist in Cantaro to review matches.", 422);
+        }
         if (link.LastSyncStatus == "order_conflict")
             throw new PlatformApiException("order_conflict",
                 link.LastError ?? "Choose a playlist order before syncing this copy.", 409);
+        if (link.LastSyncStatus == "error")
+            throw new PlatformApiException("playlist_sync_failed", PlaylistSyncIssue.FailedJobMessage(link), 409);
         if (link.LastSyncStatus != "success")
             throw new PlatformApiException("playlist_sync_failed",
                 link.LastError ?? "The linked playlist did not finish syncing. Review its status before retrying.", 409);
@@ -166,6 +176,9 @@ public sealed class OutboundPlaylistSyncService(
         if (links.Count > 1)
             throw new PlatformApiException("playlist_link_conflict", "Review this playlist's platform links before syncing.", 409);
         var mapping = links.SingleOrDefault();
+        if (mapping is { State: "missing", InitialMode: null }
+            && mapping.ConnectedServiceAccountId == account.ConnectedServiceAccountId)
+            throw new PlatformApiException("playlist_link_unavailable", PlaylistSyncIssue.MissingPlaylistMessage, 409);
         if (mapping is { SyncMode: "import_only" } || (mapping is null && playlist.ImportedFromService == service))
             throw new PlatformApiException("import_only_source",
                 $"This playlist came from {service}. Refresh it from {service}; use a Cantaro playlist to sync changes out.", 409);

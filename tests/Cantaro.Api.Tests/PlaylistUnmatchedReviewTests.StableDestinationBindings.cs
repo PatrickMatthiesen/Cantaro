@@ -176,8 +176,9 @@ public sealed class PlaylistUnmatchedReviewStableDestinationBindingsTests : Play
         }
         await scope.Db.SaveChangesAsync();
         await RunDestinationSyncAsync(scope, provider, writer);
-        var baseline = PlaylistSyncBaseline.Parse((await scope.Db.ServicePlaylistMappings.SingleAsync()).BaselineJson)!;
-        Assert.DoesNotContain(baseline.Items, item => item.TrackId == scope.Entry.TrackId);
+        var savedLink = await scope.Db.ServicePlaylistMappings.SingleAsync();
+        var baseline = await PlaylistReceiptStore.ReadAsync(scope.Db, savedLink, default);
+        Assert.DoesNotContain(baseline!.Items, item => item.TrackId == scope.Entry.TrackId);
         Assert.DoesNotContain(await scope.Db.PlaylistEntries.AsNoTracking().ToArrayAsync(), item => item.TrackId == scope.Entry.TrackId);
         Assert.Single(writer.Writes);
     }
@@ -190,7 +191,7 @@ public sealed class PlaylistUnmatchedReviewStableDestinationBindingsTests : Play
         await using var scope = await Scope.CreateAsync("youtube", relational: true);
         var (provider, writer) = await ExportScopedDestinationAsync(scope, manual: true);
         var link = await scope.Db.ServicePlaylistMappings.SingleAsync();
-        var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+        var baseline = (await PlaylistReceiptStore.ReadAsync(scope.Db, link, default))!;
         link.BaselineJson = new PlaylistSyncBaseline(baseline.Items.Select(item => item with { DestinationBinding = null }).ToList()).Serialize();
         CatalogFixture.SetTitle((await scope.Db.Tracks.Include(track => track.ProviderItems).SingleAsync()), (CatalogFixture.Facts((await scope.Db.Tracks.Include(track => track.ProviderItems).SingleAsync()))?.Title ?? "") + " updated");
         if (removeLocal) scope.Db.PlaylistEntries.Remove(await scope.Db.PlaylistEntries.SingleAsync());
@@ -206,7 +207,9 @@ public sealed class PlaylistUnmatchedReviewStableDestinationBindingsTests : Play
         else
         {
             Assert.Equal(scope.Entry.Id, (await scope.Db.PlaylistEntries.SingleAsync()).Id);
-            Assert.NotNull(Assert.Single(PlaylistSyncBaseline.Parse((await scope.Db.ServicePlaylistMappings.SingleAsync()).BaselineJson)!.Items).DestinationBinding);
+            var savedLink = await scope.Db.ServicePlaylistMappings.SingleAsync();
+            var savedBaseline = await PlaylistReceiptStore.ReadAsync(scope.Db, savedLink, default);
+            Assert.NotNull(Assert.Single(savedBaseline!.Items).DestinationBinding);
         }
     }
 
@@ -262,8 +265,9 @@ public sealed class PlaylistUnmatchedReviewStableDestinationBindingsTests : Play
             Assert.Equal((second.Id, second.TrackId, second.TrackObservationId),
                 (survivor.Id, survivor.TrackId, survivor.TrackObservationId));
             Assert.Equal(["chosen-id"], provider.RemoteIds);
-            var baseline = PlaylistSyncBaseline.Parse((await scope.Db.ServicePlaylistMappings.SingleAsync()).BaselineJson)!;
-            Assert.Equal(second.Id, Assert.Single(baseline.Items).DestinationBinding!.EntryId);
+            var link = await scope.Db.ServicePlaylistMappings.SingleAsync();
+            var baseline = await PlaylistReceiptStore.ReadAsync(scope.Db, link, default);
+            Assert.Equal(second.Id, Assert.Single(baseline!.Items).DestinationBinding!.EntryId);
         }
         Assert.Equal(2, writer.Writes.Count);
     }

@@ -17,6 +17,8 @@ internal sealed class TrackMatchScoredCandidate
     public int? DurationDifferenceSeconds { get; init; }
     public bool HasEquivalentArtistCredits { get; init; }
     public bool HasCompatibleSemantics { get; init; }
+    public bool IsPromotional { get; init; }
+    internal YouTubeCandidatePresentation? Upload { get; init; }
     public bool IsAutoMatchEligible { get; init; }
     public bool HasConfirmedRecordingIdentity { get; init; }
     public required string AutoMatchEligibilityReason { get; init; }

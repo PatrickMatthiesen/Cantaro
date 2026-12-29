@@ -13,7 +13,8 @@ public sealed class MusicSyncJobProcessor(
     MusicSyncThrottleService throttleService,
     ILogger<MusicSyncJobProcessor> logger,
     OutboundPlaylistSyncService outboundSync,
-    MusicSyncJobEvents? events = null)
+    MusicSyncJobEvents? events = null,
+    MusicSyncJobWakeup? wakeup = null)
 {
     private readonly ApplicationDbContext _dbContext = dbContext;
     private readonly IPlatformRegistry _platformRegistry = platformRegistry;
@@ -207,7 +208,7 @@ public sealed class MusicSyncJobProcessor(
 
                     if (OutboundPlaylistSyncService.IsAwaitingSync(link))
                     {
-                        await PauseJobAsync(jobId, cancellationToken);
+                        await RequeueJobAsync(jobId, cancellationToken);
                         return true;
                     }
                     link = OutboundPlaylistSyncService.RequireSyncSuccess(link);
@@ -231,7 +232,7 @@ public sealed class MusicSyncJobProcessor(
                         ? delay : TimeSpan.FromMinutes(1);
                     playlists[index] = playlists[index] with { RetryAt = DateTimeOffset.UtcNow.Add(retryDelay) };
                     job.PlaylistsJson = JsonSerializer.Serialize(playlists);
-                    await PauseJobAsync(job, cancellationToken);
+                    await RequeueJobAsync(job, cancellationToken);
                     return true;
                 }
                 catch (Exception ex)
@@ -244,7 +245,7 @@ public sealed class MusicSyncJobProcessor(
                         PlaylistName = playlist.Name,
                         Success = false,
                         Error = playlist.CantaroPlaylistId.HasValue && failure.Code == "sync_failed"
-                            ? "Playlist could not be exported. Check the server logs for details."
+                            ? MusicSyncFailureClassifier.ExportFailedMessage
                             : failure.Message,
                         ErrorCode = failure.Code,
                         Retryable = failure.Retryable,
@@ -295,16 +296,13 @@ public sealed class MusicSyncJobProcessor(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             job = await ReloadJobAsync(jobId, CancellationToken.None);
-            job.Status = MusicSyncJobStatuses.Queued;
             job.CurrentPlaylistName = null;
-            job.CurrentSongName = null;
-            job.UpdatedAt = DateTimeOffset.UtcNow;
-            await SaveProgressAsync(job, CancellationToken.None);
+            await RequeueJobAsync(job, CancellationToken.None);
             throw;
         }
         catch (PlatformReconnectRequiredException)
         {
-            await PauseJobAsync(jobId, cancellationToken);
+            await RequeueJobAsync(jobId, cancellationToken);
         }
         catch (Exception ex)
         {
@@ -362,15 +360,16 @@ public sealed class MusicSyncJobProcessor(
     private static string IncompatibleMode(JobPlaylist playlist)
         => playlist.CantaroPlaylistId.HasValue ? "import_only" : "from_cantaro";
 
-    private async Task PauseJobAsync(Guid jobId, CancellationToken cancellationToken)
-        => await PauseJobAsync(await ReloadJobAsync(jobId, cancellationToken), cancellationToken);
+    private async Task RequeueJobAsync(Guid jobId, CancellationToken cancellationToken)
+        => await RequeueJobAsync(await ReloadJobAsync(jobId, cancellationToken), cancellationToken);
 
-    private async Task PauseJobAsync(MusicSyncJob job, CancellationToken cancellationToken)
+    private async Task RequeueJobAsync(MusicSyncJob job, CancellationToken cancellationToken)
     {
         job.Status = MusicSyncJobStatuses.Queued;
         job.CurrentSongName = null;
         job.UpdatedAt = DateTimeOffset.UtcNow;
         await SaveProgressAsync(job, cancellationToken);
+        wakeup?.Signal();
     }
 
     private async Task SaveProgressAsync(MusicSyncJob job, CancellationToken cancellationToken)

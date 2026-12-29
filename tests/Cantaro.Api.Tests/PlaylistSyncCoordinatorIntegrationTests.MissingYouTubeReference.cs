@@ -141,7 +141,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
             Assert.Equal("partial", link.LastSyncStatus);
             Assert.Equal(1, link.UnresolvedCount);
             Assert.Null(link.PendingWriteJson);
-            var baseline = PlaylistSyncBaseline.Parse(link.BaselineJson)!;
+            var baseline = (await PlaylistReceiptStore.ReadAsync(scenario.Db, link, default))!;
             Assert.False(baseline.OrderConflict);
             Assert.Equal(verifiedRemote, baseline.Items.Select(item => item.ExternalId));
             Assert.Equal(verifiedRemote, youtube.Items);
@@ -299,7 +299,8 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Null(link.PendingWriteJson);
         Assert.Equal("partial", link.LastSyncStatus);
         Assert.Equal(1, link.UnresolvedCount);
-        Assert.Equal(youtube.Items, PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items.Select(item => item.ExternalId));
+        var baseline = await PlaylistReceiptStore.ReadAsync(scenario.Db, link, default);
+        Assert.Equal(youtube.Items, baseline!.Items.Select(item => item.ExternalId));
         var source = await scenario.Db.TrackObservations.AsNoTracking().SingleAsync();
         Assert.Equal(TrackMatchingStatuses.Pending, source.MatchStatus);
         Assert.Null(source.TrackId);

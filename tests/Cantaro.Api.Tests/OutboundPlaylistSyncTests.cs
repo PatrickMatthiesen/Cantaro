@@ -13,6 +13,46 @@ public sealed class OutboundPlaylistSyncTests
 {
     private static readonly PlatformAccountContext Account = new(42, 99, "original-account");
 
+    [Theory]
+    [InlineData(null, 0, "review")]
+    [InlineData(PlaylistSyncIssue.UnavailableItems, 0, "unavailable on Spotify")]
+    [InlineData(PlaylistSyncIssue.VerificationPending, 2, "verify some Spotify songs")]
+    [InlineData(PlaylistSyncIssue.RecordingConflict, 0, "possible song matches")]
+    [InlineData(PlaylistSyncIssue.DuplicateMatch, 1, "possible song matches")]
+    [InlineData(PlaylistSyncIssue.LinkedRecordingConflict, 0, "possible song matches")]
+    [InlineData(PlaylistSyncIssue.RepeatedItems, 0, "Allow duplicate tracks")]
+    [InlineData(PlaylistSyncIssue.LinkedReadIncomplete, 0, "Sync all")]
+    [InlineData(PlaylistSyncIssue.LinkedWriteUncertain, 0, "Sync all")]
+    public void JobResult_ExplainsProtectedChangesWithoutInventingUnmatchedSongs(string? issue, int count, string action)
+    {
+        var link = new ServicePlaylistMapping
+        {
+            Service = "spotify", ServicePlaylistId = "linked", SyncMode = "bidirectional", LastSyncStatus = "partial",
+            LastSyncIssueCode = issue, UnresolvedCount = count
+        };
+        var error = Assert.Throws<PlatformApiException>(() => OutboundPlaylistSyncService.RequireSyncSuccess(link));
+        Assert.Equal("playlist_review_required", error.Code);
+        Assert.Contains(action, error.Message);
+        Assert.DoesNotContain("unmatched", error.Message);
+        Assert.False(MusicSyncFailureClassifier.Classify(error).Retryable);
+    }
+
+    [Theory]
+    [InlineData("missing", "The linked playlist is missing or inaccessible.", "Check and sync")]
+    [InlineData("active", "The playlist binding changed during its read. Cantaro will refresh before syncing.", "verify which songs")]
+    public void JobResult_UsesLinkGuidanceForLegacyFailures(string state, string legacy, string guidance)
+    {
+        var link = new ServicePlaylistMapping
+        {
+            Service = "youtube", ServicePlaylistId = "linked", SyncMode = "bidirectional",
+            State = state, LastSyncStatus = "error", LastError = legacy
+        };
+        var error = Assert.Throws<PlatformApiException>(() => OutboundPlaylistSyncService.RequireSyncSuccess(link));
+        Assert.Contains(guidance, error.Message);
+        Assert.DoesNotContain(legacy, error.Message);
+        Assert.Equal(legacy, link.LastError);
+    }
+
     [Fact]
     public async Task Sync_UsesCanonicalDestinationIdsInPlaylistOrderAndPersistsMapping()
     {
@@ -287,6 +327,8 @@ public sealed class OutboundPlaylistSyncTests
             service.SyncAsync(Account, "youtube", playlist.Id, "linked", default));
 
         Assert.Equal("unmatched_tracks", error.Code);
+        Assert.Contains("One song needs a match", error.Message);
+        Assert.True(MusicSyncFailureClassifier.Classify(error).Retryable);
         Assert.Equal(["matched"], Assert.Single(writer.Writes));
         var mapping = await db.ServicePlaylistMappings.SingleAsync();
         Assert.Equal("partial", mapping.LastSyncStatus);

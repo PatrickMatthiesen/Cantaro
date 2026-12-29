@@ -1595,6 +1595,9 @@ namespace Cantaro.Api.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<DateTimeOffset?>("ManualSyncRequestedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Metadata")
                         .HasColumnType("text");
 
@@ -1723,6 +1726,144 @@ namespace Cantaro.Api.Migrations
                     b.ToTable("PlaylistExportAttempts");
                 });
 
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistRecordingDecision", b =>
+                {
+                    b.Property<Guid>("MappingId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("EntryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("EvidenceFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<bool>("Keep")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.HasKey("MappingId", "EntryId");
+
+                    b.HasIndex("EntryId");
+
+                    b.ToTable("PlaylistRecordingDecisions");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistSourceOccurrence", b =>
+                {
+                    b.Property<Guid>("MappingId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Position")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("AcceptedEntryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AcceptedExternalId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid?>("AcceptedObservationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AcceptedObservationTrackId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AcceptedRemoteItemId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("AcceptedService")
+                        .HasColumnType("text");
+
+                    b.Property<Guid?>("AcceptedTrackId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("CandidateTrackId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("EntryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ExternalId")
+                        .HasColumnType("text");
+
+                    b.Property<bool>("HasReceipt")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsAvailable")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("IssueCode")
+                        .HasColumnType("text");
+
+                    b.Property<bool>("ReceiptOnly")
+                        .IsConcurrencyToken()
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("RemoteItemId")
+                        .HasColumnType("text");
+
+                    b.HasKey("MappingId", "Position");
+
+                    b.HasIndex("EntryId");
+
+                    b.ToTable("PlaylistSourceOccurrences");
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistSourceSnapshot", b =>
+                {
+                    b.Property<Guid>("MappingId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("CompletedAt")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("ConnectedServiceAccountId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ExternalAccountId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("Generation")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsClassified")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("OccurrenceCount")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("PlaylistId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ProviderRevision")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Service")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ServicePlaylistId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<long>("TokenVersion")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("MappingId");
+
+                    b.ToTable("PlaylistSourceSnapshots");
+                });
+
             modelBuilder.Entity("Cantaro.Api.Models.ProviderCatalogItem", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1833,6 +1974,9 @@ namespace Cantaro.Api.Migrations
                     b.Property<int>("AttemptCount")
                         .HasColumnType("integer");
 
+                    b.Property<bool>("AutomaticAttempt")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("BaselineJson")
                         .HasColumnType("text");
 
@@ -1856,6 +2000,9 @@ namespace Cantaro.Api.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("LastError")
+                        .HasColumnType("text");
+
+                    b.Property<string>("LastSyncIssueCode")
                         .HasColumnType("text");
 
                     b.Property<string>("LastSyncStatus")
@@ -3143,6 +3290,44 @@ namespace Cantaro.Api.Migrations
                     b.HasOne("Cantaro.Api.Models.User", null)
                         .WithMany()
                         .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistRecordingDecision", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.PlaylistEntry", null)
+                        .WithMany()
+                        .HasForeignKey("EntryId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Cantaro.Api.Models.PlaylistSourceSnapshot", null)
+                        .WithMany()
+                        .HasForeignKey("MappingId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistSourceOccurrence", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.PlaylistEntry", null)
+                        .WithMany()
+                        .HasForeignKey("EntryId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("Cantaro.Api.Models.ServicePlaylistMapping", null)
+                        .WithMany()
+                        .HasForeignKey("MappingId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Cantaro.Api.Models.PlaylistSourceSnapshot", b =>
+                {
+                    b.HasOne("Cantaro.Api.Models.ServicePlaylistMapping", null)
+                        .WithOne()
+                        .HasForeignKey("Cantaro.Api.Models.PlaylistSourceSnapshot", "MappingId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

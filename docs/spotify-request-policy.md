@@ -102,6 +102,12 @@ headers. A Web API cooldown does not prevent reconnecting an account.
   is pending because a replacement could change the unverified entries.
 - Unchanged playlists reuse their final freshness read. A write or rename still requires
   a separate verification read.
+- After Spotify acknowledges the final request, a read can still pair the old
+  playlist version with the updated items. Cantaro checks again after 1, 5, 15
+  and 30 seconds, stopping as soon as the change is verified. These checks use
+  the usual request gate and never resend the change. A complete read matching
+  the acknowledged final batch can finish confirmation without a second read
+  when no search, edit or rename remains.
 
 The settings bind from `Spotify:RequestGate`. The defaults are:
 
@@ -119,20 +125,25 @@ The settings bind from `Spotify:RequestGate`. The defaults are:
 
 Track and playlist responses contain
 [SimplifiedArtistObject credits](https://developer.spotify.com/documentation/web-api/reference/get-playlists-items),
-which omit artist images. Playlist matching uses the supplied credits directly.
-Search and playlist display can enrich those credits using
+which omit artist images. Playlist reads, imports and sync use the supplied
+credits directly. They preserve artist IDs, names, credit order and album art.
+Sync still checks the account, reads all pages and verifies the playlist revision.
+Artist image requests would delay these operations and the private observation
+store discards the images.
+
+Search results can enrich artist credits using
 [Get Artist](https://developer.spotify.com/documentation/web-api/reference/get-an-artist)
 (`GET /v1/artists/{id}`). Spotify's
 [February 2026 changes](https://developer.spotify.com/documentation/web-api/references/changes/february-2026)
 removed the several-artists endpoint for affected development-mode apps.
 
-- Required track queries, playlist pages and sync consistency reads finish before
-  optional lookups. Enrichment preserves credited names, order, roles and the
+- Required track queries finish before optional lookups.
+  Enrichment preserves credited names, order, roles and the
   original credit metadata. Full-artist data applies only when its ID matches.
-- Each read or matching operation looks up at most 50 distinct artist IDs. Each
-  lookup has a five-second timeout and uses the existing request gate. Duplicate
-  IDs reuse successes and misses within that operation, including across pages
-  and matching queries. No account-specific lookup failure is cached across operations.
+- An enrichment operation looks up at most 50 distinct artist IDs.
+  Each lookup has a five-second
+  timeout and uses the existing request gate. Duplicate IDs reuse successes and
+  misses within that operation, including across pages and matching queries.
 - Missing artists or images leave artwork absent. Access errors, malformed responses,
   transport problems and timeouts stop further optional requests in the operation.
   Caller cancellation still propagates. Album images never become artist artwork.
@@ -140,9 +151,8 @@ removed the several-artists endpoint for affected development-mode apps.
   the completed track reads. Cached matching results skip enrichment and token
   acquisition during an active cooldown. Subsequent required Spotify calls still
   obey that cooldown.
-- The catalogue cache stores track credits before enrichment. Artist metadata is
-  fetched again on a later operation when the gate permits it; no new persistent
-  artist cache or negative cache is introduced.
+- The catalogue cache stores track credits before enrichment. Artist lookup
+  failures stay local to the operation, apart from the shared cooldown above.
 
 ## Deployment boundary
 

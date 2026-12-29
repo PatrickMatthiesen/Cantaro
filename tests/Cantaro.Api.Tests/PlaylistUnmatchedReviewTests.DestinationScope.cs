@@ -146,7 +146,8 @@ public sealed class PlaylistUnmatchedReviewDestinationScopeTests : PlaylistUnmat
             await scope.Db.SaveChangesAsync();
             await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "youtube", default);
             Assert.Equal("success", link.LastSyncStatus);
-            Assert.Equal(trackId, Assert.Single(PlaylistSyncBaseline.Parse(link.BaselineJson)!.Items).TrackId);
+            var baseline = await PlaylistReceiptStore.ReadAsync(scope.Db, link, default);
+            Assert.Equal(trackId, Assert.Single(baseline!.Items).TrackId);
             Assert.Equal(proof, Assert.Single(PlaylistMatchingProgress.Read(link.MatchingProgressJson)).Value);
             Assert.Equal(scope.Entry.Id, (await scope.Db.PlaylistEntries.SingleAsync(item => item.PlaylistId == scope.Playlist.Id)).Id);
             Assert.False(await scope.Db.ProviderCatalogItems.AnyAsync(item => item.SourceType == "youtube"
