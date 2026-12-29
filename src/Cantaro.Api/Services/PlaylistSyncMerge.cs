@@ -95,10 +95,13 @@ public sealed record PlaylistSyncBaseline(List<PlaylistSyncItem> Items, string? 
 
     // A first import can contain repeated provider slots even when Cantaro
     // displays just one song. That projection is not a request to delete them.
-    // Missing on earlier imports. Explicit false also records the owner's
-    // decision to start from the Cantaro copy instead of the platform.
     [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     internal bool? PreserveRepeatedItems { get; init; }
+
+    // Only the reviewed initial "Use Cantaro" selection authorizes replacing
+    // repeats. A playlist that used to contain no repeats grants no permission.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool ReplaceReviewedRepeats { get; init; }
 
     // Keep recovery checks across matching checkpoints and rejected writes.
     // A verified write replaces this baseline with a fresh acknowledgment.
@@ -133,6 +136,9 @@ internal sealed record PlaylistTrackWrite(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? YouTubeAcceptedAt { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public YouTubeReconcileInsertion? YouTubeInsertion { get; init; }
+
     // The final Spotify request returned a successor revision. The playlist
     // metadata and its items can become visible at different times.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -144,7 +150,7 @@ internal sealed record PlaylistTrackWrite(
     public bool? SpotifyBatchInFlight { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public SpotifyPlaylistAppendRequest? SpotifyAppendInFlight { get; init; }
+    public SpotifyPlaylistBatchRequest? SpotifyRequest { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PlaylistEditCheckpoint? Edit { get; init; }
@@ -193,8 +199,9 @@ internal sealed record SpotifyPlaylistWriteCheckpoint(
 internal sealed record SpotifyPlaylistBatchView(string Revision, int Offset,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Prefix);
 
-internal sealed record SpotifyPlaylistAppendRequest(
-    PlatformAccountContext Account, Guid MappingId, string PlaylistId, int TargetOffset, string PreviousRevision);
+internal sealed record SpotifyPlaylistBatchRequest(
+    PlatformAccountContext Account, Guid MappingId, string PlaylistId, int TargetOffset, string PreviousRevision,
+    bool Replaces);
 
 public sealed record PlaylistMergeResult(List<PlaylistSyncItem> Items, bool OrderConflict)
 {

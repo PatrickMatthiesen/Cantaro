@@ -10,7 +10,7 @@ public sealed class SpotifyPlaylistWriter(
     SpotifyApiClient apiClient,
     SpotifyTokenManager tokenManager) : ISpotifyPlaylistBatchWriter, IPlaylistInsertWriter, IPlaylistSlotWriter
 {
-    private const int WriteBatchSize = 100;
+    private const int WriteBatchSize = ISpotifyPlaylistBatchWriter.BatchSize;
 
     public string PlatformId => SpotifyService.ServiceName;
 

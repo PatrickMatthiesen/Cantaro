@@ -14,6 +14,8 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
     [InlineData(false, true, 105, 2)]
     [InlineData(true, false, 105, 2)]
     [InlineData(true, true, 105, 2)]
+    [InlineData(true, true, 105, 1)]
+    [InlineData(true, true, 3, 1)]
     [InlineData(false, true, 6, 1)]
     [InlineData(false, true, 205, 2)]
     public async Task Sync_RealSpotifyBatchUsesTheSendBoundaryWhenThePreviousBatchIsStillVisible(
@@ -28,22 +30,11 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
             clock, NullLogger<PlaylistSyncCoordinator>.Instance);
         var target = handler.Ids.ToArray();
         var original = replace ? target.Take(3).Reverse().ToArray() : target[..3];
-        handler.RemoteIds.Clear();
-        handler.RemoteIds.AddRange(original);
-        var seededReceipt = PlaylistSyncBaseline.Parse(scope.Link.BaselineJson)!;
-        var byId = seededReceipt.Items.ToDictionary(item => item.ExternalId!);
-        scope.Link.BaselineJson = (seededReceipt with { Items = original.Select(id => byId[id]).ToList() }).Serialize();
-        foreach (var catalogItem in await db.ProviderCatalogItems.ToListAsync())
-        {
-            catalogItem.TrackId = byId[catalogItem.ExternalId].TrackId;
-            scope.VerifyMapping(catalogItem, $"Verified track {catalogItem.ExternalId}");
-        }
-        await db.SaveChangesAsync();
-        db.ChangeTracker.Clear();
+        await PrepareBatchAsync(scenario, original);
         var entries = await ReadEntryState(db).ToArrayAsync();
         var precedingRevision = handler.Revision;
         var preceding = original;
-        var finishAt = targetSize == 205 ? 3 : staleAt;
+        var finishAt = (targetSize - (replace ? 0 : original.Length) + 99) / 100;
         handler.AfterPlaylistMutation = async ct =>
         {
             var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(ct);
@@ -58,12 +49,13 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
                 preceding = handler.RemoteIds.ToArray();
                 return;
             }
-            Assert.Equal(precedingRevision, write.SpotifyAppendInFlight?.PreviousRevision);
-            Assert.Equal(handler.RemoteIds.Count, write.SpotifyAppendInFlight?.TargetOffset);
+            Assert.Equal(precedingRevision, write.SpotifyRequest?.PreviousRevision);
+            Assert.Equal(handler.RemoteIds.Count, write.SpotifyRequest?.TargetOffset);
+            Assert.Equal(replace && staleAt == 1, write.SpotifyRequest?.Replaces);
             Assert.Equal(target.Take(handler.RemoteIds.Count), handler.RemoteIds);
             handler.VisibleRevisionAfterWrite = precedingRevision;
             handler.VisibleIdsAfterWrite = preceding;
-            if (loseResponse) throw new HttpRequestException("Response lost after the last Spotify POST.");
+            if (loseResponse) throw new HttpRequestException("Response lost after Spotify applied the batch.");
         };
 
         await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
@@ -73,7 +65,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         Assert.Equal(methods, handler.PlaylistWrites);
         var applied = handler.RemoteIds.ToArray();
         Assert.Equal(target.Take(applied.Length), applied);
-        Assert.Equal(staleAt == finishAt ? targetSize : 203, applied.Length);
+        Assert.Equal(Math.Min(targetSize, staleAt * 100 + (replace ? 0 : original.Length)), applied.Length);
         var pending = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
         var pendingWrite = PlaylistSyncBaseline.Parse(pending.PendingWriteJson)?.TrackWrite;
         Assert.NotNull(pendingWrite);
@@ -115,6 +107,55 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         Assert.Equal(methods.Concat(Enumerable.Repeat(HttpMethod.Post, finishAt - staleAt)), handler.PlaylistWrites);
         Assert.Equal(target, handler.RemoteIds);
         Assert.Equal(entries, await ReadEntryState(db).ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task Sync_ChangedPlaylistBetweenBatchesKeepsFirstCheckpointWithoutSendingTheOldSuffix()
+    {
+        await using var scenario = await Scenario.CreateAsync(105);
+        var scope = scenario.Scope;
+        var db = scope.Db;
+        var handler = scenario.Handler;
+        var target = handler.Ids.ToArray();
+        await PrepareBatchAsync(scenario, target.Take(3).Reverse().ToArray());
+        var coordinator = new PlaylistSyncCoordinator(db, [scenario.Provider], [new BatchOnlyWriter(scenario.Writer)],
+            TimeProvider.System, NullLogger<PlaylistSyncCoordinator>.Instance);
+        handler.AfterPlaylistMutation = async ct =>
+        {
+            if (handler.PlaylistWrites.Count == 1)
+                await db.Playlists.Where(item => item.Id == scope.Playlist.Id)
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.SyncRevision, item => item.SyncRevision + 1), ct);
+        };
+
+        await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
+
+        Assert.Equal([HttpMethod.Put], handler.PlaylistWrites);
+        Assert.Equal(target[..100], handler.RemoteIds);
+        var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        var write = Assert.IsType<PlaylistTrackWrite>(PlaylistSyncBaseline.Parse(link.PendingWriteJson)?.TrackWrite);
+        Assert.Equal(100, write.SpotifyCheckpoint?.Offset);
+        Assert.Equal(handler.Revision, write.SpotifyCheckpoint?.Revision);
+        Assert.False(write.SpotifyBatchInFlight);
+        Assert.Null(write.SpotifyRequest);
+    }
+
+    private static async Task PrepareBatchAsync(Scenario scenario, string[] original)
+    {
+        var scope = scenario.Scope;
+        var db = scope.Db;
+        var handler = scenario.Handler;
+        handler.RemoteIds.Clear();
+        handler.RemoteIds.AddRange(original);
+        var seededReceipt = PlaylistSyncBaseline.Parse(scope.Link.BaselineJson)!;
+        var byId = seededReceipt.Items.ToDictionary(item => item.ExternalId!);
+        scope.Link.BaselineJson = (seededReceipt with { Items = original.Select(id => byId[id]).ToList() }).Serialize();
+        foreach (var catalogItem in await db.ProviderCatalogItems.ToListAsync())
+        {
+            catalogItem.TrackId = byId[catalogItem.ExternalId].TrackId;
+            scope.VerifyMapping(catalogItem, $"Verified track {catalogItem.ExternalId}");
+        }
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
     }
 
     [Theory]

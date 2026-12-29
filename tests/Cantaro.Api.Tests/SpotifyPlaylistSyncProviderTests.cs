@@ -461,6 +461,8 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
         var observations = await scope.Db.TrackObservations.AsNoTracking().Include(item => item.ProviderCatalogItem)
             .ToDictionaryAsync(item => item.ExternalId);
         Assert.Equal(current.Id, observations["current"].ProviderCatalogItemId);
+        Assert.Equal(new ObservationMatchProvenance(ObservationMatchKind.ExactProvider, current.Id),
+            ObservationInput.ReadMatchProvenance(observations["current"]));
         Assert.Equal(unassociated.Id, observations["unassociated"].ProviderCatalogItemId);
         Assert.All(new[] { observations["current"], observations["unassociated"] }, observation =>
         {
@@ -485,6 +487,36 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
             VerifiedAt = now.AddDays(-1), RevalidateAfter = revalidateAfter,
             FactsJson = JsonSerializer.Serialize(new ProviderCatalogFacts { Title = $"Catalog title {id}", Artist = "Catalog artist" })
         };
+    }
+
+    [Theory]
+    [InlineData(false, "Public title")]
+    [InlineData(true, "")]
+    public async Task PlaylistRead_UsesVerifiedRecordingWhileKeepingAccountInputPrivate(bool acquireCatalog, string catalogTitle)
+    {
+        await using var scope = await TestScope.CreateAsync(acquireCatalog: acquireCatalog);
+        scope.Handler.Tracks = [("current", "Private title")];
+        var track = new Track { Id = Guid.NewGuid() };
+        var source = new ProviderCatalogItem
+        {
+            Id = Guid.NewGuid(), SourceType = SpotifyService.ServiceName, ExternalId = "current", TrackId = track.Id, FactsJson = "{}"
+        };
+        CatalogFixture.Verify(source, new ProviderCatalogFacts { Title = catalogTitle });
+        scope.Db.AddRange(track, source);
+        await scope.Db.SaveChangesAsync();
+
+        var initial = Assert.Single((await scope.Provider.ReadAsync(scope.Account, "playlist1", default)).Tracks);
+        var repeated = Assert.Single((await scope.Provider.ReadAsync(scope.Account, "playlist1", default)).Tracks);
+
+        var stored = await scope.Db.TrackObservations.AsNoTracking().SingleAsync();
+        Assert.Equal((track.Id, stored.Id), (initial.TrackId, initial.ObservationId));
+        Assert.Equal((initial.TrackId, initial.ObservationId), (repeated.TrackId, repeated.ObservationId));
+        Assert.Equal(track.Id, stored.TrackId);
+        Assert.Equal(ObservationInputKind.Private, stored.InputKind);
+        Assert.Equal("Private title", stored.Title);
+        Assert.Null(stored.ProviderCatalogItemId);
+        Assert.Equal(new ObservationMatchProvenance(ObservationMatchKind.ExactProvider, source.Id),
+            ObservationInput.ReadMatchProvenance(stored));
     }
 
     [Fact]
@@ -1119,7 +1151,7 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
             return entries;
         }
 
-        public static async Task<TestScope> CreateAsync(bool coordinateSync = false)
+        public static async Task<TestScope> CreateAsync(bool coordinateSync = false, bool acquireCatalog = true)
         {
             var connectionString = $"Data Source=spotify-sync-provider-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
             var connection = new SqliteConnection(connectionString);
@@ -1169,7 +1201,7 @@ public sealed class SpotifyPlaylistSyncProviderTests : PlaylistUnmatchedReviewTe
             var provider = new SpotifyPlaylistSyncProvider(dbContext, apiClient, tokenManager,
                 [searchProvider], new TrackMatchingService(dbContext, [], NullLogger<TrackMatchingService>.Instance),
                 new PlaylistCanonicalReconciliationService(dbContext),
-                Options.Create(new TrackMatchingOptions()), publicCatalog);
+                Options.Create(new TrackMatchingOptions()), acquireCatalog ? publicCatalog : null);
             return new TestScope(connection, httpClient, dbContext, encryption, handler, provider,
                 new PlatformAccountContext(userId, account.Id), publicCatalog, catalogClock);
         }

@@ -230,10 +230,10 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 }
                 catch (InvalidOperationException ex)
                 {
-                    throw AppendOutcomeUnknown(ex);
+                    throw InsertOutcomeUnknown(ex);
                 }
                 if (!PlaylistSyncCoordinator.IsStableYouTubeItemId(lastInsertedId) || !itemIds.Add(lastInsertedId))
-                    throw AppendOutcomeUnknown();
+                    throw InsertOutcomeUnknown();
                 if (checkpoint is not null) await checkpoint(index + 1, lastInsertedId, ct);
             }
             return lastInsertedId!;
@@ -487,19 +487,21 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
     private static bool IsVideoId(string? id)
         => id is { Length: > 0 and <= 128 } && id.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
 
-    private static PlatformApiException AppendOutcomeUnknown(Exception? ex = null) => new(
+    private static PlatformApiException InsertOutcomeUnknown(Exception? ex = null) => new(
         "youtube_playlist_write_unknown", "YouTube did not confirm a distinct new playlist item ID. Cantaro could not verify the outcome.",
         409, innerException: ex);
 
     internal async Task ReconcileKeepingOccurrencesAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<YouTubeReconcileInsertion?, CancellationToken, Task>? beforeSend = null,
+        Func<string, Task>? inserted = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         try
         {
-            await ReconcileCoreAsync(account, playlistId, trackIds, expected, retainedOccurrences, cancellationToken);
+            await ReconcileCoreAsync(account, playlistId, trackIds, expected, retainedOccurrences, cancellationToken,
+                beforeSend, inserted);
         }
         catch (Google.GoogleApiException ex)
         {
@@ -514,7 +516,8 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
     private async Task ReconcileCoreAsync(
         PlatformAccountContext account, string playlistId, IReadOnlyList<string> trackIds,
         PlaylistRemoteSnapshot expected, IReadOnlyDictionary<string, string>? retainedOccurrences,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<YouTubeReconcileInsertion?, CancellationToken, Task>? beforeSend,
+        Func<string, Task>? inserted)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(playlistId);
         ArgumentNullException.ThrowIfNull(trackIds);
@@ -598,6 +601,7 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
         }
 
         IYouTubePlaylistWriteSession? session = null;
+        HashSet<string>? knownItemIds = null;
         try
         {
             for (var index = current.Count - 1; index >= 0; index--)
@@ -606,6 +610,7 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 if (!item.IsAvailable || retainedIds.Contains(item.Id)) continue;
 
                 session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
+                await CheckBeforeSendAsync();
                 await session.DeletePlaylistItemAsync(item.Id, cancellationToken);
                 current.RemoveAt(index);
             }
@@ -628,6 +633,7 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                     if (existingIndex != targetPhysical)
                     {
                         session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
+                        await CheckBeforeSendAsync();
                         await session.MovePlaylistItemAsync(playlistId, itemToMove, targetPhysical, cancellationToken);
                         current.RemoveAt(existingIndex);
                         current.Insert(targetPhysical, itemToMove);
@@ -636,11 +642,26 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 else
                 {
                     session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
-                    var id = await session.InsertPlaylistItemAsync(
-                        playlistId, desiredVideoIds[desiredIndex], anchorPhysical, cancellationToken);
-                    var inserted = new YouTubeWritablePlaylistItem(id, desiredVideoIds[desiredIndex], anchorPhysical);
-                    current.Insert(anchorPhysical, inserted);
-                    placed[desiredIndex] = inserted;
+                    knownItemIds ??= slots.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
+                    var videoId = desiredVideoIds[desiredIndex];
+                    var request = beforeSend is null ? null
+                        : YouTubeReconcileInsertion.Prepare(account, playlistId, videoId, current, anchorPhysical);
+                    await CheckBeforeSendAsync(request);
+                    string id;
+                    try
+                    {
+                        id = await session.InsertPlaylistItemAsync(playlistId, videoId, anchorPhysical, cancellationToken);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        throw InsertOutcomeUnknown(ex);
+                    }
+                    if (!PlaylistSyncCoordinator.IsStableYouTubeItemId(id) || !knownItemIds.Add(id))
+                        throw InsertOutcomeUnknown();
+                    if (inserted is not null) await inserted(id);
+                    var newItem = new YouTubeWritablePlaylistItem(id, videoId, anchorPhysical);
+                    current.Insert(anchorPhysical, newItem);
+                    placed[desiredIndex] = newItem;
                 }
             }
         }
@@ -657,6 +678,13 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
             || retainedOccurrences is { Count: > 0 } && current.Count(item => item.IsAvailable
                 && retainedOccurrences.TryGetValue(item.Id, out var videoId) && item.VideoId == videoId) != retainedOccurrences.Count)
             throw new InvalidOperationException("The YouTube playlist could not be reconciled.");
+
+        async Task CheckBeforeSendAsync(YouTubeReconcileInsertion? insertion = null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (beforeSend is not null) await beforeSend(insertion, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
     }
 
     private async Task<(IReadOnlyList<YouTubeWritablePlaylistItem> Slots, YouTubeWritablePlaylistItem?[]? Anchors)>

@@ -78,10 +78,12 @@ public sealed class PlaylistUnmatchedReviewStableDestinationBindingsTests : Play
             Assert.Equal(duplicates ? 2 : 1, saved.Length);
             Assert.Equal(scope.Entry.Id, saved[0].Id);
             Assert.All(saved, item => Assert.Equal(scope.Entry.TrackId, item.TrackId));
-            Assert.Equal(Enumerable.Repeat("chosen-id", saved.Length), provider.RemoteIds);
-            Assert.Equal("success", (await scope.Db.ServicePlaylistMappings.SingleAsync()).LastSyncStatus);
+            Assert.Equal(["chosen-id", "chosen-id"], provider.RemoteIds);
+            var link = await scope.Db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+            Assert.Equal(duplicates ? "success" : "partial", link.LastSyncStatus);
+            Assert.Equal(duplicates ? null : PlaylistSyncIssue.RepeatedItems, link.LastSyncIssueCode);
         }
-        Assert.Equal(duplicates ? 1 : 2, writer.Writes.Count);
+        Assert.Single(writer.Writes);
         await AssertDestinationRemainsScopedAsync(scope);
     }
 

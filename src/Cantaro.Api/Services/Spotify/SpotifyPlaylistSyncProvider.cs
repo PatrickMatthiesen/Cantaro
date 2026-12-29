@@ -86,6 +86,12 @@ public sealed class SpotifyPlaylistSyncProvider(
                 .Select(item => item.Track!.Id).Distinct(StringComparer.Ordinal).ToArray();
             var catalog = publicCatalog is null ? null
                 : await publicCatalog.FindCurrentSpotifyItemsAsync(readDb, externalIds, cancellationToken);
+            // A verified recording can supply identity even when it cannot supply public input.
+            var remainingIds = catalog is null ? externalIds : externalIds.Where(id => !catalog.ContainsKey(id)).ToArray();
+            var remainingVerified = remainingIds.Length == 0 ? null
+                : await ProviderCatalogPolicy.CurrentSources(readDb.ProviderCatalogItems.AsNoTracking(), DateTimeOffset.UtcNow)
+                    .Where(item => item.SourceType == PlatformId && remainingIds.Contains(item.ExternalId))
+                    .ToDictionaryAsync(item => item.ExternalId, StringComparer.Ordinal, cancellationToken);
             var readIds = raw.Items.Where(item => item.Track is not null && bound[item.Position].ReadScope?.Held is null)
                 .Select(item => item.Track!.Id).Distinct(StringComparer.Ordinal).ToArray();
             var observations = await readDb.TrackObservations.Where(observation => observation.OwnerUserId == account.UserId
@@ -130,7 +136,6 @@ public sealed class SpotifyPlaylistSyncProvider(
                         readDb.TrackObservations.Add(observation);
                     }
                     var publicItem = catalog?.GetValueOrDefault(snapshot.Id);
-                    var verifiedSnapshot = snapshot with { ProviderCatalogItemId = publicItem?.Id, ProviderCatalogRevision = publicItem?.Revision };
                     if (publicItem is not null)
                         ObservationInput.SetPublic(observation, publicItem);
                     else
@@ -143,17 +148,32 @@ public sealed class SpotifyPlaylistSyncProvider(
                     if (observation.MatchStatus != TrackMatchingStatuses.NotMusic
                         && !ObservationInput.HasReviewedResult(observation))
                     {
-                        var (canonical, identity) = await trackResolver.ResolveWithEvidenceAsync(
-                            verifiedSnapshot, now, cancellationToken, account.UserId, identityBatch);
-                        if (identity?.SupportingObservationId != observation.Id)
+                        var source = publicItem ?? remainingVerified?.GetValueOrDefault(snapshot.Id);
+                        if (ProviderCatalogPolicy.IsVerified(source, DateTimeOffset.UtcNow))
                         {
-                            var provenance = identity?.Provenance(identity.Kind == TrackIdentityMatchKind.ExactSource
-                                ? ObservationMatchKind.ExactProvider : ObservationMatchKind.LocalMetadata)
-                                ?? new(ObservationMatchKind.OwnerSource);
-                            ObservationInput.RecordMatch(observation, provenance);
+                            // The verified association's foreign key supplies the track ID.
+                            observation.TrackId = source!.TrackId;
+                            ObservationInput.RecordMatch(observation, new(ObservationMatchKind.ExactProvider, source.Id));
                             observation.AcceptedCandidateId = null;
                         }
-                        observation.TrackId = canonical.Id;
+                        else
+                        {
+                            var verifiedSnapshot = snapshot with
+                            {
+                                ProviderCatalogItemId = publicItem?.Id, ProviderCatalogRevision = publicItem?.Revision
+                            };
+                            var (canonical, identity) = await trackResolver.ResolveWithEvidenceAsync(
+                                verifiedSnapshot, now, cancellationToken, account.UserId, identityBatch);
+                            if (identity?.SupportingObservationId != observation.Id)
+                            {
+                                var provenance = identity?.Provenance(identity.Kind == TrackIdentityMatchKind.ExactSource
+                                    ? ObservationMatchKind.ExactProvider : ObservationMatchKind.LocalMetadata)
+                                    ?? new(ObservationMatchKind.OwnerSource);
+                                ObservationInput.RecordMatch(observation, provenance);
+                                observation.AcceptedCandidateId = null;
+                            }
+                            observation.TrackId = canonical.Id;
+                        }
                         observation.MatchStatus = TrackMatchingStatuses.Matched;
                     }
                     observation.UpdatedAt = now;

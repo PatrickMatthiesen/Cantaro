@@ -910,8 +910,9 @@ public sealed class PlaylistUnmatchedReviewYouTubeReadsTests : PlaylistUnmatched
         Assert.False(await scope.Db.TrackObservations.AnyAsync(item => item.SourceType == "youtube" && item.ExternalId == "chosen-id"));
         Assert.Empty(await scope.Db.TrackArtistCredits.ToArrayAsync());
         var synced = await scope.Db.ServicePlaylistMappings.SingleAsync();
-        Assert.True(synced.LastSyncStatus == "success", synced.LastError);
-        Assert.Equal(addNew ? new[] { "chosen-id", "fresh-id" } : ["chosen-id"], handler.RemoteIds);
+        Assert.Equal(addNew ? "success" : "partial", synced.LastSyncStatus);
+        Assert.Equal(addNew ? null : PlaylistSyncIssue.RepeatedItems, synced.LastSyncIssueCode);
+        Assert.Equal(addNew ? new[] { "chosen-id", "fresh-id" } : ["chosen-id", "chosen-id"], handler.RemoteIds);
         if (addNew)
         {
             var fresh = await scope.Db.TrackObservations.SingleAsync(item => item.ExternalId == "fresh-id");

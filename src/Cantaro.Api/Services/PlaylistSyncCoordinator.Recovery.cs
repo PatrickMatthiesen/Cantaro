@@ -126,7 +126,7 @@ public sealed partial class PlaylistSyncCoordinator
         var revision = write switch
         {
             { SpotifyCheckpoint: { PreviousPrefix: null } batch, Append: null, Edit: null,
-                SpotifyBatchInFlight: not true, SpotifyAppendInFlight: null }
+                SpotifyBatchInFlight: not true, SpotifyRequest: null }
                 when batch.Offset == write.Target.Length && write.Unavailable.Length == 0
                     && Scoped(batch.Account, batch.MappingId, batch.PlaylistId) => batch.Revision,
             { Append: { Rejected: false } append, SpotifyCheckpoint: null, Edit: null }
@@ -167,7 +167,7 @@ public sealed partial class PlaylistSyncCoordinator
     private static bool MatchesSpotifyCheckpoint(PlaylistTrackWrite write, ServicePlaylistMapping link,
         PlatformAccountContext account, PlaylistRemoteSnapshot snapshot)
         => write.SpotifyCheckpoint is { } checkpoint
-            && write.SpotifyAppendInFlight is null
+            && write.SpotifyRequest is null
             && (write.SpotifyBatchInFlight == false
                 || write.SpotifyBatchInFlight is null
                     && checkpoint.PreviousPrefix is null && checkpoint.Offset == write.Target.Length)
@@ -186,25 +186,28 @@ public sealed partial class PlaylistSyncCoordinator
             && snapshot.Tracks.Select(item => item.ExternalId)
                 .SequenceEqual(checkpoint.PreviousPrefix ?? write.Target.Take(checkpoint.Offset));
 
-    private static PlaylistTrackWrite? ObserveSpotifyAppend(PlaylistSyncBaseline pending, ServicePlaylistMapping link,
+    private static PlaylistTrackWrite? ObserveSpotifyBatch(PlaylistSyncBaseline pending, ServicePlaylistMapping link,
         PlatformAccountContext account, PlaylistRemoteSnapshot snapshot)
     {
-        if (pending.TrackWrite is not { SpotifyBatchInFlight: true, SpotifyAppendInFlight: { } request } write
+        if (pending.TrackWrite is not { SpotifyBatchInFlight: true, SpotifyRequest: { } request } write
             || snapshot.CapturedAccount is null || !PlaylistAppendPlan.ValidSnapshot(link, account, snapshot)
             || !PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, "spotify")
             || request.PreviousRevision != (write.SpotifyCheckpoint?.Revision ?? pending.ProviderRevision)
             || snapshot.Revision == request.PreviousRevision || snapshot.Revision == pending.ProviderRevision
-            || request.TargetOffset <= (write.SpotifyCheckpoint?.Offset ?? write.Before.Length)
+            || (request.Replaces
+                ? request.TargetOffset != Math.Min(write.Target.Length, ISpotifyPlaylistBatchWriter.BatchSize)
+                : request.TargetOffset - (write.SpotifyCheckpoint?.Offset ?? write.Before.Length)
+                    is < 1 or > ISpotifyPlaylistBatchWriter.BatchSize)
             || write.SpotifyCheckpoint is { } previous && (previous.Account != request.Account
                 || previous.MappingId != request.MappingId || previous.PlaylistId != request.PlaylistId))
             return null;
 
         // A complete read under the pinned account can establish the exact
-        // result of the recorded POST. A previous version cannot release it.
+        // result of a PUT or POST. A previous version cannot release it.
         var observed = write with
         {
             SpotifyBatchInFlight = false,
-            SpotifyAppendInFlight = null,
+            SpotifyRequest = null,
             SpotifyCheckpoint = new(request.Account, request.MappingId, request.PlaylistId, request.TargetOffset, snapshot.Revision!)
         };
         return MatchesSpotifyCheckpoint(observed, link, account, snapshot) ? observed : null;

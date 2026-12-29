@@ -5,8 +5,8 @@ namespace Cantaro.Api.Services;
 
 public sealed partial class PlaylistSyncCoordinator
 {
-    // Each service owns its read and retry deadline. Only a read-only preview
-    // needs every selected copy to succeed before it can show the owner a choice.
+    // Each service owns its retry deadline. A read-only preview needs every
+    // selected copy to succeed before it can show the owner a choice.
     private async Task<(List<LinkRead> Reads, bool Incomplete)> ReadSelectedAsync(Playlist playlist, string? service,
         bool readOnly, HashSet<Guid> confirmedEntries, bool automatic, Guid[]? requestedLinks,
         PlaylistReadEntries local, CancellationToken ct)
@@ -43,20 +43,10 @@ public sealed partial class PlaylistSyncCoordinator
         // Parallelize only network capture. Each provider has its own scoped
         // dependencies. Materialization and merging stay in service order.
         var scopes = new List<AsyncServiceScope>();
-        var requests = new List<Task<(SourceRead? Source, Exception? Failure)>>();
         try
         {
-            foreach (var link in selected)
-            {
-                if (scopeFactory is not null && selected.Length > 1 && link.ExternalAccountId.Length > 0 && Provider(link.Service) is IPlaylistSnapshotSource)
-                {
-                    var scope = scopeFactory.CreateAsyncScope();
-                    scopes.Add(scope);
-                    requests.Add(CaptureAsync(link, scope.ServiceProvider));
-                }
-                else requests.Add(Task.FromResult(await CaptureAsync(link, null)));
-            }
-            var sources = await Task.WhenAll(requests);
+            var sources = await CaptureSelectedAsync();
+            ct.ThrowIfCancellationRequested();
 
             foreach (var (link, result) in selected.Zip(sources))
             {
@@ -88,12 +78,62 @@ public sealed partial class PlaylistSyncCoordinator
         if (reads.Count != selected.Length) await db.SaveChangesAsync(ct);
         return (reads, reads.Count != links.Count);
 
-        async Task<(SourceRead? Source, Exception? Failure)> CaptureAsync(ServicePlaylistMapping link, IServiceProvider? services)
+        async Task<(SourceRead? Source, Exception? Failure)[]> CaptureSelectedAsync()
+        {
+            // Reserve time under the playlist lease for materialization and merge.
+            var budget = TimeSpan.FromMinutes(5);
+            using var deadline = service is null && selected.Length > 1
+                ? new CancellationTokenSource(budget, clock) : null;
+            using var cancellation = deadline is null ? null
+                : CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+            var captureToken = cancellation?.Token ?? ct;
+            var requests = new List<Task<(SourceRead? Source, Exception? Failure)>>(selected.Length);
+            (SourceRead? Source, Exception? Failure)[] results;
+            try
+            {
+                foreach (var link in selected)
+                {
+                    if (scopeFactory is not null && selected.Length > 1 && link.ExternalAccountId.Length > 0
+                        && Provider(link.Service) is IPlaylistSnapshotSource)
+                    {
+                        var scope = scopeFactory.CreateAsyncScope();
+                        scopes.Add(scope);
+                        requests.Add(CaptureAsync(link, scope.ServiceProvider, captureToken));
+                    }
+                    else
+                    {
+                        // Captures sharing the coordinator context run in series.
+                        // Give later captures a share of the phase budget.
+                        using var serialDeadline = deadline is null ? null
+                            : new CancellationTokenSource(budget / selected.Length, clock);
+                        using var serialCancellation = serialDeadline is null ? null
+                            : CancellationTokenSource.CreateLinkedTokenSource(captureToken, serialDeadline.Token);
+                        var result = await CaptureAsync(link, null, serialCancellation?.Token ?? captureToken);
+                        requests.Add(Task.FromResult(result));
+                    }
+                }
+            }
+            finally
+            {
+                // Drain started captures before their scoped dependencies can be disposed.
+                results = await Task.WhenAll(requests);
+            }
+            return results;
+        }
+
+        async Task<(SourceRead? Source, Exception? Failure)> CaptureAsync(ServicePlaylistMapping link,
+            IServiceProvider? services, CancellationToken token)
         {
             try
             {
+                token.ThrowIfCancellationRequested();
                 var reader = services?.GetRequiredService<PlaylistSyncCoordinator>() ?? this;
-                return (await reader.CaptureLinkAsync(playlist, link, ct), null);
+                return (await reader.CaptureLinkAsync(playlist, link, token), null);
+            }
+            catch (OperationCanceledException ex) when (token.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                return (null, new PlatformApiException("sync_connection_failed", "The playlist read timed out. Retry the sync.",
+                    StatusCodes.Status504GatewayTimeout, innerException: ex));
             }
             catch (Exception ex) { return (null, ex); }
         }
@@ -329,7 +369,7 @@ public sealed partial class PlaylistSyncCoordinator
             }
             else if (link.Service == "spotify" && write is { SpotifyBatchInFlight: true })
             {
-                if (ObserveSpotifyAppend(pending, link, account, snapshot) is { } observed)
+                if (ObserveSpotifyBatch(pending, link, account, snapshot) is { } observed)
                 {
                     spotifyPendingWrite = pending with { TrackWrite = observed };
                     link.PendingWriteJson = spotifyPendingWrite.Serialize();
@@ -350,6 +390,16 @@ public sealed partial class PlaylistSyncCoordinator
                 // A stale original view can hide even the first request. Older
                 // full-write intents lack durable proof that nothing was sent.
                 ambiguousWrite = true;
+            }
+            else if (link.Service == "youtube" && write?.YouTubeInsertion is { } insertion)
+            {
+                // A stale original list does not prove that the insert failed.
+                // Wait for its exact occurrence before planning another write.
+                if (sameUnavailable && (actual.SequenceEqual(target) && insertion.IsVisible(link, account, snapshot)
+                    || write.YouTubeAcceptedAt is null && insertion.MatchesStep(link, account, snapshot)))
+                    previous = DeferUnavailableMembership(link, snapshot, previous, incoming).Acknowledged;
+                else
+                    ambiguousWrite = true;
             }
             else if (sameUnavailable && (actual.SequenceEqual(target)
                 || link.Service == "youtube" && IsCompatiblePartialWrite(before, target, actual)))
@@ -447,14 +497,22 @@ public sealed partial class PlaylistSyncCoordinator
                 previous = previous.Select(item => comparisons.Contains(item)
                     ? item with { CompareYouTubeSlot = true } : item).ToList();
         }
+        // An unavailable YouTube slot can retain a receipt for the same
+        // recording as a readable song. Only readable copies can be collapsed
+        // by the writer. Opaque slots have their own protection.
+        var repeatCandidates = link.Service == "youtube" ? incoming : acknowledged;
+        var repeats = !playlist.AllowDuplicateTracks && link.SyncMode != "from_cantaro"
+            && repeatCandidates.DistinctBy(item => item.Identity).Count() < repeatCandidates.Count;
+        var replaceReviewed = repeats && baseline?.ReplaceReviewedRepeats == true
+            && baseline.ProviderRevision == snapshot.Revision
+            && baseline.Items.Select(item => (item.ExternalId, item.RemoteItemId))
+                .SequenceEqual(acknowledged.Select(item => (item.ExternalId, item.RemoteItemId)));
         return new(link, account, snapshot, incoming, previous, previousStatus)
         {
             Source = source,
             DeferredRemovals = baseline?.DeferredRemovals,
-            PreserveRepeatedItems = !playlist.AllowDuplicateTracks && link.SyncMode != "from_cantaro"
-                && (baseline?.PreserveRepeatedItems ?? (previous is not null && link.PendingWriteJson is null
-                    && previous.DistinctBy(item => item.Identity).Count() < previous.Count))
-                && acknowledged.DistinctBy(item => item.Identity).Count() < acknowledged.Count,
+            PreserveRepeatedItems = repeats && !replaceReviewed,
+            ReplaceReviewedRepeats = replaceReviewed,
             Acknowledged = acknowledged,
             Deferred = deferred,
             Positioned = positioned,

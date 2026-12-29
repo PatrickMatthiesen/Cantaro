@@ -43,16 +43,53 @@ public sealed partial class PlaylistSyncCoordinator
 
     private sealed record AdditionPlan(List<PlaylistSyncItem> Additions, int Unresolved, bool More, int? InsertAt = null);
 
-    private static List<PlaylistEntry> MissingEntries(LinkRead read, List<PlaylistEntry> entries, HashSet<Guid> protectedEntries)
+    private static (List<PlaylistEntry> Candidates, bool DeferredRepeat) MissingEntries(LinkRead read,
+        List<PlaylistEntry> entries, HashSet<Guid> protectedEntries, bool allowDuplicates)
     {
         var acknowledged = read.Acknowledged ?? read.Items;
         var represented = acknowledged.Select(item => item.Identity).ToHashSet(StringComparer.Ordinal);
-        var representedEntries = acknowledged.Select(item => item.DestinationBinding?.EntryId).OfType<Guid>().ToHashSet();
-        representedEntries.UnionWith(protectedEntries);
-        return entries.Where(entry => !representedEntries.Contains(entry.Id)
-            && !represented.Contains(PlaylistSyncItem.From(entry).Identity)
-            && !(entry.TrackObservationId is { } source && read.ProtectedYouTubeObservations?.Contains(source) == true)
-            && entry.TrackObservation?.MatchStatus != TrackMatchingStatuses.NotMusic).ToList();
+        var bound = acknowledged.Select(item => item.DestinationBinding).OfType<PlaylistDestinationBinding>()
+            .Where(binding => binding.BelongsTo(read.Link)).Select(binding => binding.EntryId).ToHashSet();
+        var unmatched = entries.Where(entry => !bound.Contains(entry.Id)).ToList();
+        if (!allowDuplicates)
+            return (unmatched.Where(entry => !Excluded(entry)
+                && !represented.Contains(PlaylistSyncItem.From(entry).Identity)).ToList(), false);
+
+        // A scoped receipt covers its own entry. An unbound occurrence can
+        // cover one entry by identity, with protected entries taking priority.
+        var unbound = acknowledged.Where(item => item.DestinationBinding is null)
+            .GroupBy(item => item.Identity, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+        foreach (var entry in unmatched.Where(Excluded))
+        {
+            var identity = PlaylistSyncItem.From(entry).Identity;
+            ConsumeUnbound(identity);
+            represented.Add(identity);
+        }
+
+        var candidates = new List<PlaylistEntry>();
+        var deferredRepeat = false;
+        foreach (var entry in unmatched.Where(entry => !Excluded(entry)))
+        {
+            var identity = PlaylistSyncItem.From(entry).Identity;
+            if (ConsumeUnbound(identity)) continue;
+            // The append checkpoint requires a new destination ID. Leave
+            // extra copies for full matching after the hold is lifted.
+            if (represented.Add(identity)) candidates.Add(entry);
+            else deferredRepeat = true;
+        }
+        return (candidates, deferredRepeat);
+
+        bool Excluded(PlaylistEntry entry) => protectedEntries.Contains(entry.Id)
+            || entry.TrackObservationId is { } source && read.ProtectedYouTubeObservations?.Contains(source) == true
+            || entry.TrackObservation?.MatchStatus == TrackMatchingStatuses.NotMusic;
+
+        bool ConsumeUnbound(string identity)
+        {
+            if (unbound.GetValueOrDefault(identity) == 0) return false;
+            unbound[identity]--;
+            return true;
+        }
     }
 
     private async Task<AdditionPlan?> MatchAdditionsAsync(Playlist playlist, LinkRead read,
@@ -350,19 +387,26 @@ public sealed partial class PlaylistSyncCoordinator
         var now = clock.GetUtcNow();
         if (playlist.SyncLeaseId is null) throw PlaylistWritePreflight.RemoteChanged();
         var savedChoices = db.Entry(link).Property(item => item.MatchingProgressJson).OriginalValue;
-        return from current in db.ServicePlaylistMappings
-            join snapshot in db.PlaylistSourceSnapshots on current.Id equals snapshot.MappingId
-            where snapshot.MappingId == link.Id && snapshot.Generation == read.SourceGeneration
+        var scope = from current in db.ServicePlaylistMappings
+            where current.Id == link.Id
                 && current.UserId == playlist.UserId && current.PlaylistId == playlist.Id
                 && current.State == "active" && current.Service == link.Service && current.SyncMode == link.SyncMode
                 && current.ServicePlaylistId == link.ServicePlaylistId && current.ExternalAccountId == link.ExternalAccountId
                 && current.ConnectedServiceAccountId == link.ConnectedServiceAccountId && current.PendingWriteJson == pendingIntent
                 && current.MatchingProgressJson == savedChoices && current.BaselineJson == link.BaselineJson
                 && current.ConnectedServiceAccount!.ConnectionState == "connected"
-                && current.ConnectedServiceAccount.TokenVersion == snapshot.TokenVersion
                 && current.ConnectedServiceAccount.ExternalAccountId == link.ExternalAccountId
                 && current.Playlist!.SyncRevision == revision && current.Playlist.SyncLeaseId == playlist.SyncLeaseId
                 && current.Playlist.SyncLeaseExpiresAt > now
+            select current;
+        // Direct providers do not publish snapshots. Captured reads also need
+        // the exact generation and credential version used for planning.
+        if (read.Source is { Capture: null, Generation: var generation } && generation == Guid.Empty)
+            return scope;
+        return from current in scope
+            join snapshot in db.PlaylistSourceSnapshots on current.Id equals snapshot.MappingId
+            where snapshot.Generation == read.SourceGeneration
+                && current.ConnectedServiceAccount!.TokenVersion == snapshot.TokenVersion
             select current;
     }
 }

@@ -137,6 +137,7 @@ public sealed partial class YouTubePlaylistWriterTests
             }
             return snapshot with
             {
+                CapturedAccount = new(account, PlatformId, account.ExpectedExternalAccountId!, 0),
                 Tracks = raw.Select(item => item.ReadScope is not null ? item : item with
                 {
                     TrackId = item.IsAvailable || unavailableHasTrack ? tracks[item.ExternalId] : null

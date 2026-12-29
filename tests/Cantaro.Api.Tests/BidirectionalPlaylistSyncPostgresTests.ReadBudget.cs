@@ -29,6 +29,8 @@ public sealed partial class BidirectionalPlaylistSyncPostgresTests
         Assert.DoesNotContain(commands, command => command.Context != coordinator && command.IsReceiptRead);
         Assert.DoesNotContain(commands, command => command.IsSelect && !command.IsReceiptRead
             && command.Mentions("AcceptedExternalId"));
+        Assert.DoesNotContain(commands, command => command.IsSingleProviderCatalogLookup);
+        Assert.DoesNotContain(commands, command => command.IsSingleTrackGraphLookup);
     }
 
     private async Task AssertCheapStatusAndQueueAsync(ServiceProvider services, IDataProtectionProvider protection,
@@ -109,6 +111,10 @@ public sealed partial class BidirectionalPlaylistSyncPostgresTests
         public bool IsEntryIdLookup => Regex.IsMatch(Sql, @"(?s)FROM ""PlaylistEntries"" AS (\w+).*?\b\1\.""Id"" = (?:ANY \()?@");
         public bool IsEntryObservationRead => IsSelect && Mentions("PlaylistEntries") && Mentions("TrackObservations") && !Mentions("Tracks");
         public bool IsObservationLookup => IsSelect && Sql.Contains("FROM \"TrackObservations\"", StringComparison.Ordinal);
+        public bool IsSingleProviderCatalogLookup => IsSelect
+            && Regex.IsMatch(Sql, @"FROM ""ProviderCatalogItems"" AS (\w+)\s+WHERE \1\.""SourceType"" = (?:@\w+|'spotify') AND \1\.""ExternalId"" = @");
+        public bool IsSingleTrackGraphLookup => IsSelect && Mentions("ProviderCatalogItems") && Mentions("TrackArtistCredits")
+            && Regex.IsMatch(Sql, @"FROM ""Tracks"" AS (\w+)\s+WHERE \1\.""Id"" = @");
         public bool IsLockRead => Sql.Contains("FOR UPDATE", StringComparison.Ordinal) || Sql.Contains("FOR NO KEY UPDATE", StringComparison.Ordinal);
         public bool IsOccurrenceCte => Sql.StartsWith("WITH ", StringComparison.Ordinal) && Mentions("PlaylistSourceOccurrences");
 

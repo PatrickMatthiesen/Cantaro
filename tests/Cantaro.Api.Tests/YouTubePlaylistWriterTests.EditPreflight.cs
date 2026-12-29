@@ -164,6 +164,7 @@ public sealed partial class YouTubePlaylistWriterTests
         private int _revision;
         public string? Drift { get; set; }
         public string? UnavailableVideo { get; init; }
+        public Func<string, string?>? InsertReplyId { get; init; }
         public List<string> Calls { get; } = [];
         public List<string> Targets { get; } = [];
         public List<string> Videos { get; } = [];
@@ -263,7 +264,7 @@ public sealed partial class YouTubePlaylistWriterTests
                         Inserts.Add((video, position));
                         _slots.Insert(position, slot);
                         _revision++;
-                        return Json(new { id = slot.Id });
+                        return Json(new { id = InsertReplyId is null ? slot.Id : InsertReplyId(slot.Id) });
                     }
                 default:
                     throw new InvalidOperationException($"Unexpected request {request.Method} {uri}.");

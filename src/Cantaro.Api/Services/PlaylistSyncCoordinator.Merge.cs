@@ -74,7 +74,8 @@ public sealed partial class PlaylistSyncCoordinator
                         baseline = baseline with
                         {
                             Items = PlaylistSyncMerge.PreserveAcknowledgedOrder(
-                                previous, read.Items, baseline.Items, playlist.AllowDuplicateTracks || read.PreserveRepeatedItems)
+                                previous, read.Items, baseline.Items, playlist.AllowDuplicateTracks
+                                    || read.HasOpaqueSpotifySlots && read.PreserveRepeatedItems)
                         };
                     }
                     await PlaylistReceiptStore.StageAsync(db, read.Link, baseline, ct);
@@ -192,6 +193,7 @@ public sealed partial class PlaylistSyncCoordinator
             .Select(slot => slot.ReadScope?.Held).OfType<PlaylistHeldMatch>().ToArray();
         public List<PlaylistDeferredRemoval>? DeferredRemovals { get; set; }
         public bool PreserveRepeatedItems { get; init; }
+        public bool ReplaceReviewedRepeats { get; init; }
         public bool HasOpaqueSpotifySlots => Link.Service == "spotify" && Snapshot.Tracks.Any(slot => !slot.IsAvailable);
         public bool OrderConflict { get; set; }
         public bool ClearedOrderConflict { get; set; }
@@ -213,7 +215,7 @@ public sealed partial class PlaylistSyncCoordinator
         public string? LimitedSyncIssue
             => HasOpaqueSpotifySlots ? PlaylistSyncIssue.UnavailableItems
                 : OrderConflict && DeferSpotifyOrder ? PlaylistSyncIssue.VerificationPending
-                : RecordingIssue ?? (PreserveRepeatedItems ? PlaylistSyncIssue.RepeatedItems
+                : RecordingIssue ?? (PreserveRepeatedItems && Link.SyncMode != "import_only" ? PlaylistSyncIssue.RepeatedItems
                     : DeferSpotifyOrder ? PlaylistSyncIssue.VerificationPending
                     : DeferredRemovals is { Count: > 0 } ? PlaylistSyncIssue.LinkedRecordingConflict : null);
         public bool KeepYouTubeSurvivorOrder => YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
@@ -298,6 +300,7 @@ public sealed partial class PlaylistSyncCoordinator
             {
                 OrderConflict = OrderConflict, YouTubeRecovery = YouTubeRecovery,
                 PreserveRepeatedItems = PreserveRepeatedItems,
+                ReplaceReviewedRepeats = ReplaceReviewedRepeats,
                 DeferredRemovals = DeferredRemovals,
                 HeldRecordings = HeldMatches.Length == 0 ? null
                     : HeldMatches.ToDictionary(match => match.Receipt.DestinationBinding!.EntryId, match => match.CandidateTrackId),

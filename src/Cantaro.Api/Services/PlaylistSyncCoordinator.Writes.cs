@@ -324,10 +324,10 @@ public sealed partial class PlaylistSyncCoordinator
                         : null
                 }
             };
-            link.PendingWriteJson = pending.Serialize();
-            await db.SaveChangesAsync(ct);
+            await InstallIntentAsync(playlist, read, revision, pending, ct, link.PendingWriteJson);
             if (writer is not null)
             {
+                var youtubeMutationStarted = false;
                 try
                 {
                     if (spotify is not null)
@@ -337,16 +337,29 @@ public sealed partial class PlaylistSyncCoordinator
                             beforeSend: offset => SaveSpotifySendStateAsync(true, offset),
                             onRejected: () => SaveSpotifySendStateAsync(false));
                     }
-                    else if (writer is YouTubePlaylistWriter youtube && retainedYouTubeOccurrences is { Count: > 0 })
+                    else if (writer is YouTubePlaylistWriter youtube)
                         await youtube.ReconcileKeepingOccurrencesAsync(read.Account, link.ServicePlaylistId, writableIds,
-                            fresh, retainedYouTubeOccurrences, ct);
+                            fresh, retainedYouTubeOccurrences, ct, BeforeYouTubeSendAsync,
+                            id => SaveCheckpointAsync(pending.TrackWrite! with
+                            {
+                                YouTubeInsertion = pending.TrackWrite!.YouTubeInsertion! with { ReturnedId = id }
+                            }));
                     else if (recovery is null)
                         await writer.ReconcileAsync(read.Account, link.ServicePlaylistId, writableIds, fresh, ct);
                     else
                         throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
                 }
+                catch (PlatformApiException ex) when (ex.StatusCode is 400 or 401 or 403 or 404 or 422 or 429
+                    && pending.TrackWrite?.YouTubeInsertion is { ReturnedId: null } rejected)
+                {
+                    // A rejection permits a retry only after the next complete
+                    // read proves that the attempted insertion did not land.
+                    await SaveCheckpointAsync(pending.TrackWrite with { YouTubeInsertion = rejected with { Rejected = true } });
+                    throw;
+                }
                 catch (PlatformApiException ex) when (ex.Code == "remote_changed"
-                    && recovery is null && pending.TrackWrite is { SpotifyCheckpoint: null, SpotifyBatchInFlight: not true })
+                    && !youtubeMutationStarted && recovery is null
+                    && pending.TrackWrite is { SpotifyCheckpoint: null, SpotifyBatchInFlight: not true })
                 {
                     // The initial snapshot rejection happened before any mutations.
                     link.PendingWriteJson = null;
@@ -363,9 +376,20 @@ public sealed partial class PlaylistSyncCoordinator
                     await db.SaveChangesAsync(CancellationToken.None);
                 }
                 verified = await RefreshForWriteAsync(playlist, read, ct);
+
+                async Task BeforeYouTubeSendAsync(YouTubeReconcileInsertion? insertion, CancellationToken token)
+                {
+                    if (insertion is null)
+                        await RequireCurrentIntentAsync(playlist, read, revision, token);
+                    else
+                        await InstallRequestAsync(pending.TrackWrite! with { YouTubeInsertion = insertion }, token);
+                    youtubeMutationStarted = true;
+                }
             }
             VerifyTracks(verified);
-            if (pending.TrackWrite!.SpotifyCheckpoint is not null
+            if (pending.TrackWrite!.YouTubeInsertion is { } inserted && !inserted.IsVisible(link, read.Account, verified))
+                throw PlaylistWritePreflight.RemoteChanged();
+            if (pending.TrackWrite.SpotifyCheckpoint is not null
                 && !MatchesSpotifyCheckpoint(pending.TrackWrite, link, read.Account, verified))
                 throw PlaylistWritePreflight.RemoteChanged();
             link.PendingWriteJson = (pending with
@@ -382,12 +406,15 @@ public sealed partial class PlaylistSyncCoordinator
             {
                 var write = pending.TrackWrite!;
                 var previous = write.SpotifyCheckpoint?.Revision ?? fresh.Revision;
-                return SaveSpotifyWriteAsync(write with
+                var next = write with
                 {
                     SpotifyBatchInFlight = inFlight,
-                    SpotifyAppendInFlight = appendOffset is { } offset && !string.IsNullOrWhiteSpace(previous)
-                        ? new(read.Account, link.Id, link.ServicePlaylistId, offset, previous) : null
-                });
+                    SpotifyRequest = inFlight && !string.IsNullOrWhiteSpace(previous)
+                        ? new(read.Account, link.Id, link.ServicePlaylistId,
+                            appendOffset ?? Math.Min(write.Target.Length, ISpotifyPlaylistBatchWriter.BatchSize),
+                            previous, appendOffset is null) : null
+                };
+                return inFlight ? InstallRequestAsync(next, ct) : SaveCheckpointAsync(next);
             }
 
             Task SaveSpotifyCheckpointAsync(int offset, string snapshot)
@@ -404,16 +431,23 @@ public sealed partial class PlaylistSyncCoordinator
                     link.AttemptCount = 0;
                 }
                 pending = pending with { Items = desiredMembers };
-                return SaveSpotifyWriteAsync(write with
+                return SaveCheckpointAsync(write with
                 {
                     SpotifyBatchInFlight = false,
-                    SpotifyAppendInFlight = null,
+                    SpotifyRequest = null,
                     SpotifyCheckpoint = new(read.Account, link.Id, link.ServicePlaylistId, offset, snapshot)
                         { BeforeFinalBatch = beforeFinalBatch }
                 });
             }
 
-            Task SaveSpotifyWriteAsync(PlaylistTrackWrite write)
+            async Task InstallRequestAsync(PlaylistTrackWrite write, CancellationToken token)
+            {
+                var sending = pending with { TrackWrite = write };
+                await InstallIntentAsync(playlist, read, revision, sending, token, link.PendingWriteJson);
+                pending = sending;
+            }
+
+            Task SaveCheckpointAsync(PlaylistTrackWrite write)
             {
                 pending = pending with { TrackWrite = write };
                 link.PendingWriteJson = pending.Serialize();

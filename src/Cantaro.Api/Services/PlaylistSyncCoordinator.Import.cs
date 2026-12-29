@@ -90,10 +90,11 @@ public sealed partial class PlaylistSyncCoordinator
         bool retainRepeats)
     {
         var members = DeferUnavailableMembership(link, snapshot, previous, incoming).Acknowledged;
+        var repeats = !playlist.AllowDuplicateTracks && members.DistinctBy(item => item.Identity).Count() < members.Count;
         return new(members, snapshot.Revision)
         {
-            PreserveRepeatedItems = retainRepeats && !playlist.AllowDuplicateTracks
-                && members.DistinctBy(item => item.Identity).Count() < members.Count
+            PreserveRepeatedItems = retainRepeats && repeats,
+            ReplaceReviewedRepeats = !retainRepeats && repeats
         };
     }
 

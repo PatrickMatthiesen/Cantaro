@@ -7,7 +7,7 @@ public sealed partial class PlaylistSyncCoordinator
     // An observed occurrence can be moved without giving it export permission.
     // Only a fully matched projection is eligible for a full-list write.
     private sealed record PlaylistChanges(PlaylistSlotPlan? Slots, AdditionPlan Additions, bool Limited,
-        MatchedPlaylist? Projection = null, bool DeferredRepeatedRemoval = false);
+        MatchedPlaylist? Projection = null, bool DeferredRepeatedEdit = false);
 
     private async Task ApplyChangesAsync(Playlist playlist, LinkRead read, HashSet<Guid> protectedEntries,
         List<PlaylistEntry> entries, CancellationToken ct)
@@ -32,10 +32,21 @@ public sealed partial class PlaylistSyncCoordinator
         }
         var latest = read.Snapshot;
         var additions = plan.Additions;
+        var more = additions.More;
         if (additions.Additions.Count > 0)
         {
             if (await AppendAsync(playlist, read, additions, revision, ct) is not { } appended) return;
             latest = appended;
+            if (!more && plan.Limited && plan.Slots is not null && CanMoveSlots(read)
+                && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots
+                && !latest.Tracks.Any(slot => IsOpaqueUnavailableId(slot.ExternalId)))
+            {
+                // Continue only if the verified membership admits a targeted
+                // move. The next merge plans it against a fresh snapshot.
+                var accepted = await PlaylistReceiptStore.ReadAsync(db, link, ct);
+                more = accepted is not null && PlaylistSlotPlan.Create(link, latest, [], accepted.Items, entries,
+                    protectedEntries, allowMoves: true).Edits.Count > 0;
+            }
         }
         if (link.SyncMode != "import_only" && link.DesiredName is { } desired)
             await ApplyApprovedNameAsync(playlist, read, latest, desired, revision, ct);
@@ -43,16 +54,16 @@ public sealed partial class PlaylistSyncCoordinator
         // The planner protects disputed slots on every service. Report an
         // issue only on a copy that still needs a decision or a deferred edit.
         var issue = plan.Limited ? read.LimitedSyncIssue : null;
-        if (issue is null && plan.DeferredRepeatedRemoval && protectedEntries.Count > 0)
+        if (issue is null && plan.DeferredRepeatedEdit && protectedEntries.Count > 0)
             issue = PlaylistSyncIssue.LinkedRecordingConflict;
-        if (issue is null && !read.OrderConflict && !additions.More) link.CanonicalRevision = revision;
+        if (issue is null && !read.OrderConflict && !more && !plan.DeferredRepeatedEdit) link.CanonicalRevision = revision;
         link.UnresolvedCount = additions.Unresolved;
         link.LastSyncedAt = clock.GetUtcNow();
-        link.LastSyncStatus = additions.More ? "pending" : read.OrderConflict ? "order_conflict"
+        link.LastSyncStatus = more ? "pending" : read.OrderConflict ? "order_conflict"
             : issue is not null || additions.Unresolved > 0 ? "partial" : "success";
         link.LastSyncIssueCode = issue;
         if (!read.OrderConflict) link.LastError = null;
-        link.NextAttemptAt = additions.More ? clock.GetUtcNow().AddSeconds(1) : null;
+        link.NextAttemptAt = more ? clock.GetUtcNow().AddSeconds(1) : null;
         link.AttemptCount = 0;
         link.MatchingProcessedCount = 0;
         link.MatchingTotalCount = 0;
@@ -100,8 +111,7 @@ public sealed partial class PlaylistSyncCoordinator
         if (canPlanSlots)
         {
             slots = PlaylistSlotPlan.Create(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
-                protectedEntries, !read.OrderConflict && !read.KeepYouTubeSurvivorOrder
-                    && (link.Service != "spotify" || read.Deferred.Count == 0), repeatedRemovals);
+                protectedEntries, CanMoveSlots(read), repeatedRemovals);
             if (read.YouTubeRecovery != YouTubeRecoveryMode.None && slots.Edits.Any(edit => edit.MoveTo is null))
                 throw PlaylistWritePreflight.RemoteChanged();
         }
@@ -109,15 +119,16 @@ public sealed partial class PlaylistSyncCoordinator
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
         int? insertAt = null;
         var laterGaps = false;
-        var candidates = limited ? MissingEntries(read, entries, protectedEntries)
-            : VerifiedAdditions(read, slots, entries, progress, out insertAt, out laterGaps);
+        var (candidates, deferredRepeatedAddition) = limited
+            ? MissingEntries(read, entries, protectedEntries, playlist.AllowDuplicateTracks)
+            : (VerifiedAdditions(read, slots, entries, progress, out insertAt, out laterGaps), false);
         if (candidates is not null)
         {
             if (slots?.More == true) return new(slots, new([], 0, true), limited);
             var additions = await MatchAdditionsAsync(playlist, read, protectedEntries, candidates, progress, limited, ct);
             if (additions is not null)
                 return new(slots, additions with { InsertAt = insertAt, More = additions.More || laterGaps }, limited,
-                    DeferredRepeatedRemoval: deferredRepeatedRemoval);
+                    DeferredRepeatedEdit: deferredRepeatedRemoval || deferredRepeatedAddition);
         }
 
         // A changed identity, deliberate duplicate, legacy recovery, or a
@@ -125,6 +136,9 @@ public sealed partial class PlaylistSyncCoordinator
         var projection = await MatchPlaylistAsync(playlist, read, entries, ct);
         return projection is null ? null : new(null, new([], 0, false), false, projection);
     }
+
+    private static bool CanMoveSlots(LinkRead read) => !read.OrderConflict && !read.KeepYouTubeSurvivorOrder
+        && (read.Link.Service != "spotify" || read.Deferred.Count == 0);
 
     private List<PlaylistEntry>? VerifiedAdditions(LinkRead read, PlaylistSlotPlan? slots,
         List<PlaylistEntry> entries, Dictionary<Guid, PlaylistMatchingResult> progress, out int? insertAt, out bool laterGaps)

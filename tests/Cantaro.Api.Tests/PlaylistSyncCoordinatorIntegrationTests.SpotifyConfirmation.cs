@@ -358,7 +358,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         if (legacy)
         {
             scenario.Mapping("spotify").PendingWriteJson = (intent with
-                { TrackWrite = write with { SpotifyBatchInFlight = null, SpotifyAppendInFlight = null } }).Serialize();
+                { TrackWrite = write with { SpotifyBatchInFlight = null, SpotifyRequest = null } }).Serialize();
             await scenario.SaveAsync();
         }
         var failed = await ReadConfirmationLinkAsync(scenario);

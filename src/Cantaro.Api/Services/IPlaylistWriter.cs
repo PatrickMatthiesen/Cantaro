@@ -29,6 +29,8 @@ public interface IPlaylistWriter
 
 internal interface ISpotifyPlaylistBatchWriter : IPlaylistWriter
 {
+    const int BatchSize = 100;
+
     Task ReconcileBatchesAsync(
         PlatformAccountContext account,
         string playlistId,

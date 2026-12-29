@@ -104,6 +104,57 @@ public sealed class PlaylistFreshSyncTests(ITestOutputHelper output) : PlaylistU
     }
 
     [Theory]
+    [InlineData("spotify")]
+    [InlineData("youtube")]
+    public async Task NewRepeatOnThePlatformSurvivesAnEarlierSyncWithNoRepeats(string service)
+    {
+        await using var scenario = await Scenario.CreateAsync(service, output);
+        var source = scenario.Provider;
+        source.SetSlots("first", "second");
+        var id = await scenario.Coordinator(scenario.Db).ImportAsync(source.Account.Context, service, RemoteId, default);
+        await using var db = scenario.NewContext();
+        await AssertRepeatPreservesAsync(scenario, db, id, source.Remote);
+
+        source.SetSlotsAtRevision("repeated", "first", "second", "first");
+        await AssertRepeatPreservesAsync(scenario, db, id, source.Remote);
+        var link = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.Equal(PlaylistSyncIssue.RepeatedItems, link.LastSyncIssueCode);
+        Assert.True((await PlaylistReceiptStore.ReadAsync(db, link, default))!.PreserveRepeatedItems);
+        await AssertRepeatPreservesAsync(scenario, db, id, source.Remote);
+    }
+
+    [Theory]
+    [InlineData("spotify")]
+    [InlineData("youtube")]
+    public async Task UseCantaroOnlyAuthorizesTheRepeatsInTheReviewedCopy(string service)
+    {
+        await using var scenario = await Scenario.CreateAsync(service, output);
+        var source = scenario.Provider;
+        source.SetSlots("first", "first");
+        var playlist = scenario.AddPlaylist();
+        var link = scenario.AddLink(playlist, "paused");
+        link.InitialMode = "cantaro";
+        scenario.AddEntry(playlist, 0, AddSource(scenario.Db, service, "first"));
+        await scenario.Db.SaveChangesAsync();
+        await scenario.Coordinator(scenario.Db).InitializeLinkAsync(UserId, playlist.Id, link.Id, "cantaro", default);
+
+        await using var db = scenario.NewContext();
+        await scenario.Coordinator(db).RunAsync(UserId, playlist.Id, service, default, readOnly: true);
+        var reviewed = Assert.IsType<PlaylistSyncBaseline>(await PlaylistReceiptStore.ReadAsync(db,
+            await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(), default));
+        Assert.True(reviewed.ReplaceReviewedRepeats);
+        Assert.False(reviewed.PreserveRepeatedItems);
+
+        // Even a new occurrence with unchanged playlist metadata needs protection.
+        source.SetSlots("first", "first", "first");
+        await AssertRepeatPreservesAsync(scenario, db, playlist.Id, source.Remote);
+        var updated = Assert.IsType<PlaylistSyncBaseline>(await PlaylistReceiptStore.ReadAsync(db,
+            await db.ServicePlaylistMappings.AsNoTracking().SingleAsync(), default));
+        Assert.False(updated.ReplaceReviewedRepeats);
+        Assert.True(updated.PreserveRepeatedItems);
+    }
+
+    [Theory]
     [InlineData("spotify", false)]
     [InlineData("youtube", false)]
     [InlineData("spotify", true)]
