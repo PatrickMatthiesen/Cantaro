@@ -1670,6 +1670,7 @@ public sealed partial class PlaylistMultiSourceSyncTests : PlaylistUnmatchedRevi
         public long TokenVersion { get; }
         public PlatformAccountContext Account { get; }
         public PlaylistRemoteSnapshot Remote { get; private set; }
+        public PlaylistRemoteSnapshot? DelayedSnapshot { get; set; }
         public bool ReturnIncompleteCapture { get; set; }
         public PlatformApiException? ThrowOnNextCapture { get; set; }
         public bool FailMaterialization { get; set; }
@@ -1724,7 +1725,7 @@ public sealed partial class PlaylistMultiSourceSyncTests : PlaylistUnmatchedRevi
             }
             var membership = ReturnIncompleteCapture
                 ? Remote with { IsComplete = false, Tracks = Remote.Tracks.Take(100).ToArray(), UnavailableItemCount = 0 }
-                : Remote;
+                : DelayedSnapshot ?? Remote;
             return Task.FromResult(new PlaylistCapturedRead(new(account, PlatformId, Link.ExternalAccountId, TokenVersion),
                 membership, MaterializeAsync));
 

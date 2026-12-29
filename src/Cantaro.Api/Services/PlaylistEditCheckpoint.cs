@@ -38,11 +38,31 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
         PlaylistSyncBaseline before, PlaylistSyncBaseline pending, PlaylistRemoteSnapshot actual,
         PlaylistAppendCheckpoint? followUp = null)
     {
+        if (pending.TrackWrite is not { Edit: { } edit } write
+            || ConfirmedOrder(link, account, before.ProviderRevision, pending, actual, followUp) is not { } confirmed)
+            return null;
+        return edit.Project(before, write.Before, confirmed, actual.Revision);
+    }
+
+    internal bool ShowsOriginalYouTubeSlots(PlaylistTrackWrite write, PlaylistRemoteSnapshot actual)
+        => SlotIds is not null && SlotIds.Length == write.Before.Length && actual.Tracks.Count >= SlotIds.Length
+            && Matches("youtube", write.Before, Enumerable.Range(0, SlotIds.Length).ToList(), actual);
+
+    internal static bool MatchesCompletedEdit(ServicePlaylistMapping link, PlatformAccountContext account,
+        PlaylistSyncBaseline pending, PlaylistRemoteSnapshot actual)
+        => pending.TrackWrite?.Edit is { Steps: { } steps } edit && edit.Completed == steps.Length
+            && ConfirmedOrder(link, account, PlaylistReceiptStore.Header(link)?.ProviderRevision,
+                pending, actual, null) is not null;
+
+    private static int[]? ConfirmedOrder(ServicePlaylistMapping link, PlatformAccountContext account,
+        string? beforeRevision, PlaylistSyncBaseline pending, PlaylistRemoteSnapshot actual,
+        PlaylistAppendCheckpoint? followUp)
+    {
         if (pending.TrackWrite is not { Edit: { } edit, Append: null, SpotifyCheckpoint: null, Completed: false } write
             || edit.MappingId != link.Id || edit.Account != account || edit.PlaylistId != link.ServicePlaylistId
             || account.ExpectedExternalAccountId != link.ExternalAccountId || string.IsNullOrEmpty(link.ExternalAccountId)
             || !PlaylistDestinationIdentityEvidence.IsCurrentAccount(link, account, link.Service)
-            || pending.ProviderRevision != before.ProviderRevision || string.IsNullOrWhiteSpace(pending.ProviderRevision)
+            || pending.ProviderRevision != beforeRevision || string.IsNullOrWhiteSpace(pending.ProviderRevision)
             || write.Before is null || write.Target is null || write.Unavailable is null || edit.SlotIds is null
             || edit.UnavailablePositions is null || edit.Steps is not { Length: > 0 } steps
             || steps.Length > (link.Service == "youtube" ? 25 : 100) || (uint)edit.Completed > steps.Length
@@ -91,7 +111,7 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
             for (var i = 0; i < order.Count; i++)
                 if (write.Target[i] != ProjectedId(link.Service, write.Before[order[i]], i)) return null;
         }
-        return edit.Project(before, write.Before, confirmed, actual.Revision);
+        return confirmed;
     }
 
     internal static string ProjectedId(string service, string externalId, int position)

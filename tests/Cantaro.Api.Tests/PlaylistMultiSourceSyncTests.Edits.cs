@@ -7,6 +7,70 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class PlaylistMultiSourceSyncTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Sync_YouTubeSlotRemovalReaddedAtSamePositionKeepsTheNewItem(bool staleFirst, bool bothVisible)
+    {
+        await using var scenario = await Scenario.CreateAsync(slotWriters: true, cleanMembership: true);
+        var youtube = Assert.IsType<SlotSource>(scenario.YouTube);
+        var last = scenario.OriginalEntries[^1];
+        var before = youtube.Remote;
+        var removed = before.Tracks[^1];
+        await using (var db = scenario.Scope.NewContext())
+            Assert.True(await new MusicLibraryQueryService(db).RemoveEntryFromPlaylistAsync(last.Id,
+                scenario.Scope.Playlist.Id, scenario.Scope.UserId, default));
+        youtube.AfterEdit = _ =>
+        {
+            youtube.AddFromProvider(new TrackObservation
+            {
+                SourceType = "youtube", ExternalId = removed.ExternalId, MatchStatus = TrackMatchingStatuses.Matched
+            });
+            if (staleFirst)
+                youtube.DelayedSnapshot = !bothVisible ? before : before with
+                {
+                    Tracks = [.. before.Tracks, youtube.Remote.Tracks[^1] with { Position = before.Tracks.Count }]
+                };
+            return Task.CompletedTask;
+        };
+
+        await scenario.RunAsync("youtube");
+
+        Assert.Equal(SlotIdentity(removed), Assert.Single(youtube.Edits).Target);
+        var replacement = youtube.Remote.Tracks[^1];
+        Assert.NotEqual(removed.RemoteItemId, replacement.RemoteItemId);
+        var pending = await scenario.MappingAsync(youtube);
+        Assert.Equal("pending", pending.LastSyncStatus);
+        if (staleFirst)
+        {
+            Assert.Equal("verifying_changes", pending.LastSyncIssueCode);
+            Assert.NotNull(PlaylistSyncBaseline.Parse(pending.PendingWriteJson)?.TrackWrite?.Edit);
+            youtube.DelayedSnapshot = null;
+        }
+        else
+        {
+            Assert.Null(pending.LastSyncIssueCode);
+            Assert.Null(pending.PendingWriteJson);
+        }
+        youtube.AfterEdit = null;
+
+        await scenario.RunAsync("youtube");
+
+        var confirmed = await scenario.MappingAsync(youtube);
+        Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastSyncIssueCode ?? confirmed.LastError);
+        Assert.Null(confirmed.PendingWriteJson);
+        Assert.Equal(replacement.RemoteItemId, (await scenario.ReceiptAsync(confirmed)).Items[^1].RemoteItemId);
+        var merged = await scenario.EntriesAsync();
+        Assert.Equal(scenario.OriginalEntries[..^1], merged[..^1]);
+        Assert.Equal(last.TrackId, merged[^1].TrackId);
+        await scenario.RunAsync("youtube");
+        Assert.Equal(merged, await scenario.EntriesAsync());
+        Assert.Single(youtube.Edits);
+        Assert.Empty(youtube.Appends);
+        Assert.Empty(youtube.UnexpectedOperations);
+    }
+
     [PostgresTheory]
     [InlineData("spotify", true, false)]
     [InlineData("youtube", true, false)]

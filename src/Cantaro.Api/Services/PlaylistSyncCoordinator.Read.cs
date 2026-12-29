@@ -278,14 +278,24 @@ public sealed partial class PlaylistSyncCoordinator
         var fullWrite = write.Append is null && write.Edit is null;
         if (fullWrite && !write.Unavailable.SequenceEqual(UnavailableTrackIds(snapshot))) return;
         var visible = fullWrite ? ReadableTrackIds(snapshot) : snapshot.Tracks.Select(item => item.ExternalId).ToArray();
-        var previousStep = fullWrite && write.YouTubeStep?.MatchesBefore(link, account, snapshot) == true;
+        // A fresh phone addition can appear before YouTube hides a deleted item.
+        var previousStep = fullWrite
+            ? write.YouTubeStep?.MatchesBefore(link, account, snapshot) == true
+            : write.Edit?.ShowsOriginalYouTubeSlots(write, snapshot) == true;
         if (!previousStep && visible.SequenceEqual(write.Target)) return;
         var partialAddition = visible.Length > write.Before.Length && visible.Length < write.Target.Length
             && visible.AsSpan(0, write.Before.Length).SequenceEqual(write.Before)
             && write.Target.AsSpan(0, visible.Length).SequenceEqual(visible);
-        if (previousStep || visible.SequenceEqual(write.Before) || partialAddition
-            || fullWrite && IsCompatiblePartialWrite(write.Before, write.Target, visible))
-            throw new PlatformApiException("youtube_changes_not_visible", PlaylistSyncIssue.UnverifiedChangeMessage, 503);
+        var looksStale = previousStep || visible.SequenceEqual(write.Before) || partialAddition
+            || fullWrite && IsCompatiblePartialWrite(write.Before, write.Target, visible);
+        if (!looksStale) return;
+
+        // A phone can re-add a removed video in the very same position. Only
+        // the playlist item IDs distinguish that edit from the old video list.
+        if (!previousStep && (fullWrite
+            ? write.YouTubeStep?.IndependentAdditions(link, account, write, snapshot) is not null
+            : PlaylistEditCheckpoint.MatchesCompletedEdit(link, account, pending, snapshot))) return;
+        throw new PlatformApiException("youtube_changes_not_visible", PlaylistSyncIssue.UnverifiedChangeMessage, 503);
     }
 
     private async Task<PlaylistRemoteSnapshot> RefreshForWriteAsync(Playlist playlist, LinkRead read, CancellationToken ct)
