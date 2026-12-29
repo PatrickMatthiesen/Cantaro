@@ -342,7 +342,7 @@ public sealed partial class PlaylistSyncCoordinator
                             fresh, retainedYouTubeOccurrences, ct, BeforeYouTubeSendAsync,
                             id => SaveCheckpointAsync(pending.TrackWrite! with
                             {
-                                YouTubeInsertion = pending.TrackWrite!.YouTubeInsertion! with { ReturnedId = id }
+                                YouTubeStep = pending.TrackWrite!.YouTubeStep! with { ReturnedId = id }
                             }));
                     else if (recovery is null)
                         await writer.ReconcileAsync(read.Account, link.ServicePlaylistId, writableIds, fresh, ct);
@@ -350,11 +350,11 @@ public sealed partial class PlaylistSyncCoordinator
                         throw new PlatformApiException("interrupted_playlist_write", InterruptedWriteMessage, 409);
                 }
                 catch (PlatformApiException ex) when (ex.StatusCode is 400 or 401 or 403 or 404 or 422 or 429
-                    && pending.TrackWrite?.YouTubeInsertion is { ReturnedId: null } rejected)
+                    && pending.TrackWrite?.YouTubeStep is { AfterSlots: null, ReturnedId: null } rejected)
                 {
                     // A rejection permits a retry only after the next complete
                     // read proves that the attempted insertion did not land.
-                    await SaveCheckpointAsync(pending.TrackWrite with { YouTubeInsertion = rejected with { Rejected = true } });
+                    await SaveCheckpointAsync(pending.TrackWrite with { YouTubeStep = rejected with { Rejected = true } });
                     throw;
                 }
                 catch (PlatformApiException ex) when (ex.Code == "remote_changed"
@@ -377,17 +377,25 @@ public sealed partial class PlaylistSyncCoordinator
                 }
                 verified = await RefreshForWriteAsync(playlist, read, ct);
 
-                async Task BeforeYouTubeSendAsync(YouTubeReconcileInsertion? insertion, CancellationToken token)
+                async Task BeforeYouTubeSendAsync(YouTubeReconcileStep step, CancellationToken token)
                 {
-                    if (insertion is null)
-                        await RequireCurrentIntentAsync(playlist, read, revision, token);
-                    else
-                        await InstallRequestAsync(pending.TrackWrite! with { YouTubeInsertion = insertion }, token);
+                    await InstallRequestAsync(pending.TrackWrite! with { YouTubeStep = step }, token);
                     youtubeMutationStarted = true;
                 }
             }
+            if (pending.TrackWrite!.YouTubeStep is { } receipt
+                && verified.Tracks.Count > writableIds.Length + unavailableIds.Length
+                && unavailableIds.SequenceEqual(UnavailableTrackIds(verified))
+                && receipt.IndependentAdditions(link, read.Account, pending.TrackWrite, verified) is not null)
+            {
+                // Keep the receipt until a fresh merge can import the new slots.
+                QueueFreshMerge(link, read.OrderConflict);
+                await db.SaveChangesAsync(CancellationToken.None);
+                return;
+            }
             VerifyTracks(verified);
-            if (pending.TrackWrite!.YouTubeInsertion is { } inserted && !inserted.IsVisible(link, read.Account, verified))
+            if (pending.TrackWrite.YouTubeStep is { } step
+                && !step.MatchesStep(link, read.Account, verified, accepted: true))
                 throw PlaylistWritePreflight.RemoteChanged();
             if (pending.TrackWrite.SpotifyCheckpoint is not null
                 && !MatchesSpotifyCheckpoint(pending.TrackWrite, link, read.Account, verified))

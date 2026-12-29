@@ -15,14 +15,14 @@ public sealed partial class YouTubePlaylistWriterTests
         var checkpointStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseCheckpoint = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancellation = new CancellationTokenSource();
-        var requests = new List<YouTubeReconcileInsertion>();
+        var requests = new List<YouTubeReconcileStep>();
 
         var write = writer.ReconcileKeepingOccurrencesAsync(Account, "owned", ["c", "a", "new", "new", "b"],
             wire.Capture(), null, cancellation.Token, (request, ct) =>
             {
                 Assert.Equal(cancellation.Token, ct);
-                wire.Calls.Add(request is null ? "check lease" : "save request");
-                if (request is not null) requests.Add(request);
+                wire.Calls.Add(request.AfterSlots is null ? "save insert" : "save edit");
+                requests.Add(request);
                 return Task.CompletedTask;
             }, async id =>
             {
@@ -44,17 +44,19 @@ public sealed partial class YouTubePlaylistWriterTests
             await write;
         }
 
-        Assert.Equal(["metadata", "items", "videos", "metadata", "check lease", "delete", "check lease", "move",
-            "save request", "insert", "ack inserted-0", "save request", "insert", "ack inserted-1"], wire.Calls);
+        Assert.Equal(["metadata", "items", "videos", "metadata", "save edit", "delete", "save edit", "move",
+            "save insert", "insert", "ack inserted-0", "save insert", "insert", "ack inserted-1"], wire.Calls);
         Assert.Equal([("new", 2), ("new", 3)], wire.Inserts);
         Assert.All(requests, request =>
         {
             Assert.Equal(Account, request.Account);
             Assert.Equal("owned", request.PlaylistId);
-            Assert.Equal("new", request.VideoId);
         });
-        Assert.Empty(requests[0].BeforeItemIds);
-        Assert.Equal(["inserted-0"], requests[1].BeforeItemIds);
+        Assert.Equal(requests[0].AfterSlots, requests[1].BeforeSlots);
+        Assert.Equal(requests[1].AfterSlots, requests[2].BeforeSlots);
+        Assert.All(requests.Skip(2), request => Assert.Equal("new", request.VideoId));
+        Assert.Empty(requests[2].BeforeItemIds);
+        Assert.Equal(["inserted-0"], requests[3].BeforeItemIds);
     }
 
     [Fact]
@@ -68,7 +70,7 @@ public sealed partial class YouTubePlaylistWriterTests
             writer.ReconcileKeepingOccurrencesAsync(Account, "owned", ["c", "a", "b"], client.Snapshot(), null, default,
                 (request, _) =>
                 {
-                    Assert.Null(request);
+                    Assert.NotNull(request.AfterSlots);
                     return client.WriteCount == 0 ? Task.CompletedTask : Task.FromException(leaseLost);
                 }));
 
@@ -84,7 +86,7 @@ public sealed partial class YouTubePlaylistWriterTests
         var writer = new YouTubePlaylistWriter(client);
         PlaylistRemoteSnapshot Capture() => client.Snapshot() with { CapturedAccount = new(Account, "youtube", "channel", 1) };
         var before = Capture();
-        YouTubeReconcileInsertion? saved = null;
+        YouTubeReconcileStep? saved = null;
         var receipts = new List<string>();
 
         var failure = await Assert.ThrowsAsync<PlatformApiException>(() =>
@@ -103,11 +105,9 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal("youtube_unavailable", failure.Code);
         Assert.Equal(1, client.InsertCount);
         Assert.Empty(receipts);
-        var request = Assert.IsType<YouTubeReconcileInsertion>(saved);
+        var request = Assert.IsType<YouTubeReconcileStep>(saved);
         Assert.Equal(["item-0"], request.BeforeItemIds);
         var link = ReconcileInsertionLink();
-        Assert.False(request.IsVisible(link, Account, before));
-        Assert.True(request.IsVisible(link, Account, Capture()));
         Assert.False(request.MatchesStep(link, Account, before));
         Assert.True((request with { Rejected = true }).MatchesStep(link, Account, before));
         Assert.True(request.MatchesStep(link, Account, Capture()));
@@ -152,26 +152,62 @@ public sealed partial class YouTubePlaylistWriterTests
         var wire = new EditWire(["video", "other", "video"]);
         var visible = wire.Capture();
         var link = ReconcileInsertionLink();
-        var request = new YouTubeReconcileInsertion(Account, "owned", "video", ["item-0"]);
+        var request = YouTubeReconcileStep.PrepareInsert(Account, "owned", "video",
+            [new("item-0", "video", 0), new("item-1", "other", 1)], 2);
         var confirmed = request with { ReturnedId = "item-2" };
 
-        Assert.True(confirmed.IsVisible(link, Account, visible));
-        Assert.False((request with { ReturnedId = "replacement" }).IsVisible(link, Account, visible));
-        Assert.False(request.IsVisible(link, Account, visible with { IsComplete = false }));
-        Assert.False(request.IsVisible(link, Account, visible with { Id = "foreign" }));
-        Assert.False(request.IsVisible(link, Account, visible with { CapturedAccount = null }));
+        Assert.True(confirmed.MatchesStep(link, Account, visible));
+        Assert.False((request with { ReturnedId = "replacement" }).MatchesStep(link, Account, visible));
+        Assert.False(request.MatchesStep(link, Account, visible with { IsComplete = false }));
+        Assert.False(request.MatchesStep(link, Account, visible with { Id = "foreign" }));
+        Assert.False(request.MatchesStep(link, Account, visible with { CapturedAccount = null }));
         var otherAccount = Account with { ExpectedExternalAccountId = "another-channel" };
-        Assert.False(request.IsVisible(link, otherAccount, visible));
-        Assert.False(request.IsVisible(link, Account, visible with { CapturedAccount = new(otherAccount, "youtube", "another-channel", 1) }));
+        Assert.False(request.MatchesStep(link, otherAccount, visible));
+        Assert.False(request.MatchesStep(link, Account, visible with { CapturedAccount = new(otherAccount, "youtube", "another-channel", 1) }));
 
-        Assert.False(request.IsVisible(link, Account, new EditWire(["video", "video", "video"]).Capture()));
+        Assert.False(request.MatchesStep(link, Account, new EditWire(["video", "video", "video"]).Capture()));
         wire.ReplaceItemId(0, "replacement");
-        Assert.False(confirmed.IsVisible(link, Account, wire.Capture()));
+        Assert.False(confirmed.MatchesStep(link, Account, wire.Capture()));
         wire.ReplaceItemId(0, "item-0");
         wire.ReplaceItemId(2, YouTubeService.MissingPlaylistItemIdPrefix + "2");
-        Assert.False(request.IsVisible(link, Account, wire.Capture()));
+        Assert.False(request.MatchesStep(link, Account, wire.Capture()));
         wire.ReplaceItemId(2, "item-1");
-        Assert.False(request.IsVisible(link, Account, wire.Capture()));
+        Assert.False(request.MatchesStep(link, Account, wire.Capture()));
+    }
+
+    [Fact]
+    public void ReconcileInsertion_OnlyResumesOnEitherSideOfTheRecordedMoveWithTheSameOccurrences()
+    {
+        var link = ReconcileInsertionLink();
+        var wire = new EditWire(["a", "x", "b", "c"]);
+        var before = wire.Capture();
+        var slots = before.Tracks.Select(item => new YouTubeWritablePlaylistItem(
+            item.RemoteItemId!, item.ExternalId, item.Position)).ToArray();
+        var request = new YouTubeReconcileStep(Account, "owned", "x", []) { ReturnedId = "item-1" };
+        var checkpoint = YouTubeReconcileStep.PrepareEdit(Account, "owned", slots, 3, 2, request);
+        var after = before with { Tracks = [before.Tracks[0], before.Tracks[1],
+            before.Tracks[3] with { Position = 2 }, before.Tracks[2] with { Position = 3 }] };
+
+        Assert.True(checkpoint.MatchesStep(link, Account, before));
+        Assert.False(checkpoint.MatchesStep(link, Account, before, accepted: true));
+        Assert.True(checkpoint.MatchesStep(link, Account, after));
+        Assert.False((checkpoint with { ReturnedId = "another-x" }).MatchesStep(link, Account, after));
+
+        var write = new PlaylistTrackWrite(["a", "b", "c"], ["a", "x", "c", "b"], [])
+            { YouTubeAcceptedAt = DateTimeOffset.UtcNow };
+        var phone = new PlaylistRemoteTrack("phone-video", null, null, "Phone", 0, RemoteItemId: "phone-item");
+        PlaylistRemoteSnapshot WithPhone(PlaylistRemoteSnapshot snapshot) => snapshot with
+        {
+            Tracks = [phone, .. snapshot.Tracks.Select(item => item with { Position = item.Position + 1 })]
+        };
+        var observed = WithPhone(after);
+        Assert.Equal(["phone-item"], checkpoint.IndependentAdditions(link, Account, write, observed));
+        Assert.Null(checkpoint.IndependentAdditions(link, Account, write, WithPhone(before)));
+        Assert.Null(checkpoint.IndependentAdditions(link, Account, write, observed with
+        {
+            Tracks = observed.Tracks.Select(item => item.ExternalId == "b"
+                ? item with { RemoteItemId = "replacement" } : item).ToArray()
+        }));
     }
 
     private static ServicePlaylistMapping ReconcileInsertionLink() => new()

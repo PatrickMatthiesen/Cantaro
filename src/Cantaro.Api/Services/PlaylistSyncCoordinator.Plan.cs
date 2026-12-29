@@ -38,8 +38,7 @@ public sealed partial class PlaylistSyncCoordinator
             if (await AppendAsync(playlist, read, additions, revision, ct) is not { } appended) return;
             latest = appended;
             if (!more && plan.Limited && plan.Slots is not null && CanMoveSlots(read)
-                && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots
-                && !latest.Tracks.Any(slot => IsOpaqueUnavailableId(slot.ExternalId)))
+                && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots)
             {
                 // Continue only if the verified membership admits a targeted
                 // move. The next merge plans it against a fresh snapshot.

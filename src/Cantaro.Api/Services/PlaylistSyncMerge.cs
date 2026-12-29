@@ -137,7 +137,7 @@ internal sealed record PlaylistTrackWrite(
     public DateTimeOffset? YouTubeAcceptedAt { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public YouTubeReconcileInsertion? YouTubeInsertion { get; init; }
+    public YouTubeReconcileStep? YouTubeStep { get; init; }
 
     // The final Spotify request returned a successor revision. The playlist
     // metadata and its items can become visible at different times.

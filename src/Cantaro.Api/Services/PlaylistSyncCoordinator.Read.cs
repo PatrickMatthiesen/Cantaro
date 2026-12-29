@@ -13,7 +13,7 @@ public sealed partial class PlaylistSyncCoordinator
     {
         var links = await db.ServicePlaylistMappings.AsSplitQuery().Include(link => link.ConnectedServiceAccount)
             .Where(link => link.PlaylistId == playlist.Id && link.State == "active" && (service == null || link.Service == service))
-            .OrderBy(link => link.Service).ToListAsync(ct);
+            .OrderBy(link => link.Service).ThenBy(link => link.Id).ToListAsync(ct);
         var now = clock.GetUtcNow();
         var selected = links.Where(link => readOnly || (service is not null
             ? !IsProviderCooldown(link.LastSyncStatus) || !(link.NextAttemptAt > now)
@@ -54,12 +54,12 @@ public sealed partial class PlaylistSyncCoordinator
                 {
                     if (result.Failure is { } failure)
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-                    var read = await ReadLinkAsync(playlist, link, previous[link.Id], confirmedEntries, ct, result.Source!, local: local);
-                    reads.Add(read);
+                    reads.Add(await MaterializeAsync(link, result.Source!));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
+                    ct.ThrowIfCancellationRequested();
                     RecordFailure(link, ex, stage: "read");
                     if (readOnly || service is not null && ex is PlatformReconnectRequiredException)
                     {
@@ -78,11 +78,67 @@ public sealed partial class PlaylistSyncCoordinator
         if (reads.Count != selected.Length) await db.SaveChangesAsync(ct);
         return (reads, reads.Count != links.Count);
 
+        async Task<LinkRead> MaterializeAsync(ServicePlaylistMapping link, SourceRead source)
+        {
+            if (selected.Length == 1)
+                return await ReadLinkAsync(playlist, link, previous[link.Id], confirmedEntries, ct, source, local: local);
+
+            // After up to five minutes of capture, give each link its own share
+            // of four minutes and reserve the rest of the run for merging.
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4) / selected.Length, clock);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+            var linkConfirmations = new HashSet<Guid>();
+            try
+            {
+                var read = await ReadLinkAsync(playlist, link, previous[link.Id], linkConfirmations,
+                    cancellation.Token, source, local: local);
+                cancellation.Token.ThrowIfCancellationRequested();
+                confirmedEntries.UnionWith(linkConfirmations);
+                return read;
+            }
+            catch (OperationCanceledException ex) when (cancellation.IsCancellationRequested)
+            {
+                DiscardUnsavedReadChanges(link);
+                ct.ThrowIfCancellationRequested();
+                throw ReadTimeout(ex);
+            }
+            finally
+            {
+                // The shared entry cache stores only a completed load. Receipts
+                // are scoped to this link even if materialization is cancelled.
+                local.Receipt = null;
+            }
+        }
+
+        void DiscardUnsavedReadChanges(ServicePlaylistMapping link)
+        {
+            // A retry status save can only keep checkpoints that were already saved.
+            foreach (var entry in db.ChangeTracker.Entries().ToArray())
+            {
+                var belongsToRead = entry.Entity switch
+                {
+                    ServicePlaylistMapping mapping => mapping == link,
+                    Playlist item => item == playlist,
+                    PlaylistEntry item => item.PlaylistId == playlist.Id,
+                    PlaylistSourceOccurrence slot => slot.MappingId == link.Id,
+                    _ => false
+                };
+                if (!belongsToRead) continue;
+                if (entry.State == EntityState.Added) entry.State = EntityState.Detached;
+                else if (entry.State is EntityState.Modified or EntityState.Deleted)
+                {
+                    entry.CurrentValues.SetValues(entry.OriginalValues);
+                    entry.State = EntityState.Unchanged;
+                }
+            }
+            link.LoadedReceipt = null;
+        }
+
         async Task<(SourceRead? Source, Exception? Failure)[]> CaptureSelectedAsync()
         {
             // Reserve time under the playlist lease for materialization and merge.
             var budget = TimeSpan.FromMinutes(5);
-            using var deadline = service is null && selected.Length > 1
+            using var deadline = selected.Length > 1
                 ? new CancellationTokenSource(budget, clock) : null;
             using var cancellation = deadline is null ? null
                 : CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
@@ -132,11 +188,14 @@ public sealed partial class PlaylistSyncCoordinator
             }
             catch (OperationCanceledException ex) when (token.IsCancellationRequested && !ct.IsCancellationRequested)
             {
-                return (null, new PlatformApiException("sync_connection_failed", "The playlist read timed out. Retry the sync.",
-                    StatusCodes.Status504GatewayTimeout, innerException: ex));
+                return (null, ReadTimeout(ex));
             }
             catch (Exception ex) { return (null, ex); }
         }
+
+        static PlatformApiException ReadTimeout(OperationCanceledException ex)
+            => new("sync_connection_failed", "The playlist read timed out. Retry the sync.",
+                StatusCodes.Status504GatewayTimeout, innerException: ex);
     }
 
     // The provider page data lives only for this run. Publishing a complete
@@ -391,13 +450,19 @@ public sealed partial class PlaylistSyncCoordinator
                 // full-write intents lack durable proof that nothing was sent.
                 ambiguousWrite = true;
             }
-            else if (link.Service == "youtube" && write?.YouTubeInsertion is { } insertion)
+            else if (link.Service == "youtube" && write?.YouTubeStep is { } step)
             {
                 // A stale original list does not prove that the insert failed.
                 // Wait for its exact occurrence before planning another write.
-                if (sameUnavailable && (actual.SequenceEqual(target) && insertion.IsVisible(link, account, snapshot)
-                    || write.YouTubeAcceptedAt is null && insertion.MatchesStep(link, account, snapshot)))
+                var accepted = write.YouTubeAcceptedAt is not null;
+                if (sameUnavailable && (!accepted || actual.SequenceEqual(target))
+                    && step.MatchesStep(link, account, snapshot, accepted))
                     previous = DeferUnavailableMembership(link, snapshot, previous, incoming).Acknowledged;
+                else if (sameUnavailable && step.IndependentAdditions(link, account, write, snapshot) is { } additions)
+                    // Acknowledge only our changes. The other slots must enter
+                    // the merge as additions, not as rows removed from Cantaro.
+                    previous = DeferUnavailableMembership(link, snapshot, previous, incoming).Acknowledged
+                        .Where(item => item.RemoteItemId is not { } id || !additions.Contains(id)).ToList();
                 else
                     ambiguousWrite = true;
             }

@@ -57,14 +57,20 @@ public sealed partial class PlaylistMultiSourceSyncTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task SyncNow_ContinuesAfterALimitedYouTubeAppendOnlyWhenPlacementIsNeeded(bool interior)
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task SyncNow_ContinuesAfterALimitedYouTubeAppendOnlyWhenPlacementIsNeeded(bool interior, bool privateVideo)
     {
         await using var scenario = await Scenario.CreateAsync(slotWriters: true, cleanMembership: true);
         var youtube = Assert.IsType<SlotSource>(scenario.YouTube);
         await HoldSpotifyRecordingAsync(scenario);
         await SetPlaylistSyncEnabledAsync(scenario, enabled: false);
+        if (privateVideo)
+        {
+            var first = youtube.Remote.Tracks[0];
+            youtube.SetSlotAvailability(first.RemoteItemId!, first.ExternalId, isAvailable: false);
+        }
         var synchronized = await scenario.MappingAsync(youtube);
         var before = youtube.Remote;
         var originalIds = before.Tracks.Select(slot => slot.ExternalId).ToList();
@@ -99,6 +105,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
 
         originalIds.Insert(position, ExternalId("youtube", OriginalCount));
         Assert.Equal(originalIds, youtube.Remote.Tracks.Select(slot => slot.ExternalId));
+        Assert.Equal(before.Tracks[0].RemoteItemId, youtube.Remote.Tracks[0].RemoteItemId);
         var complete = await scenario.MappingAsync(youtube);
         Assert.Equal(("success", null, await scenario.LocalRevisionAsync()),
             (complete.LastSyncStatus, complete.LastSyncIssueCode, complete.CanonicalRevision));

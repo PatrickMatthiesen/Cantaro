@@ -97,6 +97,115 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task YouTubeFullReconcile_LostEditReplyResumesWithOnlyTheRemainingInsert(bool insertFirst, bool remove)
+    {
+        string[] before = ["A", "B", "C", "D", "E"];
+        string[] target = insertFirst ? ["A", "X", "C", "D", "B", "E", "Y"]
+            : remove ? ["A", "X", "C", "D", "E"] : ["A", "C", "D", "B", "X", "E"];
+        await using var scenario = await Scenario.CreateAsync([]);
+        foreach (var video in new[] { "D", "E", "X", "Y" }) scenario.AddTrack(video);
+        scenario.Link("youtube", before);
+        scenario.Db.PlaylistEntries.AddRange(target.Select((video, position) => new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = scenario.Playlist.UserId, PlaylistId = scenario.Playlist.Id,
+            TrackId = scenario.TrackId(video), Position = position
+        }));
+        await scenario.SaveAsync();
+        var client = new ReconcileYouTubeClient(before) { LoseNextEditReply = true };
+        var entries = await ConfirmationEntriesAsync(scenario);
+        var playlistId = scenario.Playlist.Id;
+        var userId = scenario.Playlist.UserId;
+
+        await CreateYouTubeReconcileCoordinator(scenario, client).RunAsync(userId, playlistId, "youtube", default);
+
+        if (insertFirst) Assert.Equal([("X", 2L)], client.Inserts);
+        else Assert.Empty(client.Inserts);
+        if (remove) Assert.Equal(["item-B"], client.Deletes);
+        else Assert.Equal([("item-B", insertFirst ? 4L : 3L)], client.Moves);
+        Assert.Equal(target.Where(id => id != (insertFirst ? "Y" : "X")), client.AppliedItems.Select(item => item.VideoId));
+        Assert.NotNull((await ReadOnlyYouTubeLinkAsync(scenario)).PendingWriteJson);
+
+        scenario.Db.ChangeTracker.Clear();
+        await CreateYouTubeReconcileCoordinator(scenario, client).RunAsync(userId, playlistId, "youtube", default);
+
+        if (insertFirst) Assert.Equal([("X", 2L), ("Y", 6L)], client.Inserts);
+        else Assert.Equal([("X", remove ? 1L : 4L)], client.Inserts);
+        Assert.Equal(1, client.OtherWriteCount);
+        var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
+        Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
+        Assert.Null(confirmed.PendingWriteJson);
+        var receipt = await PlaylistReceiptStore.ReadAsync(scenario.Db, confirmed, default);
+        Assert.NotNull(receipt);
+        Assert.Equal(target, receipt.Items.Select(item => item.ExternalId));
+        Assert.Equal(target.Select(video => video switch { "X" => "inserted-1", "Y" => "inserted-2", _ => $"item-{video}" }),
+            receipt.Items.Select(item => item.RemoteItemId));
+        Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task YouTubeFullReconcile_IndependentPhoneAdditionAfterConfirmedInsertMergesOnRetry(bool interrupted)
+    {
+        await using var scenario = await CreateYouTubeReconcileScenarioAsync();
+        var phoneTrack = scenario.AddTrack("phone-video");
+        await scenario.SaveAsync();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var client = new ReconcileYouTubeClient();
+        var coordinator = CreateYouTubeReconcileCoordinator(scenario, client, clock);
+        var entries = await ConfirmationEntriesAsync(scenario);
+        var source = scenario.Provider("youtube");
+        source.AfterRead = _ =>
+        {
+            if (client.Inserts.Count == 0) return;
+            source.AfterRead = null;
+            client.AddPhoneItem("phone-item", "phone-video");
+            if (interrupted) throw IncompleteConfirmationPlaylist();
+            source.Items.Add("phone-video");
+            source.Revision = "revision-4";
+        };
+        var playlistId = scenario.Playlist.Id;
+        var userId = scenario.Playlist.UserId;
+
+        await coordinator.RunAsync(userId, playlistId, "youtube", default);
+
+        Assert.Equal([("X", 1L)], client.Inserts);
+        Assert.Equal(["item-A", "inserted-1", "item-C", "phone-item"], client.AppliedItems.Select(item => item.Id));
+        var pending = await ReadOnlyYouTubeLinkAsync(scenario);
+        Assert.NotNull(pending.PendingWriteJson);
+        Assert.Equal("pending", pending.LastSyncStatus);
+        Assert.Null(pending.LastError);
+        Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+        if (pending.NextAttemptAt is { } retryAt) clock.SetUtcNow(retryAt);
+
+        scenario.Db.ChangeTracker.Clear();
+        coordinator = CreateYouTubeReconcileCoordinator(scenario, client, clock);
+        await coordinator.RunAsync(userId, playlistId, "youtube", default);
+
+        var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
+        Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
+        Assert.Null(confirmed.PendingWriteJson);
+        Assert.Equal(["A", "X", "C", "phone-video"], await scenario.CanonicalIdsAsync());
+        var merged = await ConfirmationEntriesAsync(scenario);
+        Assert.Equal(entries, merged.Take(3));
+        Assert.Equal(phoneTrack, merged[3].Track);
+        var receipt = await PlaylistReceiptStore.ReadAsync(scenario.Db, confirmed, default);
+        Assert.NotNull(receipt);
+        Assert.Equal(["item-A", "inserted-1", "item-C", "phone-item"], receipt.Items.Select(item => item.RemoteItemId));
+
+        scenario.Db.ChangeTracker.Clear();
+        await coordinator.RunAsync(userId, playlistId, "youtube", default);
+
+        Assert.Equal(merged, await ConfirmationEntriesAsync(scenario));
+        Assert.Equal([("X", 1L)], client.Inserts);
+        Assert.Equal(0, client.OtherWriteCount);
+        Assert.Null((await ReadOnlyYouTubeLinkAsync(scenario)).PendingWriteJson);
+    }
+
     [Fact]
     public async Task YouTubeFullReconcile_ProviderRejectionCanRetryAfterTheCooldown()
     {
@@ -208,19 +317,32 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 
     private sealed class ReconcileYouTubeClient : IYouTubePlaylistClient, IYouTubePlaylistWriteSession
     {
-        private static readonly YouTubeWritablePlaylistItem[] OriginalItems =
-            [new("item-A", "A", 0), new("item-C", "C", 1)];
-        private readonly List<YouTubeWritablePlaylistItem> _appliedItems = [.. OriginalItems];
+        private readonly YouTubeWritablePlaylistItem[] _originalItems;
+        private readonly List<YouTubeWritablePlaylistItem> _appliedItems;
+
+        public ReconcileYouTubeClient() : this(["A", "C"]) { }
+
+        public ReconcileYouTubeClient(string[] originalVideos)
+        {
+            _originalItems = originalVideos.Select((video, position) => new YouTubeWritablePlaylistItem($"item-{video}", video, position)).ToArray();
+            _appliedItems = [.. _originalItems];
+        }
 
         public IReadOnlyList<YouTubeWritablePlaylistItem> AppliedItems => _appliedItems;
-        public IReadOnlyList<YouTubeWritablePlaylistItem> VisibleItems => StaleReads ? OriginalItems : AppliedItems;
+        public IReadOnlyList<YouTubeWritablePlaylistItem> VisibleItems => StaleReads ? _originalItems : AppliedItems;
         public bool StaleReads { get; set; }
         public bool LoseNextInsertReply { get; set; }
+        public bool LoseNextEditReply { get; set; }
         public bool RejectNextInsert { get; set; }
         public Func<CancellationToken, Task>? OnPreflight { get; init; }
         public List<(string Video, long Position)> Inserts { get; } = [];
+        public List<(string ItemId, long Position)> Moves { get; } = [];
+        public List<string> Deletes { get; } = [];
         public int PreflightCount { get; private set; }
-        public int OtherWriteCount { get; private set; }
+        public int OtherWriteCount => Moves.Count + Deletes.Count;
+
+        public void AddPhoneItem(string itemId, string videoId)
+            => _appliedItems.Add(new(itemId, videoId, _appliedItems.Count));
 
         public async Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
             PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken ct)
@@ -253,14 +375,27 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 
         public Task MovePlaylistItemAsync(string playlistId, YouTubeWritablePlaylistItem item, long position, CancellationToken ct)
         {
-            OtherWriteCount++;
-            throw new NotSupportedException();
+            Moves.Add((item.Id, position));
+            var oldPosition = _appliedItems.FindIndex(slot => slot.Id == item.Id);
+            _appliedItems.RemoveAt(oldPosition);
+            _appliedItems.Insert((int)position, item with { Position = position });
+            ThrowIfReplyLost();
+            return Task.CompletedTask;
         }
 
         public Task DeletePlaylistItemAsync(string itemId, CancellationToken ct)
         {
-            OtherWriteCount++;
-            throw new NotSupportedException();
+            Deletes.Add(itemId);
+            _appliedItems.RemoveAt(_appliedItems.FindIndex(item => item.Id == itemId));
+            ThrowIfReplyLost();
+            return Task.CompletedTask;
+        }
+
+        private void ThrowIfReplyLost()
+        {
+            if (!LoseNextEditReply) return;
+            LoseNextEditReply = false;
+            throw new HttpRequestException("YouTube applied the edit and the response was lost.");
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

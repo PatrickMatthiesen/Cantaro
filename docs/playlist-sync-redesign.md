@@ -16,7 +16,7 @@ Cantaro can add, move and remove unrelated songs while a recording is under revi
 
 ## Read the playlist
 
-`IPlaylistSnapshotSource.CaptureAsync` fetches the ordered membership for each selected account. Spotify and YouTube can read concurrently with separate database contexts. Combined reads get five minutes of the ten-minute run so that a slow service leaves time to merge a completed read. A partial read cannot replace a complete snapshot or establish a removal. Each service keeps its own retry time.
+`IPlaylistSnapshotSource.CaptureAsync` fetches the ordered membership for each selected account. Spotify and YouTube can read concurrently with separate database contexts. When syncing several services, Cantaro allows five minutes to fetch the playlists and splits four minutes among the services to identify songs. This leaves at least a minute of the ten-minute run to merge completed reads, even if a catalog lookup stalls. A partial read cannot replace a complete snapshot or establish a removal. Each service keeps its own retry time.
 
 Matching and merging run in a stable order and share the local playlist entries. Spotify loads verified recording associations in batches and checks each association's validity before using it. A match can identify a recording without making the owner's private metadata public.
 
@@ -60,6 +60,8 @@ Before sending a change, Cantaro checks the link, account, generation, lease, lo
 After a lost reply, Cantaro checks the confirmed changes and the one request that might have been in flight. An independent phone addition or an existing YouTube video becoming private can still leave enough evidence to confirm the operation. The next merge imports independent changes. If a slot is ambiguous, Cantaro keeps the pending operation and withholds that write. It never treats a timeout as permission to resend blindly.
 
 A YouTube insert between existing songs records the prior item IDs for that video, its intended position and a fingerprint of all the slots at that step. A retry can recognize a completed insertion partway through a longer change. A rejected request can be retried after the cooldown when a fresh read confirms the exact preceding state.
+
+Before each move or removal, Cantaro saves the expected item order on both sides of the change, including any earlier insert. A lost reply can leave either order on YouTube. When someone adds a different song during confirmation, Cantaro checks that the remaining items still match the saved step. It then imports the new song without repeating the insert.
 
 ## Upgrade and rollback
 
