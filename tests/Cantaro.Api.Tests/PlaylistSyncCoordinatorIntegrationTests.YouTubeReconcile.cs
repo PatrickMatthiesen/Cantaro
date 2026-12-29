@@ -67,8 +67,10 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(0, client.OtherWriteCount);
     }
 
-    [Fact]
-    public async Task YouTubeFullReconcile_LostFirstOfTwoMiddleInsertsResumesWithTheSecondSong()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task YouTubeFullReconcile_ResumesTwoMiddleInsertsWithoutReplay(bool lostFirstReply)
     {
         await using var scenario = await CreateYouTubeReconcileScenarioAsync();
         var db = scenario.Db;
@@ -79,13 +81,40 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
             Id = Guid.NewGuid(), OwnerUserId = scenario.Playlist.UserId, PlaylistId = scenario.Playlist.Id,
             TrackId = scenario.AddTrack("Y"), Position = 2
         });
+        if (!lostFirstReply) scenario.AddTrack("phone-video");
         await scenario.SaveAsync();
-        var client = new ReconcileYouTubeClient { LoseNextInsertReply = true };
-        var coordinator = CreateYouTubeReconcileCoordinator(scenario, client);
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var client = new ReconcileYouTubeClient { LoseNextInsertReply = lostFirstReply };
+        var coordinator = CreateYouTubeReconcileCoordinator(scenario, client, clock);
         var entries = await ConfirmationEntriesAsync(scenario);
+        var source = scenario.Provider("youtube");
+        source.AfterRead = _ =>
+        {
+            if (client.Inserts.Count != 2 || lostFirstReply) return;
+            // Both inserts succeeded, but only the first is visible.
+            source.Items.Remove("Y");
+        };
 
         await coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "youtube", default);
-        Assert.Equal([("X", 1L)], client.Inserts);
+        if (lostFirstReply) Assert.Equal([("X", 1L)], client.Inserts);
+        else
+        {
+            var pending = await ReadOnlyYouTubeLinkAsync(scenario);
+            Assert.Equal(("pending", "verifying_changes"), (pending.LastSyncStatus, pending.LastSyncIssueCode));
+            Assert.Equal(clock.GetUtcNow().AddSeconds(1), pending.NextAttemptAt);
+            client.AddPhoneItem("phone-item", "phone-video");
+            clock.Advance(TimeSpan.FromSeconds(1));
+            db.ChangeTracker.Clear();
+            coordinator = CreateYouTubeReconcileCoordinator(scenario, client, clock);
+            await coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "youtube", default);
+            pending = await ReadOnlyYouTubeLinkAsync(scenario);
+            Assert.Equal(("pending", "verifying_changes"), (pending.LastSyncStatus, pending.LastSyncIssueCode));
+            Assert.NotNull(pending.PendingWriteJson);
+            Assert.Equal([("X", 1L), ("Y", 2L)], client.Inserts);
+            Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+            source.AfterRead = null;
+            clock.SetUtcNow(Assert.IsType<DateTimeOffset>(pending.NextAttemptAt));
+        }
         db.ChangeTracker.Clear();
         await coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "youtube", default);
 
@@ -93,8 +122,10 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
         Assert.Null(confirmed.PendingWriteJson);
         Assert.Equal([("X", 1L), ("Y", 2L)], client.Inserts);
-        Assert.Equal(["A", "X", "Y", "C"], client.AppliedItems.Select(item => item.VideoId));
-        Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
+        string[] expected = lostFirstReply ? ["A", "X", "Y", "C"] : ["A", "X", "Y", "C", "phone-video"];
+        Assert.Equal(expected, client.AppliedItems.Select(item => item.VideoId));
+        Assert.Equal(expected, await scenario.CanonicalIdsAsync());
+        Assert.Equal(entries, (await ConfirmationEntriesAsync(scenario)).Take(entries.Count));
     }
 
     [Theory]
@@ -147,25 +178,30 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task YouTubeFullReconcile_IndependentPhoneAdditionAfterConfirmedInsertMergesOnRetry(bool interrupted)
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    public async Task YouTubeFullReconcile_IndependentPhoneAdditionMergesOnRetry(
+        bool interrupted, bool lostReply, bool repeat)
     {
         await using var scenario = await CreateYouTubeReconcileScenarioAsync();
-        var phoneTrack = scenario.AddTrack("phone-video");
+        var video = repeat ? "C" : "phone-video";
+        scenario.Playlist.AllowDuplicateTracks = repeat;
+        var phoneTrack = repeat ? scenario.TrackId(video) : scenario.AddTrack(video);
         await scenario.SaveAsync();
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
-        var client = new ReconcileYouTubeClient();
+        var client = new ReconcileYouTubeClient { LoseNextInsertReply = lostReply };
         var coordinator = CreateYouTubeReconcileCoordinator(scenario, client, clock);
         var entries = await ConfirmationEntriesAsync(scenario);
         var source = scenario.Provider("youtube");
         source.AfterRead = _ =>
         {
-            if (client.Inserts.Count == 0) return;
+            if (lostReply || client.Inserts.Count == 0) return;
             source.AfterRead = null;
-            client.AddPhoneItem("phone-item", "phone-video");
+            client.AddPhoneItem("phone-item", video);
             if (interrupted) throw IncompleteConfirmationPlaylist();
-            source.Items.Add("phone-video");
+            source.Items.Add(video);
             source.Revision = "revision-4";
         };
         var playlistId = scenario.Playlist.Id;
@@ -173,12 +209,16 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
 
         await coordinator.RunAsync(userId, playlistId, "youtube", default);
 
+        if (lostReply) client.AddPhoneItem("phone-item", video);
         Assert.Equal([("X", 1L)], client.Inserts);
         Assert.Equal(["item-A", "inserted-1", "item-C", "phone-item"], client.AppliedItems.Select(item => item.Id));
         var pending = await ReadOnlyYouTubeLinkAsync(scenario);
         Assert.NotNull(pending.PendingWriteJson);
-        Assert.Equal("pending", pending.LastSyncStatus);
-        Assert.Null(pending.LastError);
+        if (!lostReply)
+        {
+            Assert.Equal("pending", pending.LastSyncStatus);
+            Assert.Null(pending.LastError);
+        }
         Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
         if (pending.NextAttemptAt is { } retryAt) clock.SetUtcNow(retryAt);
 
@@ -189,7 +229,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
         Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
         Assert.Null(confirmed.PendingWriteJson);
-        Assert.Equal(["A", "X", "C", "phone-video"], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "X", "C", video], await scenario.CanonicalIdsAsync());
         var merged = await ConfirmationEntriesAsync(scenario);
         Assert.Equal(entries, merged.Take(3));
         Assert.Equal(phoneTrack, merged[3].Track);
@@ -277,9 +317,10 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         TimeProvider? clock = null)
     {
         var source = scenario.Provider("youtube");
-        source.GetRemoteItemId = video => client.VisibleItems.Single(item => item.VideoId == video).Id;
         source.BeforeRead = (_, _) =>
         {
+            var read = new HashSet<string>();
+            source.GetRemoteItemId = video => client.VisibleItems.First(item => item.VideoId == video && read.Add(item.Id)).Id;
             source.Items = client.VisibleItems.Select(item => item.VideoId!).ToList();
             source.Revision = $"revision-{source.Items.Count}";
             return Task.CompletedTask;

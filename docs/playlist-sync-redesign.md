@@ -59,9 +59,9 @@ Before sending a change, Cantaro checks the link, account, generation, lease, lo
 
 After a lost reply, Cantaro checks the confirmed changes and the one request that might have been in flight. An independent phone addition or an existing YouTube video becoming private can still leave enough evidence to confirm the operation. The next merge imports independent changes. If a slot is ambiguous, Cantaro keeps the pending operation and withholds that write. It never treats a timeout as permission to resend blindly.
 
-A YouTube insert between existing songs records the prior item IDs for that video, its intended position and a fingerprint of all the slots at that step. A retry can recognize a completed insertion partway through a longer change. A rejected request can be retried after the cooldown when a fresh read confirms the exact preceding state.
+A YouTube insert between existing songs records the prior playlist item IDs, its intended position and a fingerprint of the ordered items and videos. After a lost reply, one new copy at the expected position can prove the insert. If two new copies could both be the requested one, Cantaro waits for review. If YouTube accepted the change but still shows the preceding step, Cantaro checks again without sending another insert.
 
-Before each move or removal, Cantaro saves the expected item order on both sides of the change, including any earlier insert. A lost reply can leave either order on YouTube. When someone adds a different song during confirmation, Cantaro checks that the remaining items still match the saved step. It then imports the new song without repeating the insert.
+Before each move or removal, Cantaro saves the expected item order on both sides of the change, including any earlier insert. A lost reply can leave either order on YouTube. When someone adds songs during confirmation, Cantaro checks that the remaining items still match the saved step. The new playlist item IDs identify the additions even when the song already appears in the playlist.
 
 ## Upgrade and rollback
 

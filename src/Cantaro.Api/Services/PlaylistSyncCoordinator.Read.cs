@@ -233,7 +233,9 @@ public sealed partial class PlaylistSyncCoordinator
         if (needsPin) await db.SaveChangesAsync(ct);
         var captured = await source.CaptureAsync(account, link.ServicePlaylistId, ct);
         if (captured.Account.Context != account) throw PlaylistWritePreflight.RemoteChanged();
-        CheckWriteVisibility(link, account, captured.Membership);
+        if (link.PendingWriteJson is not null)
+            CheckWriteVisibility(link, account, captured.Membership with
+                { CapturedAccount = captured.Membership.CapturedAccount ?? captured.Account });
         var capturedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var generation = await PlaylistMembershipStore.PublishAsync(db, link, captured.Account,
             captured.Membership, clock.GetUtcNow(), ct);
@@ -276,11 +278,12 @@ public sealed partial class PlaylistSyncCoordinator
         var fullWrite = write.Append is null && write.Edit is null;
         if (fullWrite && !write.Unavailable.SequenceEqual(UnavailableTrackIds(snapshot))) return;
         var visible = fullWrite ? ReadableTrackIds(snapshot) : snapshot.Tracks.Select(item => item.ExternalId).ToArray();
-        if (visible.SequenceEqual(write.Target)) return;
+        var previousStep = fullWrite && write.YouTubeStep?.MatchesBefore(link, account, snapshot) == true;
+        if (!previousStep && visible.SequenceEqual(write.Target)) return;
         var partialAddition = visible.Length > write.Before.Length && visible.Length < write.Target.Length
             && visible.AsSpan(0, write.Before.Length).SequenceEqual(write.Before)
             && write.Target.AsSpan(0, visible.Length).SequenceEqual(visible);
-        if (visible.SequenceEqual(write.Before) || partialAddition
+        if (previousStep || visible.SequenceEqual(write.Before) || partialAddition
             || fullWrite && IsCompatiblePartialWrite(write.Before, write.Target, visible))
             throw new PlatformApiException("youtube_changes_not_visible", PlaylistSyncIssue.UnverifiedChangeMessage, 503);
     }

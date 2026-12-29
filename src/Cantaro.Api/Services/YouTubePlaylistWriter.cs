@@ -602,7 +602,6 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
 
         IYouTubePlaylistWriteSession? session = null;
         HashSet<string>? knownItemIds = null;
-        YouTubeReconcileStep? confirmed = null;
         try
         {
             for (var index = current.Count - 1; index >= 0; index--)
@@ -645,7 +644,7 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                     session ??= await OpenWriteSessionAsync(account, expected.CapturedAccount, cancellationToken);
                     knownItemIds ??= slots.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
                     var videoId = desiredVideoIds[desiredIndex];
-                    var request = await CheckBeforeSendAsync(anchorPhysical, insert: videoId);
+                    await CheckBeforeSendAsync(anchorPhysical, insert: videoId);
                     string id;
                     try
                     {
@@ -658,7 +657,6 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                     if (!PlaylistSyncCoordinator.IsStableYouTubeItemId(id) || !knownItemIds.Add(id))
                         throw InsertOutcomeUnknown();
                     if (inserted is not null) await inserted(id);
-                    if (request is not null) confirmed = request with { ReturnedId = id };
                     var newItem = new YouTubeWritablePlaylistItem(id, videoId, anchorPhysical);
                     current.Insert(anchorPhysical, newItem);
                     placed[desiredIndex] = newItem;
@@ -679,16 +677,15 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 && retainedOccurrences.TryGetValue(item.Id, out var videoId) && item.VideoId == videoId) != retainedOccurrences.Count)
             throw new InvalidOperationException("The YouTube playlist could not be reconciled.");
 
-        async Task<YouTubeReconcileStep?> CheckBeforeSendAsync(int index, int? moveTo = null, string? insert = null)
+        async Task CheckBeforeSendAsync(int index, int? moveTo = null, string? insert = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (beforeSend is null) return null;
+            if (beforeSend is null) return;
             var step = insert is null
-                ? YouTubeReconcileStep.PrepareEdit(account, playlistId, current, index, moveTo, confirmed)
+                ? YouTubeReconcileStep.PrepareEdit(account, playlistId, current, index, moveTo)
                 : YouTubeReconcileStep.PrepareInsert(account, playlistId, insert, current, index);
             await beforeSend(step, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            return step;
         }
     }
 

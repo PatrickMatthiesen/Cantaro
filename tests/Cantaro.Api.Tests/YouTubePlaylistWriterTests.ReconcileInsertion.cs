@@ -55,8 +55,8 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal(requests[0].AfterSlots, requests[1].BeforeSlots);
         Assert.Equal(requests[1].AfterSlots, requests[2].BeforeSlots);
         Assert.All(requests.Skip(2), request => Assert.Equal("new", request.VideoId));
-        Assert.Empty(requests[2].BeforeItemIds);
-        Assert.Equal(["inserted-0"], requests[3].BeforeItemIds);
+        Assert.DoesNotContain("inserted-0", requests[2].BeforeItemIds);
+        Assert.Equal("inserted-0", requests[3].BeforeItemIds[2]);
     }
 
     [Fact]
@@ -106,7 +106,7 @@ public sealed partial class YouTubePlaylistWriterTests
         Assert.Equal(1, client.InsertCount);
         Assert.Empty(receipts);
         var request = Assert.IsType<YouTubeReconcileStep>(saved);
-        Assert.Equal(["item-0"], request.BeforeItemIds);
+        Assert.Equal(["item-0", "item-1"], request.BeforeItemIds);
         var link = ReconcileInsertionLink();
         Assert.False(request.MatchesStep(link, Account, before));
         Assert.True((request with { Rejected = true }).MatchesStep(link, Account, before));
@@ -157,6 +157,13 @@ public sealed partial class YouTubePlaylistWriterTests
         var confirmed = request with { ReturnedId = "item-2" };
 
         Assert.True(confirmed.MatchesStep(link, Account, visible));
+        var repeat = visible with
+        {
+            Tracks = [.. visible.Tracks, visible.Tracks[2] with { Position = 3, RemoteItemId = "phone" }]
+        };
+        var write = new PlaylistTrackWrite(["video", "other"], ["video", "other", "video"], []);
+        Assert.Null(request.IndependentAdditions(link, Account, write, repeat));
+        Assert.Equal(["phone"], confirmed.IndependentAdditions(link, Account, write, repeat));
         Assert.False((request with { ReturnedId = "replacement" }).MatchesStep(link, Account, visible));
         Assert.False(request.MatchesStep(link, Account, visible with { IsComplete = false }));
         Assert.False(request.MatchesStep(link, Account, visible with { Id = "foreign" }));
@@ -183,15 +190,19 @@ public sealed partial class YouTubePlaylistWriterTests
         var before = wire.Capture();
         var slots = before.Tracks.Select(item => new YouTubeWritablePlaylistItem(
             item.RemoteItemId!, item.ExternalId, item.Position)).ToArray();
-        var request = new YouTubeReconcileStep(Account, "owned", "x", []) { ReturnedId = "item-1" };
-        var checkpoint = YouTubeReconcileStep.PrepareEdit(Account, "owned", slots, 3, 2, request);
+        var checkpoint = YouTubeReconcileStep.PrepareEdit(Account, "owned", slots, 3, 2);
         var after = before with { Tracks = [before.Tracks[0], before.Tracks[1],
             before.Tracks[3] with { Position = 2 }, before.Tracks[2] with { Position = 3 }] };
 
         Assert.True(checkpoint.MatchesStep(link, Account, before));
         Assert.False(checkpoint.MatchesStep(link, Account, before, accepted: true));
         Assert.True(checkpoint.MatchesStep(link, Account, after));
-        Assert.False((checkpoint with { ReturnedId = "another-x" }).MatchesStep(link, Account, after));
+        Assert.Equal("item-1", checkpoint.BeforeItemIds[1]);
+        Assert.False(checkpoint.MatchesStep(link, Account, after with
+        {
+            Tracks = after.Tracks.Select(item => item.ExternalId == "x"
+                ? item with { RemoteItemId = "another-x" } : item).ToArray()
+        }));
 
         var write = new PlaylistTrackWrite(["a", "b", "c"], ["a", "x", "c", "b"], [])
             { YouTubeAcceptedAt = DateTimeOffset.UtcNow };
