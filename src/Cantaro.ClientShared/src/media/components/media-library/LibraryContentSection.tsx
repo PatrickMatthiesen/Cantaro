@@ -85,11 +85,9 @@ function LibraryErrorState({ error, onRetry }: { error: MediaApiError; onRetry: 
 
 function LibraryInlineError({ error, onRetry }: { error: MediaApiError; onRetry: () => Promise<void> }) {
     return (
-        <div className="border-y border-danger-border bg-danger-surface px-4 py-3" role="status">
+        <div className="sticky bottom-2 z-10 flex items-center justify-between gap-3 border border-danger-border bg-surface p-3" role="status">
             <p className="text-sm font-medium text-danger-content">{error.message}</p>
-            <div className="mt-2">
-                <ActionButton tone="secondary" onClick={() => void onRetry()}>Try again</ActionButton>
-            </div>
+            <ActionButton tone="secondary" className="shrink-0" onClick={() => void onRetry()}>Try again</ActionButton>
         </div>
     );
 }
