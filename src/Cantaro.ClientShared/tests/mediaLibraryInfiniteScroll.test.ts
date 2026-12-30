@@ -163,21 +163,24 @@ test('starts a new filter on page one and ignores a late page for the previous f
   }
 });
 
-test('shares the initial request with the stream opening and refreshes the loaded pages together', async () => {
+test('revalidates an in-flight first page on live updates and refreshes loaded pages together', async () => {
   const first = Promise.withResolvers<MediaLibraryPageDto>();
   const library = setupLibrary(() => first.promise);
   try {
     await library.render();
+    library.getLibrary.mockResolvedValueOnce(libraryPage(1, 3, 'First'));
     await library.publishChange();
-    await act(async () => first.resolve(libraryPage(1, 3, 'First')));
     expect(library.requestedPages()).toEqual([1]);
+    await act(async () => first.resolve(libraryPage(1, 3, 'Stale')));
+    expect(library.requestedPages()).toEqual([1, 1]);
+    expect(library.cards()).toEqual(['Open First']);
 
     library.getLibrary.mockResolvedValueOnce(libraryPage(2, 3, 'Second'));
     await library.intersect(true);
     const refreshed = Promise.withResolvers<MediaLibraryPageDto>();
     library.getLibrary.mockResolvedValueOnce(libraryPage(1, 3, 'New')).mockReturnValueOnce(refreshed.promise);
     await library.publishChange();
-    expect(library.requestedPages()).toEqual([1, 2, 1, 2]);
+    expect(library.requestedPages()).toEqual([1, 1, 2, 1, 2]);
     expect(library.cards()).toEqual(['Open First', 'Open Second']);
     await act(async () => refreshed.resolve(libraryPage(2, 3, 'First')));
     expect(library.cards()).toEqual(['Open New', 'Open First']);

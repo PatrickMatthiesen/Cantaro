@@ -249,15 +249,9 @@ export function useMediaLibraryState(filterDefaults?: MediaLibraryFilterDefaults
   const { reloadLibrary, ...libraryData } = useMediaLibraryData(filterState.filters);
   useAvailableProviderListNameGuard(libraryData.availableProviderListNames, filterState.filters, filterState.setFilters);
 
-  const { loadLibrary } = libraryData;
-  useEffect(() => {
-    // The stream opens with an invalidation. Share the initial fetch if it's still running.
-    let opening = true;
-    return subscribeToMediaProgressUpdates(() => {
-      void (opening ? loadLibrary() : reloadLibrary());
-      opening = false;
-    });
-  }, [loadLibrary, reloadLibrary]);
+  useEffect(() => subscribeToMediaProgressUpdates(() => {
+    void reloadLibrary();
+  }), [reloadLibrary]);
 
   const providerState = useProviderRefresh(reloadLibrary);
 

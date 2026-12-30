@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { LibraryEntryCard } from '../LibraryEntryCard';
 import { ActionButton } from '../../../ui';
 import type { MediaLibraryDensity } from '../../pages/MediaLibraryPage';
@@ -125,16 +125,31 @@ function libraryScrollRoot(target: HTMLElement) {
     return null;
 }
 
+type LibraryLoadMoreProps = Pick<LibraryContentSectionProps,
+    'items' | 'hasNextPage' | 'isLoading' | 'isLoadingMore' | 'loadMoreError' | 'loadNextPage'
+> & { gridRef: RefObject<HTMLDivElement | null> };
+
 function LibraryLoadMore({
+    gridRef,
     items,
     hasNextPage,
     isLoading,
     isLoadingMore,
     loadMoreError,
     loadNextPage,
-}: Pick<LibraryContentSectionProps, 'items' | 'hasNextPage' | 'isLoading' | 'isLoadingMore' | 'loadMoreError' | 'loadNextPage'>) {
+}: LibraryLoadMoreProps) {
     const footerRef = useRef<HTMLDivElement>(null);
     const isBusy = isLoading || isLoadingMore;
+    const focusedAt = useRef<number | null>(null);
+
+    // Keep forward keyboard navigation on the newly inserted cards.
+    useLayoutEffect(() => {
+        const index = focusedAt.current;
+        if (index === null || items.length <= index) return;
+        focusedAt.current = null;
+        const card = gridRef.current?.children[index];
+        if (card instanceof HTMLElement) card.focus();
+    }, [gridRef, items]);
 
     // Recheck the footer when cards are appended, even if loading completes in one render.
     useLayoutEffect(() => {
@@ -166,6 +181,8 @@ function LibraryLoadMore({
                 type="button"
                 tone="secondary"
                 aria-disabled={isBusy}
+                onFocus={() => { focusedAt.current = items.length; }}
+                onBlur={() => { focusedAt.current = null; }}
                 className="aria-disabled:cursor-not-allowed aria-disabled:opacity-45"
                 onClick={() => {
                     if (!isBusy) void loadNextPage();
@@ -190,15 +207,15 @@ export function LibraryContentSection({
     density = 'comfortable',
     ...loadMore
 }: LibraryContentSectionProps) {
+    const gridRef = useRef<HTMLDivElement>(null);
     if (!hasCurrentData) {
         return error ? <LibraryErrorState error={error} onRetry={onRetry} /> : <LibraryLoadingGrid density={density} />;
     }
 
     return (
         <>
-            {error && <LibraryInlineError error={error} onRetry={onRetry} />}
             {items.length > 0 ? (
-                <div className={libraryGridClassName(density)}>
+                <div ref={gridRef} className={libraryGridClassName(density)}>
                     {items.map((entry) => (
                         <LibraryEntryCard
                             key={entry.id}
@@ -212,7 +229,11 @@ export function LibraryContentSection({
             ) : (
                 <LibraryEmptyState hasActiveFilters={hasActiveFilters} onNavigateProviders={onNavigateProviders} />
             )}
-            <LibraryLoadMore items={items} isLoading={isLoading} {...loadMore} />
+            {error ? (
+                <LibraryInlineError error={error} onRetry={onRetry} />
+            ) : (
+                <LibraryLoadMore gridRef={gridRef} items={items} isLoading={isLoading} {...loadMore} />
+            )}
         </>
     );
 }
