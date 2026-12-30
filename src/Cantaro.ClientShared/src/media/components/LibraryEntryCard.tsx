@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { ImageIcon } from 'lucide-react';
 import {
     LibraryEntryCardBadges,
@@ -13,7 +13,7 @@ import { mediaProviderIconId } from '../services/mediaProviders';
 
 interface LibraryEntryCardProps {
     entry: MediaLibraryListItemDto;
-    onClick: () => void;
+    onNavigateEntry: (id: string) => void;
     density?: MediaLibraryDensity;
     collection?: string;
 }
@@ -43,7 +43,7 @@ function LibraryArtwork({ posterUrl, title, provider }: { posterUrl?: string; ti
     );
 }
 
-export function LibraryEntryCard({ entry, onClick, density = 'comfortable', collection }: LibraryEntryCardProps) {
+export const LibraryEntryCard = memo(function LibraryEntryCard({ entry, onNavigateEntry, density = 'comfortable', collection }: LibraryEntryCardProps) {
     const progress = progressText(entry);
     const progressBar = progressSegments(entry);
     const nextReleaseRelative = formatRelativeReleaseTime(entry.nextReleaseAt);
@@ -58,7 +58,7 @@ export function LibraryEntryCard({ entry, onClick, density = 'comfortable', coll
     return (
         <button
             type="button"
-            onClick={onClick}
+            onClick={() => onNavigateEntry(entry.mediaTitleId)}
             aria-label={`Open ${entry.canonicalTitle}`}
             className="group h-full w-full border border-border-subtle bg-surface-subtle text-left transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
@@ -81,4 +81,4 @@ export function LibraryEntryCard({ entry, onClick, density = 'comfortable', coll
             </div>
         </button>
     );
-}
+});

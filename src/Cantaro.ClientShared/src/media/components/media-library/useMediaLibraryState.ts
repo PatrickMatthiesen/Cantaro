@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
 import { mediaApi } from '../../services/mediaApi';
-import { isMediaApiError, toMediaApiError, type MediaApiError } from '../../services/mediaApi.errors';
+import { isMediaApiError } from '../../services/mediaApi.errors';
 import { connectedMediaProviderIds } from '../../services/mediaProviders';
 import { subscribeToMediaProgressUpdates } from '../../services/mediaProgressEvents';
 import {
@@ -12,7 +12,6 @@ import {
   writeStoredValue,
 } from '../../services/mediaRefreshCache';
 import type {
-  MediaLibraryListItemDto,
   MediaLibraryQueryParams,
   MediaProviderAccountStatusDto,
 } from '../../services/mediaApi';
@@ -21,20 +20,13 @@ import {
   definedMediaLibraryFilterDefaults,
 } from './mediaLibraryFilters';
 import { libraryCollectionStorageKey } from './libraryCollections';
+import { useMediaLibraryData } from './useMediaLibraryData';
 
 const PROVIDER_REFRESH_ERROR = 'Provider sync could not be refreshed. You can still use your saved Cantaro library.';
 export type MediaLibraryFilterDefaults = Partial<MediaLibraryQueryParams>;
 
 function serializeFilterDefaults(filterDefaults?: MediaLibraryFilterDefaults) {
   return JSON.stringify(filterDefaults ?? {});
-}
-
-function serializeLibraryQuery(params: MediaLibraryQueryParams): string {
-  return JSON.stringify(
-    Object.entries(params)
-      .filter(([, value]) => value !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right)),
-  );
 }
 
 function hasActiveMediaLibraryFilters(filters: MediaLibraryQueryParams): boolean {
@@ -46,71 +38,6 @@ function hasActiveMediaLibraryFilters(filters: MediaLibraryQueryParams): boolean
     || filters.providerListName
     || filters.provider
   );
-}
-
-function useLibraryDataState() {
-  const [items, setItems] = useState<MediaLibraryListItemDto[]>([]);
-  const [availableProviderListNames, setAvailableProviderListNames] = useState<string[]>([]);
-  const [totalPages, setTotalPages] = useState(1);
-  const [totalCount, setTotalCount] = useState(0);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<MediaApiError | null>(null);
-  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
-  const activeQueryKeyRef = useRef<string | null>(null);
-  const inFlightRequestsRef = useRef<Map<string, Promise<void>>>(new Map());
-
-  const loadLibrary = useCallback(async (params: MediaLibraryQueryParams) => {
-    const queryKey = serializeLibraryQuery(params);
-    const inFlightRequest = inFlightRequestsRef.current.get(queryKey);
-    if (inFlightRequest) {
-      activeQueryKeyRef.current = queryKey;
-      return inFlightRequest;
-    }
-
-    activeQueryKeyRef.current = queryKey;
-    const request = (async () => {
-      setIsLoading(true);
-      setError(null);
-
-      try {
-        const result = await mediaApi.getLibrary(params);
-        if (activeQueryKeyRef.current !== queryKey) return;
-        setItems(result.items);
-        setAvailableProviderListNames(result.availableProviderListNames);
-        setTotalPages(result.totalPages);
-        setTotalCount(result.totalCount);
-        setLoadedQueryKey(queryKey);
-      } catch (err) {
-        if (activeQueryKeyRef.current !== queryKey) return;
-        // Keep successful data and provider-list options available while a
-        // background reload fails. The view decides whether that data matches
-        // the active query before displaying it.
-        setError(toMediaApiError(err, 'Cantaro could not load your library.'));
-      } finally {
-        if (activeQueryKeyRef.current === queryKey) {
-          setIsLoading(false);
-        }
-      }
-    })();
-    inFlightRequestsRef.current.set(queryKey, request);
-    void request.finally(() => {
-      if (inFlightRequestsRef.current.get(queryKey) === request) {
-        inFlightRequestsRef.current.delete(queryKey);
-      }
-    });
-    return request;
-  }, []);
-
-  return {
-    items,
-    availableProviderListNames,
-    totalPages,
-    totalCount,
-    isLoading,
-    error,
-    loadedQueryKey,
-    loadLibrary,
-  };
 }
 
 function useFilterDefaults(
@@ -126,8 +53,8 @@ function useFilterDefaults(
 
     setFilters((prev) => ({
       ...prev,
-      ...definedMediaLibraryFilterDefaults(filterDefaults),
       page: 1,
+      ...definedMediaLibraryFilterDefaults(filterDefaults),
       pageSize: prev.pageSize ?? 24,
     }));
   }, [filterDefaults, filterDefaultsKey, setFilters]);
@@ -178,18 +105,10 @@ function useLibraryFilterActions(setFilters: Dispatch<SetStateAction<MediaLibrar
     setFilters((prev) => ({ ...prev, status: '', format: undefined, provider: undefined, providerListName: undefined, page: 1 }));
   };
 
-  const goToPreviousPage = () => {
-    setFilters((prev) => ({ ...prev, page: Math.max(1, (prev.page ?? 1) - 1) }));
-  };
-
-  const goToNextPage = () => {
-    setFilters((prev) => ({ ...prev, page: (prev.page ?? 1) + 1 }));
-  };
-
-  return { updateFilter, toggleSortDir, updateProviderFilter, updateCollection, clearAdvancedFilters, goToPreviousPage, goToNextPage };
+  return { updateFilter, toggleSortDir, updateProviderFilter, updateCollection, clearAdvancedFilters };
 }
 
-function useLibraryFilters(availableProviderListNames: string[], filterDefaults?: MediaLibraryFilterDefaults,
+function useLibraryFilters(filterDefaults?: MediaLibraryFilterDefaults,
   onFiltersChange?: (filters: MediaLibraryQueryParams) => void) {
   const filterDefaultsKey = serializeFilterDefaults(filterDefaults);
   const stableFilterDefaults = useMemo(() => filterDefaults, [filterDefaultsKey]);
@@ -204,7 +123,6 @@ function useLibraryFilters(availableProviderListNames: string[], filterDefaults?
   const actions = useLibraryFilterActions(setFilters);
 
   useFilterDefaults(setInternalFilters, onFiltersChange ? undefined : stableFilterDefaults);
-  useAvailableProviderListNameGuard(availableProviderListNames, filters, setFilters);
 
   return {
     filters,
@@ -214,10 +132,7 @@ function useLibraryFilters(availableProviderListNames: string[], filterDefaults?
   };
 }
 
-function useProviderRefresh(
-  loadLibrary: (params: MediaLibraryQueryParams) => Promise<void>,
-  filtersRef: MutableRefObject<MediaLibraryQueryParams>,
-) {
+function useProviderRefresh(reloadLibrary: () => Promise<void>) {
   const [providerStatuses, setProviderStatuses] = useState<MediaProviderAccountStatusDto[]>([]);
   const refreshableProviderIds = useRef<string[]>([]);
   const [syncingProviderIds, setSyncingProviderIds] = useState<string[]>([]);
@@ -253,9 +168,9 @@ function useProviderRefresh(
       setRefreshError(PROVIDER_REFRESH_ERROR);
     }
     if (results.some(result => result.status === 'fulfilled')) {
-      void loadLibrary(filtersRef.current);
+      void reloadLibrary();
     }
-  }, [filtersRef, loadLibrary]);
+  }, [reloadLibrary]);
 
   const refreshFromRemote = useCallback(async (providerIds?: string[]) => {
     const providersToRefresh = providerIds ?? refreshableProviderIds.current;
@@ -330,29 +245,24 @@ function needsProviderReconnect(error: unknown): boolean {
 }
 
 export function useMediaLibraryState(filterDefaults?: MediaLibraryFilterDefaults, onFiltersChange?: (filters: MediaLibraryQueryParams) => void) {
-  const libraryData = useLibraryDataState();
-  const { availableProviderListNames, loadLibrary } = libraryData;
-  const filterState = useLibraryFilters(availableProviderListNames, filterDefaults, onFiltersChange);
-  const filtersRef = useRef(filterState.filters);
-  const currentQueryKey = serializeLibraryQuery(filterState.filters);
+  const filterState = useLibraryFilters(filterDefaults, onFiltersChange);
+  const { reloadLibrary, ...libraryData } = useMediaLibraryData(filterState.filters);
+  useAvailableProviderListNameGuard(libraryData.availableProviderListNames, filterState.filters, filterState.setFilters);
 
+  const { loadLibrary } = libraryData;
   useEffect(() => {
-    filtersRef.current = filterState.filters;
-  }, [filterState.filters]);
+    // The stream opens with an invalidation. Share the initial fetch if it's still running.
+    let opening = true;
+    return subscribeToMediaProgressUpdates(() => {
+      void (opening ? loadLibrary() : reloadLibrary());
+      opening = false;
+    });
+  }, [loadLibrary, reloadLibrary]);
 
-  useEffect(() => {
-    void loadLibrary(filterState.filters);
-  }, [filterState.filters, loadLibrary]);
-
-  useEffect(() => subscribeToMediaProgressUpdates(() => {
-    void loadLibrary(filtersRef.current);
-  }), [loadLibrary]);
-
-  const providerState = useProviderRefresh(loadLibrary, filtersRef);
+  const providerState = useProviderRefresh(reloadLibrary);
 
   return {
     ...libraryData,
-    hasCurrentData: libraryData.loadedQueryKey === currentQueryKey,
     ...filterState,
     ...providerState,
   };

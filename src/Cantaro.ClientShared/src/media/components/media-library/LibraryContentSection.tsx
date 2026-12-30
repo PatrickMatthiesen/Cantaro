@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import { LibraryEntryCard } from '../LibraryEntryCard';
 import { ActionButton } from '../../../ui';
 import type { MediaLibraryDensity } from '../../pages/MediaLibraryPage';
@@ -11,12 +12,13 @@ interface LibraryContentSectionProps {
     items: MediaLibraryListItemDto[];
     filters: MediaLibraryQueryParams;
     hasActiveFilters: boolean;
-    totalPages: number;
+    hasNextPage: boolean;
+    isLoadingMore: boolean;
+    loadMoreError: MediaApiError | null;
+    loadNextPage: () => Promise<void>;
     onRetry: () => Promise<void>;
     onNavigateEntry: (id: string) => void;
     onNavigateProviders?: () => void;
-    onPreviousPage: () => void;
-    onNextPage: () => void;
     density?: MediaLibraryDensity;
 }
 
@@ -112,61 +114,66 @@ function LibraryEmptyState({ hasActiveFilters, onNavigateProviders }: { hasActiv
     );
 }
 
-function LibraryPagination({ filters, totalPages, onPreviousPage, onNextPage }: { filters: MediaLibraryQueryParams; totalPages: number; onPreviousPage: () => void; onNextPage: () => void }) {
-    if (totalPages <= 1) {
-        return null;
+function libraryScrollRoot(target: HTMLElement) {
+    for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        if (ancestor === document.scrollingElement) break;
+        const { overflowY } = window.getComputedStyle(ancestor);
+        if ((overflowY === 'auto' || overflowY === 'scroll') && ancestor.scrollHeight > ancestor.clientHeight) {
+            return ancestor;
+        }
     }
-
-    return (
-        <nav className="flex flex-wrap items-center justify-center gap-2 border-t border-border-subtle pt-6" aria-label="Library pages">
-            <ActionButton tone="ghost" disabled={filters.page === 1} onClick={onPreviousPage}>
-                ← Previous
-            </ActionButton>
-            <span className="text-sm text-content-muted">
-                Page {filters.page ?? 1} of {totalPages}
-            </span>
-            <ActionButton tone="ghost" disabled={(filters.page ?? 1) >= totalPages} onClick={onNextPage}>
-                Next →
-            </ActionButton>
-        </nav>
-    );
+    return null;
 }
 
-function LibraryResults({
+function LibraryLoadMore({
     items,
-    filters,
-    hasActiveFilters,
-    totalPages,
-    onNavigateEntry,
-    onNavigateProviders,
-    onPreviousPage,
-    onNextPage,
-    density,
-}: Omit<LibraryContentSectionProps, 'error' | 'isLoading' | 'hasCurrentData' | 'onRetry' | 'density'> & { density: MediaLibraryDensity }) {
-    if (items.length === 0) {
-        return <LibraryEmptyState hasActiveFilters={hasActiveFilters} onNavigateProviders={onNavigateProviders} />;
-    }
+    hasNextPage,
+    isLoading,
+    isLoadingMore,
+    loadMoreError,
+    loadNextPage,
+}: Pick<LibraryContentSectionProps, 'items' | 'hasNextPage' | 'isLoading' | 'isLoadingMore' | 'loadMoreError' | 'loadNextPage'>) {
+    const footerRef = useRef<HTMLDivElement>(null);
+    const isBusy = isLoading || isLoadingMore;
+
+    // Recheck the footer when cards are appended, even if loading completes in one render.
+    useLayoutEffect(() => {
+        const footer = footerRef.current;
+        if (!footer || isBusy || loadMoreError || typeof IntersectionObserver === 'undefined') return;
+
+        let active = true;
+        const observer = new IntersectionObserver((entries) => {
+            if (!active || !entries.some((entry) => entry.isIntersecting)) return;
+            active = false;
+            void loadNextPage();
+        }, { root: libraryScrollRoot(footer), rootMargin: '0px 0px 240px 0px' });
+        observer.observe(footer);
+
+        return () => {
+            active = false;
+            observer.disconnect();
+        };
+    }, [hasNextPage, isBusy, items, loadMoreError, loadNextPage]);
+
+    if (!hasNextPage) return null;
 
     return (
-        <>
-            <div className={libraryGridClassName(density)}>
-                {items.map((entry) => (
-                    <LibraryEntryCard
-                        key={entry.id}
-                        entry={entry}
-                        collection={filters.collection}
-                        density={density}
-                        onClick={() => onNavigateEntry(entry.mediaTitleId)}
-                    />
-                ))}
-            </div>
-            <LibraryPagination
-                filters={filters}
-                totalPages={totalPages}
-                onPreviousPage={onPreviousPage}
-                onNextPage={onNextPage}
-            />
-        </>
+        <div ref={footerRef} className="space-y-2 border-t border-border-subtle pt-4 text-center [overflow-anchor:none]">
+            <p role="status" className={loadMoreError ? 'text-sm font-medium text-danger-content' : 'sr-only'}>
+                {loadMoreError?.message ?? (isLoadingMore ? 'Loading more…' : '')}
+            </p>
+            <ActionButton
+                type="button"
+                tone="secondary"
+                aria-disabled={isBusy}
+                className="aria-disabled:cursor-not-allowed aria-disabled:opacity-45"
+                onClick={() => {
+                    if (!isBusy) void loadNextPage();
+                }}
+            >
+                {isLoadingMore ? 'Loading more…' : loadMoreError ? 'Try again' : 'Load more'}
+            </ActionButton>
+        </div>
     );
 }
 
@@ -174,19 +181,38 @@ export function LibraryContentSection({
     error,
     isLoading,
     hasCurrentData,
+    items,
+    filters,
+    hasActiveFilters,
     onRetry,
+    onNavigateEntry,
+    onNavigateProviders,
     density = 'comfortable',
-    ...results
+    ...loadMore
 }: LibraryContentSectionProps) {
     if (!hasCurrentData) {
-        if (error) return <LibraryErrorState error={error} onRetry={onRetry} />;
-        if (isLoading) return <LibraryLoadingGrid density={density} />;
+        return error ? <LibraryErrorState error={error} onRetry={onRetry} /> : <LibraryLoadingGrid density={density} />;
     }
 
     return (
         <>
             {error && <LibraryInlineError error={error} onRetry={onRetry} />}
-            <LibraryResults {...results} density={density} />
+            {items.length > 0 ? (
+                <div className={libraryGridClassName(density)}>
+                    {items.map((entry) => (
+                        <LibraryEntryCard
+                            key={entry.id}
+                            entry={entry}
+                            collection={filters.collection}
+                            density={density}
+                            onNavigateEntry={onNavigateEntry}
+                        />
+                    ))}
+                </div>
+            ) : (
+                <LibraryEmptyState hasActiveFilters={hasActiveFilters} onNavigateProviders={onNavigateProviders} />
+            )}
+            <LibraryLoadMore items={items} isLoading={isLoading} {...loadMore} />
         </>
     );
 }
