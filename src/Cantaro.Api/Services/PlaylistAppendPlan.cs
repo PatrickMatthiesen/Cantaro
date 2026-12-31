@@ -101,18 +101,28 @@ internal static class PlaylistAppendPlan
             (item, slot) => item with { RemoteItemId = slot.RemoteItemId });
         var accepted = before.Items.ToList();
         accepted.InsertRange(append.InsertAt ?? accepted.Count, added);
-        if (link.Service == "youtube" && pending.YouTubeLocalOrder is { } localOrder
-            && observed.Where((slot, index) => slot.Position != write.Before.Length + index).Any())
+        if (link.Service == "youtube" && pending.YouTubeLocalOrder is { } localOrder)
         {
-            // A confirmed video can land anywhere in an automatically sorted
-            // playlist. Acknowledge only our insertions, leaving independent
-            // additions for the ordinary merge on the next read.
-            var positions = after.Tracks.ToDictionary(slot => slot.RemoteItemId!, slot => slot.Position);
-            if (accepted.All(item => item.RemoteItemId is { } id && positions.ContainsKey(id)))
+            // Attribute only our insertions. Leave independent additions to
+            // the next read and unpositioned unavailable receipts in place.
+            if (observed.Where((slot, index) => slot.Position != write.Before.Length + index).Any())
             {
-                accepted = accepted.OrderBy(item => positions[item.RemoteItemId!]).ToList();
+                var positions = after.Tracks.ToDictionary(slot => slot.RemoteItemId!, slot => slot.Position);
+                bool HasPosition(PlaylistSyncItem item) => item.RemoteItemId is { } id && positions.ContainsKey(id);
+                var positioned = new Queue<PlaylistSyncItem>(accepted.Where(HasPosition)
+                    .OrderBy(item => positions[item.RemoteItemId!]));
+                accepted = accepted.Select(item => HasPosition(item) ? positioned.Dequeue() : item).ToList();
+            }
+
+            // Recovery may still have a deferred user move. Keep its saved
+            // comparison until the owner or the normal recovery path resolves it.
+            if (before.YouTubeRecovery == YouTubeRecoveryMode.None)
+            {
                 var videos = accepted.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
-                before = before with { YouTubeLocalOrder = localOrder.Where(videos.Contains).ToArray() };
+                var local = localOrder.Where(videos.Contains).ToArray();
+                var shared = local.ToHashSet(StringComparer.Ordinal);
+                var remote = accepted.Select(item => item.ExternalId).OfType<string>().Where(shared.Contains);
+                before = before with { YouTubeLocalOrder = local.SequenceEqual(remote) ? null : local };
             }
         }
         return before with { Items = accepted, ProviderRevision = after.Revision };

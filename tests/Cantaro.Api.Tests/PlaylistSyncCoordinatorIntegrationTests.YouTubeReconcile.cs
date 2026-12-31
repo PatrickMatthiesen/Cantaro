@@ -13,7 +13,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
     [Fact]
     public async Task YouTubeFullReconcile_LostInsertReplyDoesNotResendAgainstStaleReads()
     {
-        await using var scenario = await CreateYouTubeReconcileScenarioAsync();
+        await using var scenario = await CreateYouTubeReconcileScenarioAsync(useCantaroOrder: true);
         var client = new ReconcileYouTubeClient { LoseNextInsertReply = true, StaleReads = true };
         var coordinator = CreateYouTubeReconcileCoordinator(scenario, client);
         var originalEntries = await ConfirmationEntriesAsync(scenario);
@@ -68,11 +68,14 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task YouTubeFullReconcile_ResumesTwoMiddleInsertsWithoutReplay(bool lostFirstReply)
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task YouTubeFullReconcile_ResumesTwoMiddleInsertsWithoutReplay(bool lostFirstReply, bool useCantaroOrder)
     {
-        await using var scenario = await CreateYouTubeReconcileScenarioAsync();
+        await using var scenario = await CreateYouTubeReconcileScenarioAsync(useCantaroOrder);
+        var start = useCantaroOrder ? 1L : 2L;
         var db = scenario.Db;
         var last = await db.PlaylistEntries.SingleAsync(row => row.Position == 2);
         last.Position = 3;
@@ -96,7 +99,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         };
 
         await coordinator.RunAsync(scenario.Playlist.UserId, scenario.Playlist.Id, "youtube", default);
-        if (lostFirstReply) Assert.Equal([("X", 1L)], client.Inserts);
+        if (lostFirstReply) Assert.Equal([("X", start)], client.Inserts);
         else
         {
             var pending = await ReadOnlyYouTubeLinkAsync(scenario);
@@ -110,7 +113,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
             pending = await ReadOnlyYouTubeLinkAsync(scenario);
             Assert.Equal(("pending", "verifying_changes"), (pending.LastSyncStatus, pending.LastSyncIssueCode));
             Assert.NotNull(pending.PendingWriteJson);
-            Assert.Equal([("X", 1L), ("Y", 2L)], client.Inserts);
+            Assert.Equal([("X", start), ("Y", start + 1)], client.Inserts);
             Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
             source.AfterRead = null;
             clock.SetUtcNow(Assert.IsType<DateTimeOffset>(pending.NextAttemptAt));
@@ -121,11 +124,15 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
         Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
         Assert.Null(confirmed.PendingWriteJson);
-        Assert.Equal([("X", 1L), ("Y", 2L)], client.Inserts);
-        string[] expected = lostFirstReply ? ["A", "X", "Y", "C"] : ["A", "X", "Y", "C", "phone-video"];
-        Assert.Equal(expected, client.AppliedItems.Select(item => item.VideoId));
-        Assert.Equal(expected, await scenario.CanonicalIdsAsync());
-        Assert.Equal(entries, (await ConfirmationEntriesAsync(scenario)).Take(entries.Count));
+        Assert.Equal([("X", start), ("Y", start + 1)], client.Inserts);
+        string[] remote = useCantaroOrder ? ["A", "X", "Y", "C"] : ["A", "C", "X", "Y"];
+        Assert.Equal(lostFirstReply ? remote : [.. remote, "phone-video"], client.AppliedItems.Select(item => item.VideoId));
+        string[] local = lostFirstReply ? ["A", "X", "Y", "C"] : useCantaroOrder
+            ? ["A", "X", "Y", "C", "phone-video"] : ["A", "X", "Y", "phone-video", "C"];
+        Assert.Equal(local, await scenario.CanonicalIdsAsync());
+        var saved = await ConfirmationEntriesAsync(scenario);
+        Assert.Equal(entries.Select(entry => entry.Id), saved.Where(row => entries.Any(e => e.Id == row.Id)).Select(row => row.Id));
+        Assert.Equal(0, client.OtherWriteCount);
     }
 
     [Theory]
@@ -164,15 +171,16 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         await CreateYouTubeReconcileCoordinator(scenario, client).RunAsync(userId, playlistId, "youtube", default);
 
         if (insertFirst) Assert.Equal([("X", 2L), ("Y", 6L)], client.Inserts);
-        else Assert.Equal([("X", remove ? 1L : 4L)], client.Inserts);
+        else Assert.Equal([("X", remove ? 4L : 5L)], client.Inserts);
         Assert.Equal(1, client.OtherWriteCount);
         var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
         Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
         Assert.Null(confirmed.PendingWriteJson);
         var receipt = await PlaylistReceiptStore.ReadAsync(scenario.Db, confirmed, default);
         Assert.NotNull(receipt);
-        Assert.Equal(target, receipt.Items.Select(item => item.ExternalId));
-        Assert.Equal(target.Select(video => video switch { "X" => "inserted-1", "Y" => "inserted-2", _ => $"item-{video}" }),
+        var remote = insertFirst ? target : target.Where(id => id != "X").Append("X").ToArray();
+        Assert.Equal(remote, receipt.Items.Select(item => item.ExternalId));
+        Assert.Equal(remote.Select(video => video switch { "X" => "inserted-1", "Y" => "inserted-2", _ => $"item-{video}" }),
             receipt.Items.Select(item => item.RemoteItemId));
         Assert.Equal(entries, await ConfirmationEntriesAsync(scenario));
     }
@@ -210,10 +218,11 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         await coordinator.RunAsync(userId, playlistId, "youtube", default);
 
         if (lostReply) client.AddPhoneItem("phone-item", video);
-        Assert.Equal([("X", 1L)], client.Inserts);
-        Assert.Equal(["item-A", "inserted-1", "item-C", "phone-item"], client.AppliedItems.Select(item => item.Id));
+        Assert.Equal([("X", 2L)], client.Inserts);
+        Assert.Equal(["item-A", "item-C", "inserted-1", "phone-item"], client.AppliedItems.Select(item => item.Id));
         var pending = await ReadOnlyYouTubeLinkAsync(scenario);
-        Assert.NotNull(pending.PendingWriteJson);
+        if (interrupted || lostReply) Assert.NotNull(pending.PendingWriteJson);
+        else Assert.Null(pending.PendingWriteJson);
         if (!lostReply)
         {
             Assert.Equal("pending", pending.LastSyncStatus);
@@ -229,19 +238,21 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
         Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
         Assert.Null(confirmed.PendingWriteJson);
-        Assert.Equal(["A", "X", "C", video], await scenario.CanonicalIdsAsync());
+        Assert.Equal(["A", "X", video, "C"], await scenario.CanonicalIdsAsync());
         var merged = await ConfirmationEntriesAsync(scenario);
-        Assert.Equal(entries, merged.Take(3));
-        Assert.Equal(phoneTrack, merged[3].Track);
+        Assert.Equal(entries.Take(2), merged.Take(2));
+        // A second copy keeps the original C as the first occurrence.
+        Assert.Equal(entries[2].Id, merged[repeat ? 2 : 3].Id);
+        Assert.Equal(phoneTrack, merged[repeat ? 3 : 2].Track);
         var receipt = await PlaylistReceiptStore.ReadAsync(scenario.Db, confirmed, default);
         Assert.NotNull(receipt);
-        Assert.Equal(["item-A", "inserted-1", "item-C", "phone-item"], receipt.Items.Select(item => item.RemoteItemId));
+        Assert.Equal(["item-A", "item-C", "inserted-1", "phone-item"], receipt.Items.Select(item => item.RemoteItemId));
 
         scenario.Db.ChangeTracker.Clear();
         await coordinator.RunAsync(userId, playlistId, "youtube", default);
 
         Assert.Equal(merged, await ConfirmationEntriesAsync(scenario));
-        Assert.Equal([("X", 1L)], client.Inserts);
+        Assert.Equal([("X", 2L)], client.Inserts);
         Assert.Equal(0, client.OtherWriteCount);
         Assert.Null((await ReadOnlyYouTubeLinkAsync(scenario)).PendingWriteJson);
     }
@@ -324,7 +335,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var confirmed = await ReadOnlyYouTubeLinkAsync(scenario);
         Assert.True(confirmed.LastSyncStatus == "success", confirmed.LastError);
         Assert.Null(confirmed.PendingWriteJson);
-        Assert.Equal([("X", 1L)], client.Inserts);
+        Assert.Equal([("X", 2L)], client.Inserts);
     }
 
     [Fact]
@@ -357,10 +368,16 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal("playlist_changed", (await ReadOnlyYouTubeLinkAsync(scenario)).LastSyncIssueCode);
     }
 
-    private static async Task<Scenario> CreateYouTubeReconcileScenarioAsync()
+    private static async Task<Scenario> CreateYouTubeReconcileScenarioAsync(bool useCantaroOrder = false)
     {
         var scenario = await Scenario.CreateAsync(["A", "C"]);
         scenario.Link("youtube", ["A", "C"]);
+        if (useCantaroOrder)
+        {
+            // An explicit choice still exercises exact-position recovery.
+            var link = scenario.Mapping("youtube");
+            link.BaselineJson = (PlaylistReceiptStore.Header(link)! with { YouTubeRecovery = YouTubeRecoveryMode.AllowReorder }).Serialize();
+        }
         var last = await scenario.Db.PlaylistEntries.SingleAsync(entry => entry.Position == 1);
         last.Position = 2;
         scenario.Db.PlaylistEntries.Add(new PlaylistEntry

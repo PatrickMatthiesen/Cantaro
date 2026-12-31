@@ -313,10 +313,20 @@ public sealed partial class PlaylistSyncCoordinator
         var after = PlaylistAppendPlan.Verify(link, read.Account, before, pending, capture.Membership)
             ?? throw new PlatformApiException("playlist_verification_failed", "Cantaro could not verify the added songs.", 502);
         var start = plan.InsertAt ?? read.Snapshot.Tracks.Count;
-        var retained = capture.Membership.Tracks.Where((_, i) => i < start || i >= start + additions.Count);
-        if (!pending.TrackWrite!.Target.SequenceEqual(capture.Membership.Tracks.Select(slot => slot.ExternalId))
-            || read.Snapshot.Tracks.Zip(retained).Any(pair =>
-                pair.First.IsAvailable != pair.Second.IsAvailable || pair.First.RemoteItemId != pair.Second.RemoteItemId))
+        var write = pending.TrackWrite!;
+        var tracks = capture.Membership.Tracks;
+        // Returned playlist item IDs locate the confirmed batch under any
+        // YouTube sort order. Older recovery modes retain their existing checks.
+        var inserted = batch is not null && read.YouTubeRecovery == YouTubeRecoveryMode.None
+            ? write.Append!.InsertedItemIds!.Zip(additions).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal)
+            : null;
+        var added = tracks.Select((slot, index) => inserted is not null ? inserted.GetValueOrDefault(slot.RemoteItemId!)
+            : index >= start && index < start + additions.Count ? additions[index - start] : null).ToArray();
+        var retained = tracks.Where((_, index) => added[index] is null);
+        if (tracks.Count != read.Snapshot.Tracks.Count + additions.Count
+            || inserted is null && !write.Target.SequenceEqual(tracks.Select(slot => slot.ExternalId))
+            || read.Snapshot.Tracks.Zip(retained).Any(pair => pair.First.ExternalId != pair.Second.ExternalId
+                || pair.First.IsAvailable != pair.Second.IsAvailable || pair.First.RemoteItemId != pair.Second.RemoteItemId))
         {
             // The append succeeded alongside an independent edit. Only
             // acknowledge our own work. The next merge imports the edit.
@@ -326,18 +336,15 @@ public sealed partial class PlaylistSyncCoordinator
             await db.SaveChangesAsync(ct);
             return null;
         }
-        var slots = capture.Membership.Tracks.Select((slot, index) =>
-        {
-            if (index < start) return read.Snapshot.Tracks[index];
-            if (index >= start + additions.Count)
-                return read.Snapshot.Tracks[index - additions.Count] with { Position = index };
-            var item = additions[index - start];
-            return slot with { DestinationBinding = item.DestinationBinding,
-                TrackId = item.TrackId, ObservationId = item.ObservationId };
-        }).ToArray();
+        var next = 0;
+        var slots = tracks.Select((slot, index) => added[index] is { } item
+            ? slot with { DestinationBinding = item.DestinationBinding, TrackId = item.TrackId, ObservationId = item.ObservationId }
+            : read.Snapshot.Tracks[next++] with { Position = index }).ToArray();
         var result = capture.Membership with { Tracks = slots };
         await PlaylistMembershipStore.ClassifyAsync(db, link, capture.Account, verified.Generation, result, ct);
         read.Source = verified;
+        if (read.YouTubeRecovery == YouTubeRecoveryMode.None)
+            read.YouTubeLocalOrder = after.YouTubeLocalOrder;
         await PlaylistReceiptStore.StageAsync(db, link, after, ct);
         link.PendingWriteJson = null;
         await db.SaveChangesAsync(ct);
