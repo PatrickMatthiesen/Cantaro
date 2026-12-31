@@ -18,6 +18,8 @@ export interface PlaylistHeldSong {
   previewToken?: string | null;
   decision?: 'keep' | null;
   canMerge?: boolean;
+  versionLabel?: string | null;
+  otherVersionLabel?: string | null;
 }
 
 export interface PlaylistOrderComparison {

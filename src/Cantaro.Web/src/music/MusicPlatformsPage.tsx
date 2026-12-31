@@ -13,7 +13,9 @@ import { GlassCard, SegmentedSwitch, StatusBadge, type SegmentedSwitchOption } f
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { MusicLibraryPanel } from './MusicLibraryPanel';
 import { MusicPageShell } from './MusicPageShell';
+import { MusicRetryTime } from './MusicRelativeTime';
 import { formatRelativeTime, isPlatformId, latestTimestamp, platformName } from './musicPresentation';
+import { currentPlaylistStatuses, overviewSyncHealth, playlistSyncOverview, type PlaylistOverview, type PlaylistOverviewMapping } from './playlistSyncOverview';
 import {
   consumePlaylistSyncActivityFocus,
   progressFromSyncJob,
@@ -22,7 +24,8 @@ import {
   type PlaylistSyncProgress,
 } from './playlistSyncProgress';
 import { useConnectedMusicPlatforms } from './useConnectedMusicPlatforms';
-import { useAddPlatformMenu, useOverviewSyncStatus, usePlaylistSyncJobs } from './useMusicPlatformsOverview';
+import { useAddPlatformMenu, useOverviewPlaylistDetails, useOverviewSyncStatus, usePlaylistSyncJobs } from './useMusicPlatformsOverview';
+import { usePlaylistRetryClock } from './usePlaylistRetryClock';
 
 type SyncOverviewView = 'platform' | 'syncGroup';
 
@@ -45,19 +48,6 @@ function serviceName(service: string): string {
 
 function asPlatformId(service: string): PlatformId | null {
   return isPlatformId(service) ? service : null;
-}
-
-function statusLabel(status?: string | null): string {
-  const labels: Record<string, string> = {
-    success: 'Synced', pending: 'Sync pending', running: 'Syncing',
-    rate_limited: 'Waiting for platform', quota_limited: 'Spotify quota reached', partial_failure: 'Partial', error: 'Issue',
-  };
-  return labels[status ?? ''] ?? 'Ready';
-}
-
-function platformPlaylistSummary(entryCount: number, status: string | null | undefined, platform: string, syncedAt?: string) {
-  const state = status === 'rate_limited' ? `Waiting for ${platform}` : statusLabel(status);
-  return `${entryCount.toLocaleString()} songs · ${['pending', 'running', 'rate_limited', 'quota_limited'].includes(status ?? '') ? state : formatRelativeTime(syncedAt)}`;
 }
 
 function AddPlatformMenu({ menuRef, isOpen, platformsToAdd, onToggle, onSelectPlatform }: AddPlatformMenuProps) {
@@ -110,7 +100,7 @@ function MetricCard({
   icon: Parameters<typeof MusicUiIcon>[0]['name'];
   label: string;
   value: string;
-  detail: string;
+  detail?: string;
   tone?: 'violet' | 'emerald' | 'amber' | 'rose';
 }) {
   const toneClass = {
@@ -129,31 +119,58 @@ function MetricCard({
         <div className="min-w-0">
           <p className="text-sm text-content-muted">{label}</p>
           <p className="mt-1 text-2xl font-black text-content">{value}</p>
-          <p className="truncate text-xs font-semibold text-content-muted">{detail}</p>
+          {detail ? <p className="text-xs font-semibold text-content-muted">{detail}</p> : null}
         </div>
       </div>
     </div>
   );
 }
 
-function PlaylistStatusIcon({ status }: { status?: string | null }) {
-  const isHealthy = status === 'success';
-  const isProblem = status === 'partial_failure' || status === 'error';
+function MappingStatus({ mapping, entryCount }: { mapping: PlaylistOverviewMapping; entryCount?: number }) {
+  const now = usePlaylistRetryClock(mapping.retryAt);
+  const { label, retryAt, progress, lastSyncedAt } = mapping;
+  const summary = [
+    entryCount === undefined ? null : `${entryCount.toLocaleString()} songs`,
+    label,
+    label === 'Synced' && lastSyncedAt ? formatRelativeTime(lastSyncedAt) : null,
+  ].filter(Boolean).join(' · ');
+  return <span className="block text-xs font-semibold text-content-muted">
+    <span className="block">{summary}</span>
+    {progress ? <span className="block">{progress}</span> : null}
+    {retryAt !== null ? <span className="block"><MusicRetryTime timestamp={retryAt} now={now} /></span> : null}
+    <MappingReviewDetails mapping={mapping} />
+  </span>;
+}
+
+function MappingReviewDetails({ mapping: { recordings, orderDecision, unmatched, label } }: { mapping: PlaylistOverviewMapping }) {
+  const showOrder = orderDecision && !['Order needs review', 'Order choices on hold'].includes(label);
+  return <>
+    {recordings > 0 ? <span className="block">{recordings.toLocaleString()} recording {recordings === 1 ? 'match' : 'matches'} to review</span> : null}
+    {showOrder ? <span className="block">Order decision pending</span> : null}
+    {unmatched > 0 ? <span className="block">{unmatched.toLocaleString()} unmatched</span> : null}
+  </>;
+}
+
+function PlaylistStatusIcon({ mapping }: { mapping: PlaylistOverviewMapping }) {
+  const status = mapping.needsAttention || mapping.state === 'waiting' ? 'warning' : mapping.state;
+  const appearance = {
+    warning: ['warning', 'bg-warning-surface text-warning-content'],
+    synced: ['squareCheck', 'bg-success-surface text-success-content'],
+  } as const;
+  const [icon, color] = status === 'warning' || status === 'synced' ? appearance[status] : ['clock', 'bg-surface-subtle text-content-muted'] as const;
 
   return (
-    <span className={`flex h-8 w-8 items-center justify-center ${
-      isHealthy ? 'bg-success-surface text-success-content' : isProblem ? 'bg-warning-surface text-warning-content' : 'bg-surface-subtle text-content-muted'
-    }`}>
-      <MusicUiIcon name={isHealthy ? 'squareCheck' : isProblem ? 'warning' : 'clock'} className="h-4 w-4" />
+    <span className={`flex h-8 w-8 items-center justify-center ${color}`}>
+      <MusicUiIcon name={icon} className="h-4 w-4" />
     </span>
   );
 }
 
 function PlatformGroupedView({
-  library,
+  playlists,
   connectedPlatformIds,
 }: {
-  library: MusicLibraryResponse;
+  playlists: PlaylistOverview[];
   connectedPlatformIds: PlatformId[];
 }) {
   const connectedPlatformIdSet = new Set(connectedPlatformIds);
@@ -161,7 +178,9 @@ function PlatformGroupedView({
   return (
     <div className="grid gap-x-8 gap-y-6 lg:grid-cols-2">
       {platformCatalog.map((platform) => {
-        const playlists = library.playlists.filter((playlist) => playlist.services.some((service) => service.service === platform.id));
+        const mappings = playlists.flatMap((playlist) => playlist.services
+          .filter((service) => service.service === platform.id)
+          .map((mapping) => ({ playlist, mapping })));
         const isConnected = connectedPlatformIdSet.has(platform.id);
 
         return (
@@ -174,35 +193,30 @@ function PlatformGroupedView({
                   <StatusBadge status={isConnected ? 'connected' : platform.implemented ? 'available' : 'warning'} />
                 </div>
                 <p className="mt-1 text-xs font-semibold text-content-muted">
-                  {playlists.length.toLocaleString()} synced playlist{playlists.length === 1 ? '' : 's'}
+                  {mappings.length.toLocaleString()} playlist {mappings.length === 1 ? 'link' : 'links'}
                 </p>
               </div>
             </div>
 
             <div className="min-h-0 flex-1 space-y-2">
-              {playlists.slice(0, 5).map((playlist) => {
-                const mapping = playlist.services.find((service) => service.service === platform.id);
-                return (
+              {mappings.filter(({ mapping }, index) => index < 5 || mapping.needsAttention || mapping.state !== 'synced').map(({ playlist, mapping }) => (
                   <Link
-                    key={`${platform.id}-${playlist.id}`}
+                    key={`${playlist.id}-${mapping.servicePlaylistId}`}
                     to="/music/playlists/$playlistId"
                     params={{ playlistId: playlist.id }}
                     className="grid grid-cols-[1fr_auto] items-center gap-3 border-t border-border-subtle px-1 py-2.5 transition-colors hover:bg-surface-hover"
                   >
                     <span className="min-w-0">
                       <span className="block truncate text-sm font-black text-content">{playlist.name}</span>
-                      <span className="block text-xs font-semibold text-content-muted">
-                        {platformPlaylistSummary(playlist.entryCount, mapping?.lastSyncStatus, platform.name, mapping?.lastSyncedAt)}
-                      </span>
+                      <MappingStatus mapping={mapping} entryCount={playlist.entryCount} />
                     </span>
-                    <PlaylistStatusIcon status={mapping?.lastSyncStatus} />
+                    <PlaylistStatusIcon mapping={mapping} />
                   </Link>
-                );
-              })}
-              {playlists.length === 0 ? (
+              ))}
+              {mappings.length === 0 ? (
                 <div className="flex min-h-32 flex-col items-center justify-center border-y border-border-subtle px-4 text-center">
                   <MusicUiIcon name="cloudSync" className="h-8 w-8 text-content-subtle" />
-                  <p className="mt-2 text-sm font-black text-content">No synced playlists</p>
+                  <p className="mt-2 text-sm font-black text-content">No linked playlists</p>
                   <p className="mt-1 text-xs font-semibold text-content-muted">Create a sync to pull playlists into Cantaro.</p>
                 </div>
               ) : null}
@@ -214,10 +228,8 @@ function PlatformGroupedView({
   );
 }
 
-function SyncGroupView({ library }: { library: MusicLibraryResponse }) {
-  const syncedPlaylists = library.playlists.filter((playlist) => playlist.services.length > 0);
-
-  if (syncedPlaylists.length === 0) {
+function SyncGroupView({ playlists }: { playlists: PlaylistOverview[] }) {
+  if (playlists.length === 0) {
     return (
       <GlassCard className="border-x-0 p-8 text-center">
         <MusicUiIcon name="repeat" className="mx-auto h-10 w-10 text-accent" />
@@ -231,9 +243,8 @@ function SyncGroupView({ library }: { library: MusicLibraryResponse }) {
 
   return (
     <div className="grid gap-4 xl:grid-cols-2">
-      {syncedPlaylists.map((playlist) => {
+      {playlists.map((playlist) => {
         const lastSync = latestTimestamp(playlist.services.map((service) => service.lastSyncedAt));
-        const hasProblem = playlist.services.some((service) => service.lastSyncStatus === 'partial_failure' || service.lastSyncStatus === 'error');
 
         return (
           <GlassCard key={playlist.id} className="border-x-0 p-4">
@@ -246,7 +257,6 @@ function SyncGroupView({ library }: { library: MusicLibraryResponse }) {
                   {playlist.entryCount.toLocaleString()} songs · last sync {formatRelativeTime(lastSync)}
                 </p>
               </div>
-              <StatusBadge status={hasProblem ? 'warning' : 'connected'} />
             </div>
 
             <div className="mt-4 grid gap-2 sm:grid-cols-2">
@@ -259,7 +269,7 @@ function SyncGroupView({ library }: { library: MusicLibraryResponse }) {
                       : <MusicUiIcon name="cable" className="h-8 w-8 shrink-0 p-1.5 text-content-muted" />}
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-black text-content">{serviceName(service.service)}</span>
-                      <span className="block truncate text-xs font-semibold text-content-muted">{statusLabel(service.lastSyncStatus)}{['pending', 'running', 'rate_limited', 'quota_limited'].includes(service.lastSyncStatus ?? '') ? '' : ` · ${formatRelativeTime(service.lastSyncedAt)}`}</span>
+                      <MappingStatus mapping={service} />
                     </span>
                   </div>
                 );
@@ -424,38 +434,22 @@ function ProgressActivityRow({ job }: { job: MusicSyncJobResponse }) {
   );
 }
 
-function ActivityPanel({ library, syncStatus, syncJobs }: { library: MusicLibraryResponse; syncStatus: SyncStatusResponse | null; syncJobs: MusicSyncJobResponse[] }) {
-  const activities = useMemo(() => {
-    const fromLibrary = library.playlists.flatMap((playlist) =>
-      playlist.services.map((service) => ({
-        id: `${playlist.id}-${service.service}-${service.servicePlaylistId}`,
-        playlistName: playlist.name,
-        service: service.service,
-        status: service.lastSyncStatus,
-        lastSyncedAt: service.lastSyncedAt,
-      })),
-    );
-
-    const fromStatus = syncStatus?.playlists.map((playlist) => ({
-      id: `${playlist.playlistId}-${playlist.service}-${playlist.servicePlaylistId}`,
-      playlistName: playlist.name,
-      service: playlist.service,
-      status: playlist.lastSyncStatus,
-      lastSyncedAt: playlist.lastSyncedAt,
-    })) ?? [];
-
-    return [...fromLibrary, ...fromStatus]
-      .filter((activity, index, all) => all.findIndex((item) => item.id === activity.id) === index)
+function ActivityPanel({ playlists, syncJobs }: { playlists: PlaylistOverview[]; syncJobs: MusicSyncJobResponse[] }) {
+  const activities = useMemo(() => playlists.flatMap((playlist) => playlist.services.map((mapping) => ({
+    id: `${playlist.id}-${mapping.service}-${mapping.servicePlaylistId}`,
+    playlistName: playlist.name,
+    service: mapping.service,
+    lastSyncedAt: mapping.lastSyncedAt,
+  })))
+      .filter((activity) => activity.lastSyncedAt)
       .sort((left, right) => new Date(right.lastSyncedAt ?? 0).getTime() - new Date(left.lastSyncedAt ?? 0).getTime())
-      .slice(0, 5);
-  }, [library.playlists, syncStatus?.playlists]);
+      .slice(0, 5), [playlists]);
 
   return (
     <GlassCard className="border-x-0 p-5">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-black text-content">Recent sync activity</h2>
-          <p className="mt-1 text-sm font-semibold text-content-muted">Compact status from the latest known playlist mappings.</p>
         </div>
         <MusicUiIcon name="activity" className="h-5 w-5 text-accent" />
       </div>
@@ -472,7 +466,7 @@ function ActivityPanel({ library, syncStatus, syncJobs }: { library: MusicLibrar
               <span className="min-w-0">
                 <span className="block truncate text-sm font-black text-content">{activity.playlistName}</span>
                 <span className="block truncate text-xs font-semibold text-content-muted">
-                  {serviceName(activity.service)} playlist linked to Cantaro
+                  Last sync with {serviceName(activity.service)}
                 </span>
               </span>
               <span className="text-right text-xs font-black text-content-muted">{formatRelativeTime(activity.lastSyncedAt)}</span>
@@ -486,14 +480,14 @@ function ActivityPanel({ library, syncStatus, syncJobs }: { library: MusicLibrar
   );
 }
 
-function HealthPanel({ library, syncStatus }: { library: MusicLibraryResponse; syncStatus: SyncStatusResponse | null }) {
-  const syncedPlaylists = library.playlists.filter((playlist) => playlist.services.length > 0);
-  const failedCount = syncedPlaylists.flatMap((playlist) => playlist.services).filter((service) => service.lastSyncStatus === 'partial_failure' || service.lastSyncStatus === 'error').length;
+function HealthPanel({ counts, syncStatus }: { counts: ReturnType<typeof overviewSyncHealth>['counts']; syncStatus: SyncStatusResponse | null }) {
+  const rateWindow = syncStatus?.overall;
   const healthRows = [
-    { label: 'Platform connections', value: `${syncStatus?.overall.canSyncNow ? 'Ready' : 'Limited'}`, healthy: Boolean(syncStatus?.overall.canSyncNow) },
-    { label: 'Synced playlists', value: syncedPlaylists.length.toLocaleString(), healthy: syncedPlaylists.length > 0 },
-    { label: 'Failed or partial mappings', value: failedCount.toLocaleString(), healthy: failedCount === 0 },
-    { label: 'Rate window remaining', value: (syncStatus?.overall.remainingSongsInWindow ?? 0).toLocaleString(), healthy: Boolean(syncStatus?.overall.canSyncNow) },
+    { label: 'Playlist links needing attention', value: counts.attention.toLocaleString() },
+    { label: 'Waiting to sync', value: counts.waiting.toLocaleString() },
+    { label: 'Sync in progress', value: counts.working.toLocaleString() },
+    { label: 'Awaiting first sync', value: counts.firstSync.toLocaleString() },
+    ...(rateWindow ? [{ label: 'Rate window remaining', value: rateWindow.remainingSongsInWindow.toLocaleString() }] : []),
   ];
 
   return (
@@ -501,19 +495,15 @@ function HealthPanel({ library, syncStatus }: { library: MusicLibraryResponse; s
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-black text-content">Sync health</h2>
-          <p className="mt-1 text-sm font-semibold text-content-muted">Whether Cantaro can safely run playlist sync right now.</p>
         </div>
-        <MusicUiIcon name="shieldCheck" className="h-5 w-5 text-emerald-500" />
+        <MusicUiIcon name="shieldCheck" className="h-5 w-5 text-content-muted" />
       </div>
 
       <div className="mt-4 divide-y divide-border-subtle">
         {healthRows.map((row) => (
           <div key={row.label} className="flex items-center justify-between gap-3 py-3 text-sm">
             <span className="font-semibold text-content-muted">{row.label}</span>
-            <span className={`inline-flex items-center gap-2 font-black ${row.healthy ? 'text-emerald-600' : 'text-amber-600'}`}>
-              {row.value}
-              <MusicUiIcon name={row.healthy ? 'squareCheck' : 'warning'} className="h-4 w-4" />
-            </span>
+            <span className="font-black text-content">{row.value}</span>
           </div>
         ))}
       </div>
@@ -577,15 +567,15 @@ function OverviewMetrics({
   syncedPlaylistCount: number;
   totalPlaylistCount: number;
   healthValue: string;
-  healthTone: 'emerald' | 'amber';
+  healthTone: 'emerald' | 'amber' | 'violet';
   statusMessage?: string;
   lastSync: string | null;
 }) {
   return (
     <section className="grid grid-cols-2 gap-x-6 md:grid-cols-4">
       <MetricCard icon="cable" label="Connected platforms" value={isCheckingConnectedAccounts ? '...' : connectedPlatformCount.toString()} detail={`${platformCatalog.length} platforms configured`} />
-      <MetricCard icon="listMusic" label="Synced playlists" value={syncedPlaylistCount.toString()} detail={`${totalPlaylistCount.toLocaleString()} total Cantaro playlists`} />
-      <MetricCard icon="shieldCheck" label="Sync health" value={healthValue} detail={statusMessage ?? 'Current systems normal'} tone={healthTone} />
+      <MetricCard icon="listMusic" label="Linked playlists" value={syncedPlaylistCount.toString()} detail={`${totalPlaylistCount.toLocaleString()} total Cantaro playlists`} />
+      <MetricCard icon="shieldCheck" label="Sync health" value={healthValue} detail={statusMessage} tone={healthTone} />
       <MetricCard icon="clock" label="Last sync" value={formatRelativeTime(lastSync)} detail="Across all mapped playlists" />
     </section>
   );
@@ -595,6 +585,8 @@ function MusicPlatformsOverview({ library }: { library: MusicLibraryResponse }) 
   const [view, setView] = useState<SyncOverviewView>('platform');
   const activitySectionRef = useRef<HTMLElement | null>(null);
   const syncStatus = useOverviewSyncStatus();
+  const latestStatuses = useMemo(() => currentPlaylistStatuses(library.playlists, syncStatus?.playlists), [library.playlists, syncStatus]);
+  const details = useOverviewPlaylistDetails(latestStatuses);
   const syncJobs = usePlaylistSyncJobs();
   const {
     addPlatformMenuRef,
@@ -606,11 +598,10 @@ function MusicPlatformsOverview({ library }: { library: MusicLibraryResponse }) 
   const connectedPlatformIdSet = new Set(connectedPlatformIds);
   const connectedPlatforms = platformCatalog.filter((platform) => connectedPlatformIdSet.has(platform.id));
   const platformsToAdd = platformCatalog.filter((platform) => !connectedPlatformIdSet.has(platform.id));
-  const syncedPlaylists = library.playlists.filter((playlist) => playlist.services.length > 0);
-  const lastSync = latestTimestamp(syncedPlaylists.flatMap((playlist) => playlist.services.map((service) => service.lastSyncedAt)));
-  const hasSyncProblem = syncedPlaylists.some((playlist) => playlist.services.some((service) => service.lastSyncStatus === 'partial_failure' || service.lastSyncStatus === 'error'));
-  const healthValue = hasSyncProblem ? 'Needs review' : syncedPlaylists.length > 0 ? 'Healthy' : 'Ready';
-  const healthTone = hasSyncProblem ? 'amber' : 'emerald';
+  const playlists = useMemo(() => playlistSyncOverview(latestStatuses, details), [latestStatuses, details]);
+  const mappings = playlists.flatMap((playlist) => playlist.services);
+  const lastSync = latestTimestamp(mappings.map((mapping) => mapping.lastSyncedAt));
+  const { counts, healthValue, healthTone } = overviewSyncHealth(mappings, syncStatus?.overall.canSyncNow);
 
   useEffect(() => {
     if (syncJobs.length === 0 || !consumePlaylistSyncActivityFocus(new Set(syncJobs.map((job) => job.id)))) return;
@@ -634,18 +625,17 @@ function MusicPlatformsOverview({ library }: { library: MusicLibraryResponse }) 
         <OverviewMetrics
           isCheckingConnectedAccounts={isCheckingConnectedAccounts}
           connectedPlatformCount={connectedPlatforms.length}
-          syncedPlaylistCount={syncedPlaylists.length}
+          syncedPlaylistCount={playlists.length}
           totalPlaylistCount={library.summary.playlistCount}
           healthValue={healthValue}
           healthTone={healthTone}
-          statusMessage={syncStatus?.overall.message}
+          statusMessage={syncStatus?.overall.canSyncNow === false ? syncStatus.overall.message : undefined}
           lastSync={lastSync}
         />
 
         <section className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-black text-content">Current synced playlists</h2>
-            <p className="mt-1 text-sm font-semibold text-content-muted">Switch between platform ownership and canonical Cantaro sync groups.</p>
+            <h2 className="text-xl font-black text-content">Linked playlists</h2>
           </div>
           <SegmentedSwitch
             label="View by"
@@ -656,14 +646,14 @@ function MusicPlatformsOverview({ library }: { library: MusicLibraryResponse }) 
         </section>
 
         {view === 'platform' ? (
-          <PlatformGroupedView library={library} connectedPlatformIds={connectedPlatformIds} />
+          <PlatformGroupedView playlists={playlists} connectedPlatformIds={connectedPlatformIds} />
         ) : (
-          <SyncGroupView library={library} />
+          <SyncGroupView playlists={playlists} />
         )}
 
         <section ref={activitySectionRef} className="grid scroll-mt-28 gap-5 xl:grid-cols-[minmax(0,1fr)_460px]">
-          <ActivityPanel library={library} syncStatus={syncStatus} syncJobs={syncJobs} />
-          <HealthPanel library={library} syncStatus={syncStatus} />
+          <ActivityPanel playlists={playlists} syncJobs={syncJobs} />
+          <HealthPanel counts={counts} syncStatus={syncStatus} />
         </section>
       </div>
     </MusicPageShell>

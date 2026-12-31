@@ -1,7 +1,7 @@
 import type { PlaylistSyncLink } from '@cantaro/client-shared/music';
 import { platformName } from './musicPresentation';
 
-type LinkStatus = Pick<PlaylistSyncLink, 'service' | 'state' | 'lastSyncStatus' | 'reconnectRequired' | 'issueCode' | 'nextAttemptAt' | 'heldSongs'> & Partial<Pick<PlaylistSyncLink, 'syncMode' | 'unresolvedCount'>>;
+type LinkStatus = Pick<PlaylistSyncLink, 'state' | 'lastSyncStatus' | 'reconnectRequired' | 'issueCode' | 'nextAttemptAt' | 'heldSongs'> & { service: string } & Partial<Pick<PlaylistSyncLink, 'syncMode' | 'unresolvedCount'>>;
 
 const syncIssues = new Map([
   ['recording_conflict', { label: 'Sync paused to protect saved matches', guidance: 'Cantaro found conflicting matches for the same songs.' }],
@@ -27,10 +27,18 @@ const partialIssueLabels = new Map([
   ['repeated_items', 'Repeated songs kept in place'],
   ['linked_recording_conflict', 'Related recordings preserved'],
 ]);
-const linkedReadLabels = { spotify: 'Waiting for YouTube', youtube: 'Waiting for Spotify' };
+const linkedReadLabels = new Map([['spotify', 'Waiting for YouTube'], ['youtube', 'Waiting for Spotify']]);
+
+export function pendingPlaylistRecordingCount(link: Pick<PlaylistSyncLink, 'heldSongs'>) {
+  return link.heldSongs?.filter((song) => song.decision !== 'keep').length ?? 0;
+}
 
 export function hasPendingPlaylistRecordingDecisions(link: Pick<PlaylistSyncLink, 'heldSongs'>) {
-  return link.heldSongs?.some((song) => song.decision !== 'keep') ?? false;
+  return pendingPlaylistRecordingCount(link) > 0;
+}
+
+export function hasPlaylistOrderDecision(link: Pick<PlaylistSyncLink, 'orderDecisionPending' | 'lastSyncStatus'>) {
+  return link.orderDecisionPending ?? link.lastSyncStatus === 'order_conflict';
 }
 
 export function allPlaylistRecordingDecisionsSaved(link: Pick<PlaylistSyncLink, 'heldSongs'>) {
@@ -90,7 +98,7 @@ export function isPlaylistProviderCooldown(status: string | null | undefined) {
 
 function partialLabel(link: LinkStatus) {
   const issue = link.issueCode ?? '';
-  if (issue === 'linked_read_incomplete') return linkedReadLabels[link.service];
+  if (issue === 'linked_read_incomplete') return linkedReadLabels.get(link.service) ?? 'Waiting for linked playlist';
   const label = partialIssueLabels.get(issue);
   if (label) return label;
   const recordingIssue = recordingIssues.has(issue);
@@ -101,9 +109,8 @@ function partialLabel(link: LinkStatus) {
 }
 
 function recordingReviewLabel(link: LinkStatus) {
-  if (link.service === 'spotify') return 'Spotify matches differ';
-  const pending = link.heldSongs?.filter((song) => song.decision !== 'keep');
-  return pending?.length === 1 ? 'Possible duplicate' : 'Possible duplicates';
+  if (link.service === 'spotify') return 'Cantaro recording matches differ';
+  return pendingPlaylistRecordingCount(link) === 1 ? 'Possible duplicate' : 'Possible duplicates';
 }
 
 function partialGuidance(link: LinkStatus) {
@@ -160,10 +167,11 @@ export function playlistLinkResultLabel(link: LinkStatus) {
   if (link.lastSyncStatus === 'partial') return partialLabel(link);
   const syncLabels: Record<string, string> = {
     success: 'Synced', pending: 'Sync queued',
-    running: 'Syncing', rate_limited: `Waiting for ${platformName(link.service)}`,
+    running: 'Syncing', rate_limited: waitingLabel(link),
     quota_limited: waitingLabel(link),
     order_conflict: playlistLinkOrderBlockReason(link) ? 'Order choices on hold' : 'Order needs review',
-    initialization_pending: 'First sync needs review', error: 'Sync failed',
+    initialization_pending: 'First sync needs review', initializing: 'Starting first sync',
+    awaiting_first_sync: 'Pending first sync', partial_failure: 'Partially synced', error: 'Sync failed',
   };
   const fallbackLabels: Record<string, string> = { active: 'Pending first sync' };
   return syncLabels[link.lastSyncStatus ?? ''] ?? fallbackLabels[link.state] ?? link.state.replaceAll('_', ' ');
@@ -199,9 +207,21 @@ export function hasPlaylistRecordingConflict(link: LinkStatus) {
 }
 
 export function playlistLinkMatchResult(link: LinkStatus & Pick<PlaylistSyncLink, 'unresolvedCount'>) {
-  if (link.unresolvedCount <= 0 || playlistLinkSyncActivity(link) === 'verifying') return null;
-  const showCount = link.state === 'active' && !hasPendingPlaylistRecordingDecisions(link)
+  if (link.unresolvedCount <= 0 || link.state !== 'active' || playlistLinkNeedsReconnect(link)) return null;
+  const activity = playlistLinkSyncActivity(link);
+  if (activity === 'waiting' || activity === 'verifying') return null;
+  const showCount = !hasPendingPlaylistRecordingDecisions(link)
     && (link.lastSyncStatus === 'success' || link.lastSyncStatus === 'partial')
     && !['linked_write_uncertain', 'linked_read_incomplete', 'verification_pending', 'automatic_paused'].includes(link.issueCode ?? '');
-  return showCount && !playlistLinkNeedsReconnect(link) ? 'count' : 'review';
+  return showCount ? 'count' : 'review';
+}
+
+export function playlistLinkMatchingProgress(link: LinkStatus & Pick<PlaylistSyncLink, 'matchingProcessedCount' | 'matchingTotalCount'>) {
+  if (link.state !== 'active' || playlistLinkNeedsReconnect(link) || link.matchingTotalCount <= 0) return null;
+  const activity = playlistLinkSyncActivity(link);
+  const count = `${link.matchingProcessedCount.toLocaleString()} of ${link.matchingTotalCount.toLocaleString()}`;
+  if (activity === 'syncing') return `Matching ${count}`;
+  if (isPlaylistProviderCooldown(link.lastSyncStatus) || (activity === 'queued' && link.lastSyncStatus === 'pending'))
+    return `Matching progress · ${count} checked`;
+  return null;
 }

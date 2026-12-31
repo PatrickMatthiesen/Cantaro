@@ -335,11 +335,11 @@ public sealed class SpotifyApiClient
         => SendPlaylistUrisAsync(HttpMethod.Post, accessToken, playlistId, trackIds, cancellationToken, beforeSend,
             position, onRejected);
 
-    internal Task<string> MovePlaylistItemAsync(
-        string accessToken, string playlistId, int position, int insertBefore, string snapshotId,
+    internal Task<string> MovePlaylistRangeAsync(
+        string accessToken, string playlistId, int position, int rangeLength, int insertBefore, string snapshotId,
         Func<CancellationToken, Task> beforeSend, CancellationToken cancellationToken)
         => SendPlaylistMutationAsync(HttpMethod.Put, accessToken, playlistId,
-            new { range_start = position, range_length = 1, insert_before = insertBefore, snapshot_id = snapshotId },
+            new { range_start = position, range_length = rangeLength, insert_before = insertBefore, snapshot_id = snapshotId },
             cancellationToken, beforeSend);
 
     internal Task<string> RemovePlaylistItemsAsync(

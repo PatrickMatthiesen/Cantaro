@@ -16,18 +16,19 @@ const recordingUrls = {
   youtube: /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/,
 } satisfies Record<PlaylistSyncService, RegExp>;
 
-function CantaroRecording({ label, song, title, artist, position }: {
+function CantaroRecording({ label, song, title, artist, position, version }: {
   label: string;
   song: SongPage | undefined;
   title: string | null;
   artist: string | null;
   position: number | null;
+  version?: string | null;
 }) {
   const name = song?.title || title || 'Unknown song';
   const credit = song?.artist || artist;
   const details = <>{name}{credit ? <span className="font-normal text-content-muted"> · {credit}</span> : null}</>;
   return <div className="min-w-0">
-    <p className="text-xs text-content-muted">{label}{position != null ? ` · Cantaro position ${position + 1}` : null}</p>
+    <p className="text-xs text-content-muted">{label}{version ? ` · ${version}` : null}{position != null ? ` · Cantaro position ${position + 1}` : null}</p>
     {song ? <Link to="/music/songs/$songId" params={{ songId: song.id }}
       className="inline-flex min-h-11 max-w-full items-center py-1 font-semibold text-content underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-focus">
       <span className="wrap-anywhere">{details}<span className="sr-only"> ({label}, opens in Cantaro)</span></span>
@@ -103,9 +104,9 @@ function ComparedRecording({ song, service, songsByEntryId, duplicate }: {
   const spotify = service === 'spotify';
   const hasLocalPosition = other !== undefined || otherPosition != null;
   if (!spotify && !hasLocalPosition && !otherTitle && !otherArtist) return null;
-  const label = spotify ? 'Current Spotify match'
+  const label = spotify ? 'Catalog match in Cantaro'
     : duplicate && hasLocalPosition ? 'Already in this playlist' : 'Another possible recording';
-  return <CantaroRecording label={label} song={other} title={otherTitle} artist={otherArtist} position={otherPosition} />;
+  return <CantaroRecording label={label} song={other} title={otherTitle} artist={otherArtist} position={otherPosition} version={song.otherVersionLabel} />;
 }
 
 function HeldSong({ song, service, songsByEntryId, busy, onDecision }: {
@@ -118,7 +119,7 @@ function HeldSong({ song, service, songsByEntryId, busy, onDecision }: {
   return <li className="space-y-2 border-t border-border-subtle px-1 py-3 text-sm">
     <ProviderRecording song={song} service={service} duplicate={duplicate && song.decision !== 'keep'} />
     <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
-      <CantaroRecording label="Saved song" song={saved} title={song.title} artist={song.artist} position={song.localPosition} />
+      <CantaroRecording label={service === 'spotify' ? 'Saved match in Cantaro' : 'Saved song'} song={saved} title={song.title} artist={song.artist} position={song.localPosition} version={song.versionLabel} />
       <ComparedRecording song={song} service={service} songsByEntryId={songsByEntryId} duplicate={duplicate} />
     </div>
     {reviewable ? <RecordingDecision song={song} title={saved?.title || song.title} service={service} busy={busy} onDecision={onDecision} /> : null}
@@ -150,6 +151,9 @@ export function MusicPlaylistHeldSongs({ service, songs, songsByEntryId, panelId
       <h3 ref={headingRef} id={headingId} tabIndex={-1} className="py-3 text-sm font-semibold text-content focus-visible:outline-2 focus-visible:outline-focus">{platform} recording decisions</h3>
       <button type="button" aria-label={`Close ${platform} recording comparison`} onClick={onClose} className="flex size-11 shrink-0 items-center justify-center text-content-muted hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus"><X className="size-4" aria-hidden /></button>
     </div>
+    {service === 'spotify' ? <p className="pb-2 text-sm text-content-muted">
+      Choose Keep saved match if the saved recording is correct. This leaves Spotify unchanged. Undo reopens the comparison.
+    </p> : null}
     {needsRefresh ? <p className="pb-2 text-xs text-content-muted">Use {refreshLabel} to refresh the comparison.</p> : null}
     <ul className="max-h-96 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:outline-focus" tabIndex={0} aria-labelledby={headingId}>
       {[...songs].sort((a, b) => a.position - b.position).map((song) => <HeldSong key={`${song.entryId}-${song.position}`} song={song} service={service} songsByEntryId={songsByEntryId} busy={busy} onDecision={onDecision} />)}

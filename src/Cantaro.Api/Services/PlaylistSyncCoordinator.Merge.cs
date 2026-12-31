@@ -64,6 +64,8 @@ public sealed partial class PlaylistSyncCoordinator
         }
         await PersistAtomicallyAsync(async () =>
         {
+            if (!readOnly && !unresolvedAppend && otherLinks.Length == 0)
+                await ReconcileSpotifyRecordingsAsync(playlist, reads, current, protectedEntries, ct);
             await SaveMergedItemsAsync(playlist, current, confirmedEntries, reads,
                 readOnly || service is null ? [] : otherLinks, ct, entries);
             foreach (var read in reads)
@@ -201,7 +203,7 @@ public sealed partial class PlaylistSyncCoordinator
     {
         public SourceRead? Source { get; set; }
         public Guid SourceGeneration => Source?.Generation ?? Guid.Empty;
-        public PlaylistHeldMatch[] HeldMatches { get; } = Snapshot.Tracks
+        public PlaylistHeldMatch[] HeldMatches { get; init; } = Snapshot.Tracks
             .Select(slot => slot.ReadScope?.Held).OfType<PlaylistHeldMatch>().ToArray();
         public List<PlaylistDeferredRemoval>? DeferredRemovals { get; set; }
         public bool PreserveRepeatedItems { get; init; }

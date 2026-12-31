@@ -10,7 +10,8 @@ namespace Cantaro.Api.Services;
 
 public sealed record PlaylistHeldSong(int Position, Guid EntryId, string Reason, string Title, string? Artist,
     string? PlatformUrl, int? LocalPosition, string? OtherTitle, string? OtherArtist, int? OtherPosition,
-    Guid? OtherEntryId = null, string? PreviewToken = null, string? Decision = null, bool CanMerge = false);
+    Guid? OtherEntryId = null, string? PreviewToken = null, string? Decision = null, bool CanMerge = false,
+    string? VersionLabel = null, string? OtherVersionLabel = null);
 
 internal static partial class PlaylistHeldSongs
 {
@@ -67,7 +68,7 @@ internal static partial class PlaylistHeldSongs
         if (heldRows.Count == 0) return statuses;
 
         var slots = heldRows.Select(row => row.Occurrence).ToArray();
-        var entries = await LoadEntriesAsync(ownedEntries, slots, ct);
+        var entries = await LoadEntriesAsync(ownedEntries.Include(entry => entry.Track), slots, ct);
         var entriesById = entries.ToDictionary(entry => entry.Id);
         heldRows.RemoveAll(row => !entriesById.ContainsKey(row.Occurrence.EntryId!.Value));
         if (heldRows.Count == 0) return statuses;
@@ -123,9 +124,16 @@ internal static partial class PlaylistHeldSongs
                     }
                     review = ToReview(snapshot, fingerprint, decision, merge);
                 }
+                string? version = null, otherVersion = null;
+                if (snapshot.Service == "spotify" && entry.Track is { } savedTrack && otherEntry?.Track is { } catalogTrack
+                    && savedTrack.VersionFlags != catalogTrack.VersionFlags)
+                {
+                    version = VersionLabel(savedTrack.VersionFlags);
+                    otherVersion = VersionLabel(catalogTrack.VersionFlags);
+                }
                 songs.Add(new PlaylistHeldSong(occurrence.Position, entry.Id, occurrence.IssueCode!, title ?? "Unknown song",
                     artist, url, entry.Position, otherTitle, otherArtist, otherEntry?.Position, otherEntry?.Id,
-                    review?.Token, review?.Kept == true ? "keep" : null, review?.Merge is not null));
+                    review?.Token, review?.Kept == true ? "keep" : null, review?.Merge is not null, version, otherVersion));
             }
 
             statuses[group.Key] = statuses[group.Key] with { HeldSongs = songs };
@@ -147,6 +155,11 @@ internal static partial class PlaylistHeldSongs
                 artist ?? (input is null ? null : TrackObservationDisplayFormatter.GetQueueArtist(input, input.Metadata)));
         }
     }
+
+    private static string VersionLabel(TrackVersionFlags flags) =>
+        flags == TrackVersionFlags.None ? "No version tag" : flags.ToString()
+            .Replace("ACappella", "A cappella").Replace("RadioEdit", "Radio edit")
+            .Replace("ReRecorded", "Re-recorded").Replace("SpedUp", "Sped up").Replace("AlternateTake", "Alternate take");
 
     internal static async Task<HashSet<Guid>> AcceptedAsync(ApplicationDbContext db, ServicePlaylistMapping link,
         Guid generation, CancellationToken ct)

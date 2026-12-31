@@ -530,6 +530,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
         public IReadOnlyList<string>? VisibleIdsAfterWrite { get; set; }
         public List<string> CatalogRequests { get; } = [];
         public List<HttpMethod> PlaylistWrites { get; } = [];
+        public List<int> ReorderLengths { get; } = [];
         public List<(string? Revision, string[]? Ids)> PlaylistReadsAfterWrite { get; } = [];
         public HttpStatusCode? CatalogFailure { get; set; }
         public Func<CancellationToken, Task>? BeforeWriteMetadataReturns { get; set; }
@@ -562,12 +563,13 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
                 if (request.Method == HttpMethod.Put && payload.TryGetProperty("snapshot_id", out var snapshot))
                 {
                     Assert.Equal(Revision, snapshot.GetString());
-                    Assert.Equal(1, payload.GetProperty("range_length").GetInt32());
+                    var length = payload.GetProperty("range_length").GetInt32();
+                    ReorderLengths.Add(length);
                     var from = payload.GetProperty("range_start").GetInt32();
                     var insertBefore = payload.GetProperty("insert_before").GetInt32();
-                    var moved = RemoteIds[from];
-                    RemoteIds.RemoveAt(from);
-                    RemoteIds.Insert(insertBefore > from ? insertBefore - 1 : insertBefore, moved);
+                    var moved = RemoteIds.GetRange(from, length);
+                    RemoteIds.RemoveRange(from, length);
+                    RemoteIds.InsertRange(insertBefore > from ? insertBefore - length : insertBefore, moved);
                 }
                 else if (request.Method == HttpMethod.Delete)
                 {

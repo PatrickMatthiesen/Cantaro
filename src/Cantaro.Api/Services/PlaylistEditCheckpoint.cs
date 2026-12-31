@@ -1,4 +1,6 @@
+using System.Text.Json.Serialization;
 using Cantaro.Api.Models;
+using Cantaro.Api.Services.Spotify;
 
 namespace Cantaro.Api.Services;
 
@@ -13,6 +15,10 @@ internal sealed record PlaylistAppliedEdits(string Revision, string[] Before, st
 internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Guid MappingId, string PlaylistId,
     string?[] SlotIds, int[] UnavailablePositions, PlaylistSlotEdit[] Steps, int Completed = 0, string? LastRevision = null)
 {
+    // Older Spotify intents used a separate request for every move.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SpotifyRangeMoves { get; init; }
+
     internal static PlaylistSyncBaseline Prepare(ServicePlaylistMapping link, PlatformAccountContext account,
         PlaylistRemoteSnapshot snapshot, PlaylistSlotPlan plan)
     {
@@ -30,6 +36,9 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
             {
                 Edit = new(account, link.Id, link.ServicePlaylistId, snapshot.Tracks.Select(slot => slot.RemoteItemId).ToArray(),
                     unavailable.Select(slot => slot.Position).ToArray(), [.. plan.Edits])
+                {
+                    SpotifyRangeMoves = link.Service == "spotify"
+                }
             }
         };
     }
@@ -71,10 +80,25 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
 
         var order = Enumerable.Range(0, write.Before.Length).ToList();
         var lastPossible = edit.Completed;
-        if (lastPossible < steps.Length)
+        if (edit.SpotifyRangeMoves)
         {
-            // At most one request can have been in flight. One Spotify
-            // request can remove a group of consecutive planned deletions.
+            if (link.Service != "spotify" || SpotifyPlaylistWriter.PlanSlotBatches(write.Before, steps,
+                    index => Array.BinarySearch(edit.UnavailablePositions, index) >= 0) is not { } batches)
+                return null;
+
+            if (edit.Completed > 0 && (!batches.Any(batch => batch.End == edit.Completed)
+                    || string.IsNullOrWhiteSpace(edit.LastRevision) || edit.LastRevision == pending.ProviderRevision
+                    || actual.Revision == pending.ProviderRevision)
+                || edit.Completed == 0 && edit.LastRevision is not null)
+                return null;
+
+            // A lost response can establish only the next request, with a successor snapshot.
+            if (actual.Revision != (edit.LastRevision ?? pending.ProviderRevision))
+                lastPossible = batches.FirstOrDefault(batch => batch.End > edit.Completed)?.End ?? edit.Completed;
+        }
+        else if (lastPossible < steps.Length)
+        {
+            // Legacy Spotify requests could group consecutive deletions.
             if (link.Service == "spotify" && steps[lastPossible]?.MoveTo is null)
                 while (lastPossible < steps.Length && steps[lastPossible]?.MoveTo is null) lastPossible++;
             else lastPossible++;
@@ -82,7 +106,8 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
         int[]? confirmed = null;
         for (var i = 0; i <= steps.Length; i++)
         {
-            if ((i == edit.Completed || i == lastPossible) && edit.Matches(link.Service, write.Before, order, actual))
+            if ((i == edit.Completed || i == lastPossible && (!edit.SpotifyRangeMoves || confirmed is null))
+                && edit.Matches(link.Service, write.Before, order, actual))
                 confirmed = [.. order];
             if (i == steps.Length) break;
             var step = steps[i];

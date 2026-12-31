@@ -229,7 +229,7 @@ test.each([
     expect([...container.querySelectorAll('[role="status"]')].some((element) => element.textContent === `Checking changes on ${platform}`)).toBe(true);
     expect(findButton('Sync all')?.disabled).toBe(true);
     expect(findButton('Sync now')?.disabled).toBe(true);
-    for (const text of ['Matching 5 of 5', '173 unmatched', 'Review matches', `2 items on ${platform}`,
+    for (const text of ['Matching 5 of 5', '173 unmatched', 'Check unmatched songs', `2 items on ${platform}`,
       'Sync queued', 'Sync failed', 'Retry at', legacyBindingError]) {
       expect(container.textContent).not.toContain(text);
     }
@@ -270,7 +270,7 @@ test('scheduled errors show a retry time and keep saved review accessible withou
     expect(html).toContain(label);
     expect(html).toContain(`Retry at <time dateTime="${nextAttemptAt}"`);
     expect(button(html, 'Retry sync')).toContain('disabled=""');
-    expect(button(html, 'Review matches')).toBeDefined();
+    expect(button(html, 'Check unmatched songs')).toBeDefined();
     for (const text of [legacyBindingError, 'Sync failed', 'Sync now', '272 of 445', '173 unmatched', 'role="alert"']) {
       expect(html).not.toContain(text);
     }
@@ -284,7 +284,7 @@ test('verification errors without a retry allow manual sync and only offer revie
   expect(html).not.toContain(legacyBindingError);
   expect(button(html, 'Retry sync')).toBeDefined();
   expect(button(html, 'Retry sync')).not.toContain('disabled=""');
-  expect(button(html, 'Review matches')).toBeUndefined();
+  expect(button(html, 'Check unmatched songs')).toBeUndefined();
 });
 
 test('unconfirmed Spotify changes offer a manual retry with guidance', () => {
@@ -377,11 +377,10 @@ test('persistent recording conflicts identify affected songs without advertising
     expect(html).toContain('Playlist position 7 was affected.');
     expect(html).not.toContain('role="alert"');
     const withUnmatched = renderRow({ service, issueCode, lastError: 'Playlist position 7 was affected.' });
-    expect(button(withUnmatched, 'Other unmatched songs')).toBeDefined();
-    expect(button(withUnmatched, 'Review matches')).toBeUndefined();
+    expect(button(withUnmatched, 'Check unmatched songs')).toBeDefined();
     expect(html).not.toContain('Retry at');
     expect(button(html, 'Retry sync')).toBeDefined();
-    expect(button(html, 'Review matches')).toBeUndefined();
+    expect(button(html, 'Check unmatched songs')).toBeUndefined();
   }
 });
 
@@ -398,7 +397,7 @@ test('a read with held songs shows the checked time and separate review controls
   const panelId = trigger?.match(/aria-controls="([^"]+)"/)?.[1];
   expect(panelId).toBeDefined();
   expect(html).toContain(`<div id="${panelId}" hidden=""`);
-  expect(button(html, 'Other unmatched songs')).toBeDefined();
+  expect(button(html, 'Check other unmatched songs')).toBeDefined();
   expect(button(html, 'Sync now')).toBeDefined();
   for (const text of ['Rooftop Session', 'Moves and removals are on hold', 'Partially synced', '272 of 445', '173 unmatched', legacyBindingError, 'Retry sync', 'role="alert"']) {
     expect(html).not.toContain(text);
@@ -428,8 +427,8 @@ test('comparison lists the saved song and another possible recording even when o
     platformUrl: 'https://open.spotify.com/track/1s2Hne87WusMUF2fkAqSLF',
   }]);
   expect(html).toContain('Open on Spotify');
-  expect(html).toContain('Saved song · Cantaro position 1');
-  expect(html).toContain('Current Spotify match</p>');
+  expect(html).toContain('Saved match in Cantaro · Cantaro position 1');
+  expect(html).toContain('Catalog match in Cantaro</p>');
   expect(html).toContain('Spotify recording decisions');
   expect(html).toContain('Rooftop Studio');
   expect(html.match(/<a\b/g)).toHaveLength(2);
@@ -445,7 +444,7 @@ test('recording actions require a token and saved choices stay distinct from pen
   expect(button(savedRow, '173 unmatched')).toBeDefined();
   const mixed = renderRow({ lastSyncStatus: 'partial', heldSongs: [saved, { ...heldSong, position: 9 }] });
   expect(button(mixed, 'Compare 1 match · 1 saved choice')).toBeDefined();
-  expect(button(mixed, 'Other unmatched songs')).toBeDefined();
+  expect(button(mixed, 'Check other unmatched songs')).toBeDefined();
 
   const savedComparison = renderComparison('youtube', [saved]);
   expect(button(savedComparison, 'Undo')).toBeDefined();
@@ -453,7 +452,13 @@ test('recording actions require a token and saved choices stay distinct from pen
   expect(savedComparison).not.toContain('Possible duplicate');
   expect(savedComparison).not.toContain('undo-token');
   const spotify = { ...heldSong, reason: 'recording_conflict' };
-  expect(button(renderComparison('spotify', [{ ...spotify, previewToken: 'spotify-token' }]), 'Keep saved match')).toBeDefined();
+  const spotifyComparison = renderComparison('spotify', [{ ...spotify, previewToken: 'spotify-token', versionLabel: 'No version tag', otherVersionLabel: 'Remix' },
+    { ...spotify, decision: 'keep', position: 9, previewToken: 'undo-token' }]);
+  expect(button(spotifyComparison, 'Keep saved match')).toBeDefined();
+  expect(button(spotifyComparison, 'Undo')).toBeDefined();
+  expect(spotifyComparison.split('Choose Keep saved match if the saved recording is correct. This leaves Spotify unchanged. Undo reopens the comparison.')).toHaveLength(2);
+  expect(spotifyComparison).toContain('Saved match in Cantaro · No version tag · Cantaro position 1');
+  expect(spotifyComparison).toContain('Catalog match in Cantaro · Remix · Cantaro position 5');
   expect(button(renderComparison('spotify', [{ ...spotify, previewToken: ' ' }]), 'Keep saved match')).toBeUndefined();
   expect(button(renderComparison('youtube', [{ ...saved, previewToken: null }]), 'Undo')).toBeUndefined();
 });
@@ -603,6 +608,22 @@ test('optional holds preserve review controls and provider waits', () => {
   expect(button(cooldown, 'Compare 2 matches')).toBeDefined();
 });
 
+test('Spotify quota wait shows the local retry time, paused progress and genuine decisions together', () => {
+  const nextAttemptAt = new Date(Date.now() + 21_511_000).toISOString();
+  const heldSongs = Array.from({ length: 13 }, (_, index) => ({
+    ...heldSong, position: index, reason: 'recording_conflict',
+  }));
+  const html = renderRow({ service: 'spotify', lastSyncStatus: 'quota_limited', nextAttemptAt,
+    matchingProcessedCount: 272, matchingTotalCount: 445, heldSongs, orderDecisionPending: true });
+  const localTime = new Date(nextAttemptAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
+  expect(html).toContain(`Retry at <time dateTime="${nextAttemptAt}">${localTime}</time>`);
+  expect(html).toContain('Matching progress · 272 of 445 checked');
+  expect(button(html, 'Compare 13 matches')).toBeDefined();
+  expect(button(html, 'Check other unmatched songs')).toBeDefined();
+  expect(button(html, 'Use Spotify order')).toContain('disabled=""');
+  expect(html).not.toContain('173 unmatched');
+});
+
 test('partial outcomes show neutral status and only offer applicable guidance', () => {
   for (const [issueCode, detail] of [
     ['unavailable_items', 'New songs can still be added to Spotify.'],
@@ -651,7 +672,7 @@ test('an uncertain linked update does not report an earlier unmatched count', ()
   const html = renderRow({ lastSyncStatus: 'partial', issueCode: 'linked_write_uncertain', sourceCount: 423, sourceObservedAt });
   expect(html).toContain('Another playlist has an unverified update');
   expect(html).toContain('423 items on YouTube');
-  expect(button(html, 'Review matches')).toBeDefined();
+  expect(button(html, 'Check unmatched songs')).toBeDefined();
   expect(html).not.toContain('173 unmatched');
 });
 

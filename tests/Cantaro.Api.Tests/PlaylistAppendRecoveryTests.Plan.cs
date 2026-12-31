@@ -5,6 +5,62 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class PlaylistAppendRecoveryTests
 {
+    [Fact]
+    public void Verify_SpotifyRangeRecoversOnlyTheConfirmedPrefixOrOneWholeRequest()
+    {
+        const string service = "spotify";
+        var link = Link(service);
+        var account = new PlatformAccountContext(link.UserId, link.ConnectedServiceAccountId, link.ExternalAccountId);
+        link.ConnectedServiceAccount = new()
+        {
+            Id = link.ConnectedServiceAccountId, Service = service, UserId = link.UserId,
+            ExternalAccountId = link.ExternalAccountId, ConnectionState = "connected"
+        };
+        var slots = "abcdefghi".Select((id, index) => Slot(service, id.ToString(), index)).ToArray();
+        var baseline = new PlaylistSyncBaseline(slots.Select(slot =>
+            new PlaylistSyncItem(Guid.NewGuid(), null, slot.ExternalId, service)).ToList(), BeforeRevision);
+        link.BaselineJson = baseline.Serialize();
+        var before = new PlaylistRemoteSnapshot(link.ServicePlaylistId, "Playlist", slots, BeforeRevision);
+        var plan = new PlaylistSlotPlan([new(8, 5), new(8, 5), new(4, 1), new(4, 1)], [0, 3, 4, 1, 2, 7, 8, 5, 6], false);
+        var pending = Reload(PlaylistEditCheckpoint.Prepare(link, account, before, plan));
+        var write = pending.TrackWrite!;
+        var edit = write.Edit!;
+        Assert.True(edit.SpotifyRangeMoves);
+        var firstSingle = Read("abcdeifgh");
+        var firstRange = Read("abcdehifg");
+        var secondSingle = Read("aebcdhifg");
+        var secondRange = Read("adebchifg");
+
+        Assert.Equal(baseline.Items, Verify(pending, before)?.Items);
+        Assert.Null(Verify(pending, firstSingle));
+        Assert.Null(Verify(pending, firstRange with { Revision = BeforeRevision }));
+        Assert.Null(Verify(pending, secondRange));
+        var independent = WithTracks(firstRange, [.. firstRange.Tracks, Slot(service, "phone", 0)]);
+        Assert.Equal(firstRange.Tracks.Select(slot => slot.ExternalId), Verify(pending, independent)?.Items.Select(item => item.ExternalId));
+
+        const string firstRevision = "first-range";
+        var between = WithEdit(edit with { Completed = 2, LastRevision = firstRevision });
+        Assert.NotNull(Verify(between, firstRange with { Revision = firstRevision }));
+        Assert.Null(Verify(between, secondSingle));
+        Assert.Null(Verify(between, secondRange with { Revision = firstRevision }));
+        Assert.Equal(write.Target, Verify(between, secondRange)?.Items.Select(item => item.ExternalId));
+        Assert.Null(Verify(WithEdit(edit with { Completed = 1, LastRevision = firstRevision }), firstSingle));
+
+        // A pending plan created before range batching could have applied only its first move.
+        var legacy = WithEdit(edit with { SpotifyRangeMoves = false });
+        Assert.Equal(firstSingle.Tracks.Select(slot => slot.ExternalId), Verify(legacy, firstSingle)?.Items.Select(item => item.ExternalId));
+        Assert.Null(Verify(legacy, firstRange));
+        Assert.NotNull(Verify(WithEdit(edit with { SpotifyRangeMoves = false, Completed = 1, LastRevision = firstRevision }), firstRange));
+
+        PlaylistRemoteSnapshot Read(string ids) => WithTracks(before with { Revision = AfterRevision },
+            ids.Select(id => slots[id - 'a']).ToArray());
+
+        PlaylistSyncBaseline WithEdit(PlaylistEditCheckpoint value) => Reload(pending with { TrackWrite = write with { Edit = value } });
+
+        PlaylistSyncBaseline? Verify(PlaylistSyncBaseline intent, PlaylistRemoteSnapshot actual)
+            => PlaylistEditCheckpoint.Verify(link, account, baseline, intent, actual);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]

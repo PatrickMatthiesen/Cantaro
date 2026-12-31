@@ -1,8 +1,11 @@
 import {
   platformCatalog,
   platformManager,
+  playlistSyncApi,
   syncApi,
+  type MusicLibraryPlaylist,
   type MusicSyncJobResponse,
+  type PlaylistSyncDetails,
   type SyncStatusResponse,
 } from '@cantaro/client-shared/music';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -65,14 +68,64 @@ export function useOverviewSyncStatus() {
   useEffect(() => {
     loadSyncStatus();
 
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') loadSyncStatus();
+    }
     window.addEventListener(playlistSyncDataRefreshEventName, loadSyncStatus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       activeRequest.current?.abort();
       window.removeEventListener(playlistSyncDataRefreshEventName, loadSyncStatus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [loadSyncStatus]);
 
   return syncStatus;
+}
+
+const emptyDetails = new Map<string, PlaylistSyncDetails>();
+
+export function useOverviewPlaylistDetails(playlists: MusicLibraryPlaylist[]) {
+  const [loaded, setLoaded] = useState({ playlists, details: emptyDetails });
+
+  useEffect(() => {
+    // The library supplies the idle summary. Load per-playlist evidence for
+    // current work and issues, including the other links in those sync groups.
+    const affected = playlists.filter((playlist) => playlist.services.some((service) => service.lastSyncStatus !== 'success'));
+    if (affected.length === 0) return;
+    const request = new AbortController();
+
+    async function load() {
+      for (let start = 0; start < affected.length && !request.signal.aborted; start += 4) {
+        const batch = affected.slice(start, start + 4);
+        const results = await Promise.all(batch.map((playlist) => playlistSyncApi.get(playlist.id, request.signal).catch(() => null)));
+        if (request.signal.aborted) return;
+        setLoaded((previous) => {
+          const next = new Map(previous.playlists === playlists ? previous.details : emptyDetails);
+          for (const [index, item] of batch.entries()) {
+            const status = results[index];
+            if (status) next.set(item.id, status);
+            else next.delete(item.id);
+          }
+          return { playlists, details: next };
+        });
+      }
+    }
+
+    let activeLoad: Promise<void> | undefined;
+    function refreshVisible() {
+      if (document.visibilityState === 'hidden' || activeLoad) return;
+      activeLoad = load().finally(() => { activeLoad = undefined; });
+    }
+    refreshVisible();
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      request.abort();
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
+  }, [playlists]);
+
+  return loaded.playlists === playlists ? loaded.details : emptyDetails;
 }
 
 export function usePlaylistSyncJobs() {

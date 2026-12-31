@@ -10,6 +10,64 @@ namespace Cantaro.Api.Tests;
 public sealed partial class SpotifyPlaylistMetadataRecoveryTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Sync_RealSpotifyRangeRecoversALostResponseWithoutReplayingTheRange(int loseAt)
+    {
+        await using var scenario = await Scenario.CreateAsync(12);
+        var scope = scenario.Scope;
+        var db = scope.Db;
+        var handler = scenario.Handler;
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var coordinator = new PlaylistSyncCoordinator(db, [scenario.Provider], [scenario.Writer], clock,
+            NullLogger<PlaylistSyncCoordinator>.Instance);
+        var original = handler.Ids.ToArray();
+        await PrepareBatchAsync(scenario, original);
+        await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
+        Assert.Empty(handler.PlaylistWrites);
+
+        db.ChangeTracker.Clear();
+        await db.PlaylistEntries.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(entry => entry.Position, entry => entry.Position + original.Length));
+        var entries = await db.PlaylistEntries.OrderBy(entry => entry.Position).ToArrayAsync();
+        int[] positions = [3, 4, 0, 1, 2, 8, 9, 5, 6, 7, 10, 11];
+        var target = positions.Select(index => original[index]).ToArray();
+        for (var position = 0; position < positions.Length; position++) entries[positions[position]].Position = position;
+        (await db.Playlists.SingleAsync()).SyncRevision++;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        handler.AfterPlaylistMutation = _ => handler.PlaylistWrites.Count == loseAt
+            ? throw new HttpRequestException("Lost the Spotify reorder response.")
+            : Task.CompletedTask;
+        await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
+
+        Assert.Equal(Enumerable.Repeat(2, loseAt), handler.ReorderLengths);
+        var interrupted = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.Equal(PlaylistSyncIssue.WriteUncertain, interrupted.LastSyncIssueCode);
+        var edit = Assert.IsType<PlaylistEditCheckpoint>(PlaylistSyncBaseline.Parse(interrupted.PendingWriteJson)?.TrackWrite?.Edit);
+        Assert.True(edit.SpotifyRangeMoves);
+        Assert.Equal((loseAt - 1) * 2, edit.Completed);
+        Assert.Equal(loseAt == 1 ? null : "snapshot-after-1", edit.LastRevision);
+        Assert.Equal(4, edit.Steps.Length);
+
+        db.ChangeTracker.Clear();
+        clock.SetUtcNow(interrupted.NextAttemptAt!.Value);
+        handler.AfterPlaylistMutation = null;
+        await coordinator.RunScheduledLinkAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, automaticEnabled: true, default);
+
+        Assert.Equal([HttpMethod.Put, HttpMethod.Put], handler.PlaylistWrites);
+        Assert.Equal([2, 2], handler.ReorderLengths);
+        Assert.Equal(target, handler.RemoteIds);
+        var settled = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.True(settled.LastSyncStatus == "success", settled.LastError);
+        Assert.Null(settled.PendingWriteJson);
+        var receipt = await PlaylistReceiptStore.ReadAsync(db, settled, default);
+        Assert.Equal(handler.Revision, receipt?.ProviderRevision);
+        Assert.Equal(target, receipt?.Items.Select(item => item.ExternalId));
+    }
+
+    [Theory]
     [InlineData(false, false, 105, 2)]
     [InlineData(false, true, 105, 2)]
     [InlineData(true, false, 105, 2)]

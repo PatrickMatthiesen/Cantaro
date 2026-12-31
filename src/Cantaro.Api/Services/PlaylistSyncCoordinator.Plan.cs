@@ -19,9 +19,15 @@ public sealed partial class PlaylistSyncCoordinator
         if (plan is null) return;
         if (plan.Projection is { } projection)
         {
+            if (link.Service == "spotify") link.UnresolvedCount = projection.Unresolved;
             await ReconcileAsync(playlist, read, projection, ct);
             return;
         }
+
+        // Matching evidence is available before a write can hit Spotify's quota.
+        var additions = plan.Additions;
+        if (link.Service == "spotify" && plan.Slots?.More != true && !additions.More)
+            link.UnresolvedCount = additions.Unresolved;
 
         if (plan.Slots is { Edits.Count: > 0 } edits)
         {
@@ -31,19 +37,17 @@ public sealed partial class PlaylistSyncCoordinator
             read = updated;
         }
         var latest = read.Snapshot;
-        var additions = plan.Additions;
         var more = additions.More;
         if (additions.Additions.Count > 0)
         {
             if (await AppendAsync(playlist, read, additions, entries, revision, ct) is not { } appended) return;
-            latest = appended;
-            if (!more && plan.Limited && plan.Slots is not null && CanMoveSlots(read)
-                && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots)
+            latest = appended.Snapshot;
+            if (!more && (link.Service == "spotify" || plan.Limited) && plan.Slots is not null && CanMoveSlots(read)
+                && read.YouTubeRecovery == YouTubeRecoveryMode.None)
             {
                 // Continue only if the verified membership admits a targeted
                 // move. The next merge plans it against a fresh snapshot.
-                var accepted = await PlaylistReceiptStore.ReadAsync(db, link, ct);
-                more = accepted is not null && PlaylistSlotPlan.Create(link, latest, [], accepted.Items, entries,
+                more = PlaylistSlotPlan.Create(link, latest, [], appended.Items, entries,
                     protectedEntries, allowMoves: true).Edits.Count > 0;
             }
         }
@@ -116,6 +120,30 @@ public sealed partial class PlaylistSyncCoordinator
         }
 
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
+        // Confirm necessary removals and verified additions before planning the remaining Spotify moves.
+        if (link.Service == "spotify" && slots is not null && (slots.More || slots.Edits.Any(edit => edit.MoveTo is not null))
+            && !read.ReplaceReviewedRepeats && link.PendingWriteJson is null
+            && Writer(link.Service) is IPlaylistAppendWriter
+            && PlaylistAppendPlan.ValidSnapshot(link, read.Account, read.Snapshot))
+        {
+            var removals = PlaylistSlotPlan.Create(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
+                protectedEntries, allowMoves: false);
+            if (!removals.More)
+            {
+                var (missing, deferredRepeat) = MissingEntries(read, entries, protectedEntries, playlist.AllowDuplicateTracks);
+                var verified = await MatchAdditionsAsync(playlist, read, protectedEntries, missing, progress,
+                    limited: true, ct, spotifyPriorityEntries: entries, verifiedOnly: !limited || slots.More);
+                if (verified is { Additions.Count: > 0 })
+                {
+                    link.UnresolvedCount = verified.Unresolved;
+                    return new(removals, verified with { More = verified.More || !limited && deferredRepeat }, limited,
+                        DeferredRepeatedEdit: limited && deferredRepeat);
+                }
+                if (limited && !slots.More && verified is not null)
+                    return new(slots, verified, limited, DeferredRepeatedEdit: deferredRepeat);
+            }
+        }
+
         int? insertAt = null;
         var laterGaps = false;
         var (candidates, deferredRepeatedAddition) = limited

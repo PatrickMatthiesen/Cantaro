@@ -94,7 +94,8 @@ public sealed partial class PlaylistSyncCoordinator
 
     private async Task<AdditionPlan?> MatchAdditionsAsync(Playlist playlist, LinkRead read,
         HashSet<Guid> protectedEntries, List<PlaylistEntry> candidates, Dictionary<Guid, PlaylistMatchingResult> progress,
-        bool limited, CancellationToken ct)
+        bool limited, CancellationToken ct, IReadOnlyList<PlaylistEntry>? spotifyPriorityEntries = null,
+        bool verifiedOnly = false)
     {
         if (candidates.Count == 0) return new([], 0, false);
         var link = read.Link;
@@ -107,6 +108,18 @@ public sealed partial class PlaylistSyncCoordinator
         var choices = await PlaylistDestinationIdentityEvidence.FindManyAsync(db, read.Account, link.Service,
             candidates, link, ct, progress);
         var associations = limited ? await LoadExportEvidenceAsync(playlist, candidates, ct) : null;
+        Dictionary<string, SpotifyDestinationClaim>? claims = null;
+        if (spotifyPriorityEntries is not null)
+        {
+            claims = new(StringComparer.Ordinal);
+            foreach (var entry in spotifyPriorityEntries)
+            {
+                var manualId = progress.TryGetValue(entry.Id, out var saved) && saved.ManualConfirmation
+                    && PlaylistMatchingProgress.CanReuse(saved, entry, link) ? saved.ExternalId : null;
+                var id = manualId ?? AttachedDestinationId(entry, link.Service, playlist.UserId);
+                if (id is not null) AddSpotifyDestinationClaim(claims, id, new(entry.Id, entry.TrackId));
+            }
+        }
         var unresolved = 0;
         var ready = new List<PlaylistSyncItem>();
         var unknown = new List<PlaylistEntry>();
@@ -134,6 +147,9 @@ public sealed partial class PlaylistSyncCoordinator
             else unknown.Add(entry);
         }
 
+        if (verifiedOnly)
+            return new(ready.Take(limit).ToList(), unresolved + unknown.Count, unknown.Count > 0 || ready.Count > limit);
+
         // Send already verified songs first. Slow searches and rate limits must
         // not strand a ready addition. Searches resume in bounded batches.
         if (ready.Count > 0 && unknown.Count > 0) more = true;
@@ -152,7 +168,7 @@ public sealed partial class PlaylistSyncCoordinator
                         break;
                     }
                     string? id;
-                    try { id = await provider.ResolveAsync(read.Account, entry, candidate => !reserved.Contains(candidate), ct); }
+                    try { id = await provider.ResolveAsync(read.Account, entry, candidate => CanSelect(entry, candidate), ct); }
                     catch (PlatformApiException ex) when (ex.Code is "ambiguous_match" or "no_match") { id = null; }
                     var refreshed = await MatchingEntries(playlist).SingleOrDefaultAsync(item => item.Id == entry.Id, ct);
                     if (refreshed is null || refreshed.TrackId != entry.TrackId
@@ -180,17 +196,22 @@ public sealed partial class PlaylistSyncCoordinator
 
         bool AddChoice(PlaylistEntry entry, string id)
         {
-            if (IsOpaqueUnavailableId(id) || !reserved.Add(id)) return false;
+            if (IsOpaqueUnavailableId(id) || !CanSelect(entry, id)) return false;
+            reserved.Add(id);
             ready.Add(new(entry.TrackId, entry.TrackObservationId, id, link.Service,
                 PlaylistDestinationBinding.From(link, entry)));
             return true;
         }
+
+        bool CanSelect(PlaylistEntry entry, string id)
+            => !reserved.Contains(id) && (claims is null || !claims.TryGetValue(id, out var claim) || claim.EntryId == entry.Id);
     }
 
     private int AppendLimit(ServicePlaylistMapping link) => link.Service == "spotify" ? 100
         : Writer(link.Service) is IYouTubeAppendBatchWriter ? IYouTubeAppendBatchWriter.BatchSize : 1;
 
-    private async Task<PlaylistRemoteSnapshot?> AppendAsync(Playlist playlist, LinkRead read, AdditionPlan plan,
+    private async Task<(PlaylistRemoteSnapshot Snapshot, List<PlaylistSyncItem> Items)?> AppendAsync(
+        Playlist playlist, LinkRead read, AdditionPlan plan,
         List<PlaylistEntry> entries, long revision, CancellationToken ct)
     {
         var link = read.Link;
@@ -348,7 +369,7 @@ public sealed partial class PlaylistSyncCoordinator
         await PlaylistReceiptStore.StageAsync(db, link, after, ct);
         link.PendingWriteJson = null;
         await db.SaveChangesAsync(ct);
-        return result;
+        return (result, after.Items);
     }
 
     private static bool HonorsManualChoice(Dictionary<Guid, PlaylistMatchingResult> progress,

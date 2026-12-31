@@ -778,12 +778,12 @@ public sealed partial class SpotifyPlaylistWriterTests
                     if (request.Method == HttpMethod.Put)
                     {
                         Assert.False(payload.TryGetProperty("uris", out _));
-                        Assert.Equal(1, payload.GetProperty("range_length").GetInt32());
+                        var length = payload.GetProperty("range_length").GetInt32();
                         var from = payload.GetProperty("range_start").GetInt32();
                         var insertBefore = payload.GetProperty("insert_before").GetInt32();
-                        var track = TrackIds[from];
-                        TrackIds.RemoveAt(from);
-                        TrackIds.Insert(insertBefore > from ? insertBefore - 1 : insertBefore, track);
+                        var tracks = TrackIds.GetRange(from, length);
+                        TrackIds.RemoveRange(from, length);
+                        TrackIds.InsertRange(insertBefore > from ? insertBefore - length : insertBefore, tracks);
                     }
                     else
                     {

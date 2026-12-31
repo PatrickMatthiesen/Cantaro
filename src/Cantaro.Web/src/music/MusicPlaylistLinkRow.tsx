@@ -2,7 +2,7 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { MusicPlatformIcon, platformManager, playlistSyncApi, type PlaylistCreateCandidate, type PlaylistOrderComparison, type PlaylistRecordingDecision, type PlaylistSyncDetails, type PlaylistSyncLink } from '@cantaro/client-shared/music';
 import { useId, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from 'react';
 import { ArrowUpRight, Check, ChevronDown, Ellipsis, RefreshCw } from 'lucide-react';
-import { MusicDateTime, MusicRelativeTime } from './MusicRelativeTime';
+import { MusicRelativeTime, MusicRetryTime } from './MusicRelativeTime';
 import { MusicPlaylistNameProposal } from './MusicPlaylistNameProposal';
 import { MusicPlaylistInitializationRetry } from './MusicPlaylistInitializationRetry';
 import { MusicPlaylistAttach, MusicPlaylistAttachForm } from './MusicPlaylistAttach';
@@ -11,7 +11,7 @@ import { usePlaylistCreateReview, type PlaylistCreateReviewState } from './usePl
 import { MusicPlaylistMatchReview } from './MusicPlaylistMatchReview';
 import { MusicPlaylistHeldSongs, type PlaylistSongsByEntryId } from './MusicPlaylistHeldSongs';
 import { platformName } from './musicPresentation';
-import { allPlaylistRecordingDecisionsSaved, canQueuePlaylistLinkSync, canRecheckPlaylistLink, hasPendingPlaylistRecordingDecisions, hasPlaylistRecordingConflict, playlistLinkIssueGuidance, playlistLinkMatchResult, playlistLinkNeedsReconnect, playlistLinkOrderBlockReason, playlistLinkResultLabel, playlistLinkRetryAt, playlistLinkSyncActivity, playlistLinkSyncButton } from './playlistLinkResultLabel';
+import { allPlaylistRecordingDecisionsSaved, canQueuePlaylistLinkSync, canRecheckPlaylistLink, hasPendingPlaylistRecordingDecisions, hasPlaylistOrderDecision, hasPlaylistRecordingConflict, pendingPlaylistRecordingCount, playlistLinkIssueGuidance, playlistLinkMatchingProgress, playlistLinkMatchResult, playlistLinkNeedsReconnect, playlistLinkOrderBlockReason, playlistLinkResultLabel, playlistLinkRetryAt, playlistLinkSyncActivity, playlistLinkSyncButton } from './playlistLinkResultLabel';
 import { usePlaylistRetryClock } from './usePlaylistRetryClock';
 import { useDismissiblePanel } from './useDismissiblePanel';
 
@@ -27,24 +27,11 @@ function modeLabel(link: PlaylistSyncLink) {
 
 type ReviewTrigger = { reviewOpen: boolean; reviewId: string; reviewRef: RefObject<HTMLButtonElement | null>; onReview: () => void };
 
-function RetryStatus({ link, now }: { link: PlaylistSyncLink; now: number }) {
-  const retryAt = playlistLinkRetryAt(link);
-  if (retryAt === null) return null;
-  return <span>{retryAt > now ? 'Retry at' : 'Retry due since'} <MusicDateTime timestamp={retryAt} /></span>;
-}
-
-function MatchProgress({ link }: { link: PlaylistSyncLink }) {
-  const activity = playlistLinkSyncActivity(link);
-  if (link.state === 'missing' || activity === 'waiting' || activity === 'verifying') return null;
-  if (!['pending', 'running', 'rate_limited', 'quota_limited'].includes(link.lastSyncStatus ?? '') || link.matchingTotalCount <= 0) return null;
-  return <span>Matching {link.matchingProcessedCount} of {link.matchingTotalCount}</span>;
-}
-
 function UnmatchedResult({ link, reviewOpen, reviewId, reviewRef, onReview }: { link: PlaylistSyncLink } & ReviewTrigger) {
   const result = playlistLinkMatchResult(link);
   if (!result && !reviewOpen) return null;
-  const reviewLabel = hasPendingPlaylistRecordingDecisions(link) || hasPlaylistRecordingConflict(link) ? 'Other unmatched songs' : 'Review matches';
-  return <button ref={reviewRef} type="button" aria-expanded={reviewOpen} aria-controls={reviewId} onClick={onReview} className="inline-flex min-h-11 items-center text-left text-warning-content underline underline-offset-4 hover:text-content focus-visible:outline-2 focus-visible:outline-focus sm:min-h-8">{result === 'count' ? `${link.unresolvedCount} unmatched` : reviewLabel}</button>;
+  const reviewLabel = link.heldSongs?.length ? 'Check other unmatched songs' : 'Check unmatched songs';
+  return <button ref={reviewRef} type="button" aria-expanded={reviewOpen} aria-controls={reviewId} onClick={onReview} className="inline-flex min-h-11 items-center text-left text-content underline underline-offset-4 hover:text-content-muted focus-visible:outline-2 focus-visible:outline-focus sm:min-h-8">{result === 'count' ? `${link.unresolvedCount.toLocaleString()} unmatched` : reviewLabel}</button>;
 }
 
 function playlistCheckedAt(link: PlaylistSyncLink) {
@@ -66,15 +53,17 @@ function SourceSnapshot({ link, checkedAt }: { link: PlaylistSyncLink; checkedAt
 function LinkResult({ link, now, heldSongsTrigger, reviewOpen, reviewId, reviewRef, onReview }: { link: PlaylistSyncLink; now: number; heldSongsTrigger: ReactNode } & ReviewTrigger) {
   const status = playlistLinkResultLabel(link);
   const checkedAt = playlistCheckedAt(link);
+  const retryAt = playlistLinkRetryAt(link);
+  const progress = playlistLinkMatchingProgress(link);
   return <div className="flex flex-wrap items-center gap-x-4 text-xs text-content-muted">
-    {status || checkedAt ? <p className="flex flex-col gap-x-3 gap-y-0.5 sm:flex-row sm:flex-wrap sm:items-center">
+    {status || checkedAt || retryAt !== null || progress ? <p className="flex flex-col gap-x-3 gap-y-0.5 sm:flex-row sm:flex-wrap sm:items-center">
       {status ? <span role="status" className="inline-flex items-center gap-1 font-medium text-content">
         {status === 'Synced' ? <Check className="size-3.5 text-success-content" aria-hidden /> : null}
         {status}
       </span> : null}
       <SourceSnapshot link={link} checkedAt={checkedAt} />
-      <RetryStatus link={link} now={now} />
-      <MatchProgress link={link} />
+      {retryAt !== null ? <MusicRetryTime timestamp={retryAt} now={now} /> : null}
+      {progress ? <span>{progress}</span> : null}
     </p> : null}
     {heldSongsTrigger}
     <UnmatchedResult link={link} reviewOpen={reviewOpen} reviewId={reviewId} reviewRef={reviewRef} onReview={onReview} />
@@ -190,8 +179,7 @@ function OrderConflictReview({ playlistId, link, busy, canRefresh, onAction, son
   onAction: LinkAction;
   songsByEntryId: PlaylistSongsByEntryId;
 }) {
-  const pending = link.orderDecisionPending ?? link.lastSyncStatus === 'order_conflict';
-  if (!pending) return null;
+  if (!hasPlaylistOrderDecision(link)) return null;
   const platform = platformName(link.service);
   const differences = link.orderComparison?.differences;
   const blocked = orderReviewBlockReason(link, busy, canRefresh);
@@ -309,8 +297,8 @@ function RecordingReviewTrigger({ link, review: { open, setOpen, panelId, trigge
 }) {
   const songs = link.heldSongs;
   if (!songs?.length) return null;
-  const saved = songs.filter((song) => song.decision === 'keep').length;
-  const pending = songs.length - saved;
+  const pending = pendingPlaylistRecordingCount(link);
+  const saved = songs.length - pending;
   const label = [pending && `Compare ${pending} ${pending === 1 ? 'match' : 'matches'}`,
     saved && `${saved} saved ${saved === 1 ? 'choice' : 'choices'}`].filter(Boolean).join(' · ');
   return <button type="button" ref={triggerRef}
@@ -351,7 +339,9 @@ export function MusicPlaylistLinkRow({ playlistId, playlistName, link, linkCount
 }) {
   const [unlinkOpen, setUnlinkOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const showingReview = reviewOpen && playlistLinkSyncActivity(link) !== 'verifying';
+  const activity = playlistLinkSyncActivity(link);
+  const showingReview = reviewOpen && link.state === 'active' && !playlistLinkNeedsReconnect(link)
+    && activity !== 'waiting' && activity !== 'verifying';
   const recordingReview = useRecordingReview(playlistId, link, onAction);
   const now = usePlaylistRetryClock(playlistLinkRetryAt(link));
   const sync = canQueuePlaylistLinkSync(link, now)
