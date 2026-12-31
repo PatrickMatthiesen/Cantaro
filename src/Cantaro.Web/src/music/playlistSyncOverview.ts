@@ -76,10 +76,7 @@ function matchingDetailLink(service: PlaylistService, details: PlaylistSyncDetai
 
 export function overviewDetailEntryCount(playlist: MusicLibraryPlaylist, details: PlaylistSyncDetails | undefined) {
   if (details?.playlistId !== playlist.id) return undefined;
-  for (const service of playlist.services) {
-    const count = matchingDetailLink(service, details)?.totalCount;
-    if (count != null) return count;
-  }
+  if (playlist.services.some((service) => matchingDetailLink(service, details))) return details.songCount;
 }
 
 export function playlistSyncOverview(playlists: MusicLibraryPlaylist[], details: ReadonlyMap<string, PlaylistSyncDetails>) {

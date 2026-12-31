@@ -131,6 +131,10 @@ public sealed class PlaylistSyncScheduler(IServiceScopeFactory scopes, IConfigur
     internal static IQueryable<Playlist> DueAutomaticPlaylists(IQueryable<Playlist> playlists,
         IQueryable<ServicePlaylistMapping> availableLinks, DateTimeOffset now)
         => playlists.Where(playlist => playlist.SyncEnabled && playlist.NextSyncAt != null && playlist.NextSyncAt <= now
+            // Let the next short matching batch run first. Otherwise a ready
+            // peer can consume the whole playlist's deadline on its own.
+            && !availableLinks.Any(link => link.PlaylistId == playlist.Id && link.State == "active"
+                && link.LastSyncStatus == "pending" && link.NextAttemptAt > now && link.NextAttemptAt <= now + PollInterval)
             && (!playlist.ServiceMappings.Any(link => link.State == "active")
                 || availableLinks.Any(link => link.PlaylistId == playlist.Id && link.State == "active"
                     && (link.NextAttemptAt == null || link.NextAttemptAt <= now))));

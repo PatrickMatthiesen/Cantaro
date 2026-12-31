@@ -100,7 +100,7 @@ test('both overview views show retry times and separate decisions when Spotify i
   });
   const youtube = link('youtube', 'partial', { unresolvedCount: 9, totalCount: 433 });
   const library = { summary: { songCount: 445, playlistCount: 1 }, songs: [], playlists: [playlist('Test playlist', link('spotify', 'success'), youtube)] };
-  const details = spyOn(playlistSyncApi, 'get').mockResolvedValue(status('Test playlist', spotify, youtube));
+  const details = spyOn(playlistSyncApi, 'get').mockResolvedValue({ ...status('Test playlist', spotify, youtube), songCount: 433 });
   const jobs = spyOn(syncApi, 'listSyncJobs').mockResolvedValue({ items: [], nextCursor: null });
   const overall = spyOn(syncApi, 'getSyncStatus').mockResolvedValue(summaryFor(playlist('Test playlist', spotify, youtube)));
   function expectStatus() {
@@ -150,10 +150,11 @@ test('overview health recognizes incomplete mappings without playlist detail res
 });
 
 test('overview uses a matching link count even when the group is empty', () => {
-  const spotify = link('spotify', 'success', { totalCount: 0 });
+  const spotify = link('spotify', 'success', { totalCount: 2 });
   const staleLink = { ...spotify, servicePlaylistId: 'old-remote', totalCount: 433 };
   const playlists = [playlist('test', spotify)];
-  const overview = (...links: PlaylistSyncLink[]) => playlistSyncOverview(playlists, new Map([['test', status('test', ...links)]]))[0];
+  const overview = (...links: PlaylistSyncLink[]) => playlistSyncOverview(playlists,
+    new Map([['test', { ...status('test', ...links), songCount: 0 }]]))[0];
   expect(overview(staleLink).entryCount).toBe(445);
   expect(overview(staleLink, spotify).entryCount).toBe(0);
 });
@@ -393,8 +394,9 @@ test('a summary change refreshes only the affected group before its retry deadli
     await advance(120_000);
     expect(overall).toHaveBeenCalledTimes(2);
     expect(reads()).toHaveLength(3);
-    details.mockResolvedValue(status('changed', running));
-    await act(async () => pending.resolve(status('changed', running)));
+    const updated = { ...status('changed', running), songCount: 433 };
+    details.mockResolvedValue(updated);
+    await act(async () => pending.resolve(updated));
     expect(container.textContent).toBe('433 · working');
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(overall).toHaveBeenCalledTimes(3);
@@ -403,10 +405,14 @@ test('a summary change refreshes only the affected group before its retry deadli
     await advance(5_000);
     expect(reads()).toEqual(['changed', 'other', 'changed', 'changed']);
     expect(refresh).toHaveBeenCalledTimes(1);
-    overall.mockResolvedValue(summaryFor(playlist('changed', { ...running, lastSyncStatus: 'success' }), other, healthy));
+    overall.mockResolvedValue(summaryFor(...playlists));
+    details.mockRejectedValueOnce(new Error('Temporary failure'));
     await advance(5_000);
+    expect(container.textContent).toBe('445 · waiting');
+    overall.mockResolvedValue(summaryFor(playlist('changed', { ...running, lastSyncStatus: 'success' }), other, healthy));
+    await advance(60_000);
     expect(container.textContent).toContain('synced');
-    expect(reads()).toHaveLength(4);
+    expect(reads()).toHaveLength(5);
     expect(refresh).toHaveBeenCalledTimes(2);
   } finally {
     await cleanup();

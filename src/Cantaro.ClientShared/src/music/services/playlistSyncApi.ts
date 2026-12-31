@@ -61,6 +61,7 @@ export interface PlaylistSyncLink {
 
 export interface PlaylistSyncDetails {
   playlistId: string;
+  songCount?: number;
   name: string;
   syncEnabled: boolean;
   allowDuplicateTracks: boolean;

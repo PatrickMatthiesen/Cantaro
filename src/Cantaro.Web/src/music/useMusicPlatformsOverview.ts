@@ -138,8 +138,11 @@ export function useOverviewPlaylistSync(playlists: MusicLibraryPlaylist[]) {
       for (const id of pollAt.keys()) {
         if (!affected.has(id)) pollAt.delete(id);
       }
-      if ([...loaded.keys()].some((id) => !affected.has(id))) {
-        loaded = new Map([...loaded].filter(([id]) => affected.has(id)));
+      // An older detail response must not mask a newer summary if the
+      // next request is slow or fails.
+      const keep = (id: string) => affected.has(id) && !changed?.has(id);
+      if ([...loaded.keys()].some((id) => !keep(id))) {
+        loaded = new Map([...loaded].filter(([id]) => keep(id)));
         setDetails(loaded);
       }
 

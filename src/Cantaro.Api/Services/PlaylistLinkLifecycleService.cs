@@ -20,7 +20,7 @@ public sealed record PlaylistLinkStatus(
 
 public sealed record PlaylistSyncStatus(
     Guid PlaylistId, string Name, bool SyncEnabled, bool AllowDuplicateTracks,
-    DateTimeOffset? NextSyncAt, IReadOnlyList<PlaylistLinkStatus> Links);
+    DateTimeOffset? NextSyncAt, IReadOnlyList<PlaylistLinkStatus> Links, int SongCount);
 
 public sealed record PlaylistAttachPreview(
     string Service, string ServicePlaylistId, string RemoteName, int RemoteTrackCount,
@@ -65,7 +65,16 @@ public sealed partial class PlaylistLinkLifecycleService(
     public async Task<PlaylistSyncStatus> GetStatusAsync(int userId, Guid playlistId, CancellationToken ct)
     {
         var playlist = await RequirePlaylistAsync(userId, playlistId, ct);
-        var count = await db.PlaylistEntries.CountAsync(item => item.PlaylistId == playlistId, ct);
+        // Sync accounts for every slot. The library only displays songs.
+        var counts = await db.PlaylistEntries.Where(item => item.PlaylistId == playlistId)
+            .GroupBy(item => item.PlaylistId)
+            .Select(group => new
+            {
+                Total = group.Count(),
+                Songs = group.Count(item => item.TrackObservation == null
+                    || item.TrackObservation.MatchStatus != TrackMatchingStatuses.NotMusic)
+            }).SingleOrDefaultAsync(ct);
+        var count = counts?.Total ?? 0;
         var mappings = await db.ServicePlaylistMappings.AsNoTracking()
             .Include(link => link.ConnectedServiceAccount)
             .Where(link => link.UserId == userId && link.PlaylistId == playlistId && link.State != "unlinked")
@@ -121,7 +130,7 @@ public sealed partial class PlaylistLinkLifecycleService(
                     && (status == "order_conflict" || PlaylistReceiptStore.Header(link)?.OrderConflict == true));
         }).ToList();
         return new PlaylistSyncStatus(playlist.Id, playlist.Name, playlist.SyncEnabled,
-            playlist.AllowDuplicateTracks, playlist.NextSyncAt, links);
+            playlist.AllowDuplicateTracks, playlist.NextSyncAt, links, counts?.Songs ?? 0);
     }
 
     private static bool NeedsReconnect(ServicePlaylistMapping link)

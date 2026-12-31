@@ -24,6 +24,14 @@ public sealed partial class PlaylistSyncCoordinator
             return;
         }
 
+        // Matching can change local membership. Its saved matches are reusable,
+        // but the slots and removals were planned against the old revision.
+        if (link.Service == "spotify" && playlist.SyncRevision != revision)
+        {
+            QueueFreshMerge(link, read.OrderConflict);
+            return;
+        }
+
         // Matching evidence is available before a write can hit Spotify's quota.
         var additions = plan.Additions;
         if (link.Service == "spotify" && !additions.More)

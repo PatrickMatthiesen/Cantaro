@@ -112,16 +112,21 @@ public sealed partial class PlaylistMultiSourceSyncTests
             var link = await db.ServicePlaylistMappings.SingleAsync(m => m.Service == "spotify");
             link.LastSyncStatus = "pending";
             link.AutomaticAttempt = false;
-            link.NextAttemptAt = due.AddSeconds(1);
+            link.NextAttemptAt = due.AddSeconds(31);
             await db.SaveChangesAsync();
         }
+        // The joint deadline passes just before Spotify's next batch.
+        clock.Advance(TimeSpan.FromSeconds(30));
+        await using (var db = scenario.Scope.NewContext())
+            await scenario.Coordinator(db, clock).RunScheduledPlaylistAsync(scenario.Scope.UserId, scenario.Scope.Playlist.Id, default);
+        Assert.Equal(0, scenario.YouTube.Captures);
+        Assert.Equal(due.AddSeconds(30), await scenario.NextSyncAtAsync());
         clock.Advance(TimeSpan.FromSeconds(1));
         await using (var db = scenario.Scope.NewContext())
             await scenario.Coordinator(db, clock).RunScheduledLinkAsync(scenario.Scope.UserId, scenario.Scope.Playlist.Id,
                 scenario.Spotify.Link.Id, automaticEnabled: true, default);
         Assert.Equal(0, scenario.YouTube.Captures);
         Assert.Equal(due.AddSeconds(30), await scenario.NextSyncAtAsync());
-        clock.Advance(TimeSpan.FromSeconds(29));
 
         for (var pass = 0; pass < 2; pass++)
         {

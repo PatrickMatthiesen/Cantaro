@@ -66,6 +66,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
     [InlineData(109, 108, "hold")]
     [InlineData(109, 108, "no match")]
     [InlineData(101, 2, "revision")]
+    [InlineData(101, 2, "rematched")]
     public async Task Sync_RealSpotifyResolvesAdditionsBeforeReorderingSurvivors(int survivorCount, int reversedCount,
         string? change)
     {
@@ -92,11 +93,21 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
             var catalog = await db.ProviderCatalogItems.SingleAsync(item => item.ExternalId == heldId);
             CatalogFixture.Associate(catalog, candidate.Id);
         }
-        if (change == "revision")
+        var removing = change is "revision" or "rematched";
+        if (removing)
         {
             await db.PlaylistEntries.Where(entry => entry.Position == survivorCount - 1).ExecuteDeleteAsync();
-            handler.BeforeSearchReturns = async ct => await db.Playlists.ExecuteUpdateAsync(setters =>
-                setters.SetProperty(playlist => playlist.SyncRevision, playlist => playlist.SyncRevision + 1), ct);
+            handler.BeforeSearchReturns = async ct =>
+            {
+                if (change == "rematched")
+                {
+                    // Matching can advance the coordinator's own tracked revision.
+                    (await db.Playlists.SingleAsync(ct)).SyncRevision++;
+                    await db.SaveChangesAsync(ct);
+                }
+                else await db.Playlists.ExecuteUpdateAsync(setters =>
+                    setters.SetProperty(playlist => playlist.SyncRevision, playlist => playlist.SyncRevision + 1), ct);
+            };
         }
         await db.PlaylistEntries.Where(entry => entry.Position < reversedCount)
             .ExecuteUpdateAsync(setters => setters.SetProperty(entry => entry.Position, entry => entry.Position + survivorCount));
@@ -104,7 +115,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
             .ExecuteUpdateAsync(setters => setters.SetProperty(entry => entry.Position,
                 entry => survivorCount + reversedCount - 1 - entry.Position));
         var local = scope.AddEntry(title, "newYouTubeSong");
-        local.Position = change == "revision" ? survivorCount - 1 : survivorCount;
+        local.Position = removing ? survivorCount - 1 : survivorCount;
         var source = db.TrackObservations.Local.Single(observation => observation.Id == local.TrackObservationId);
         source.Artist = "Public artist";
         source.DurationSeconds = 180;
@@ -117,12 +128,13 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
 
         var appended = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
-        if (change == "revision")
+        if (removing)
         {
             Assert.Single(handler.SearchQueries);
             Assert.Empty(handler.PlaylistWrites);
             Assert.Equal(original, handler.RemoteIds);
-            Assert.Equal("error", appended.LastSyncStatus);
+            Assert.Equal(change == "rematched" ? "pending" : "error", appended.LastSyncStatus);
+            Assert.Equal(addedId, PlaylistMatchingProgress.Read(appended.MatchingProgressJson)[local.Id].ExternalId);
             Assert.NotNull(appended.NextAttemptAt);
             Assert.Null(appended.PendingWriteJson);
             return;
