@@ -1,6 +1,7 @@
 using System.Net;
 using Amazon.S3;
 using Amazon.S3.Model;
+using Garage.Client;
 
 namespace Cantaro.Api.Services;
 
@@ -13,7 +14,9 @@ public interface IAvatarStore
     Task DeleteAsync(string objectKey, CancellationToken cancellationToken);
 }
 
-public sealed class S3AvatarStore(IAmazonS3 client, S3ObjectStorageOptions options, ILogger<S3AvatarStore> logger) : IAvatarStore
+public sealed class S3AvatarStore(
+    [FromKeyedServices("avatars")] GarageBucket bucket,
+    ILogger<S3AvatarStore> logger) : IAvatarStore
 {
     public async Task<string> PutAsync(
         string objectKey,
@@ -24,7 +27,7 @@ public sealed class S3AvatarStore(IAmazonS3 client, S3ObjectStorageOptions optio
     {
         var request = new PutObjectRequest
         {
-            BucketName = options.BucketName,
+            BucketName = bucket.BucketName,
             Key = objectKey,
             InputStream = content,
             ContentType = contentType,
@@ -32,7 +35,7 @@ public sealed class S3AvatarStore(IAmazonS3 client, S3ObjectStorageOptions optio
             UseChunkEncoding = false
         };
         request.Headers.ContentLength = length;
-        var response = await client.PutObjectAsync(request, cancellationToken);
+        var response = await bucket.Client.PutObjectAsync(request, cancellationToken);
         return NormalizeETag(response.ETag);
     }
 
@@ -40,7 +43,7 @@ public sealed class S3AvatarStore(IAmazonS3 client, S3ObjectStorageOptions optio
     {
         try
         {
-            using var response = await client.GetObjectAsync(options.BucketName, objectKey, cancellationToken);
+            using var response = await bucket.Client.GetObjectAsync(bucket.BucketName, objectKey, cancellationToken);
             await using var buffer = new MemoryStream();
             await response.ResponseStream.CopyToAsync(buffer, cancellationToken);
             return new StoredAvatar(
@@ -58,7 +61,7 @@ public sealed class S3AvatarStore(IAmazonS3 client, S3ObjectStorageOptions optio
     {
         try
         {
-            await client.DeleteObjectAsync(options.BucketName, objectKey, cancellationToken);
+            await bucket.Client.DeleteObjectAsync(bucket.BucketName, objectKey, cancellationToken);
         }
         catch (AmazonS3Exception ex) when (IsNotFound(ex))
         {

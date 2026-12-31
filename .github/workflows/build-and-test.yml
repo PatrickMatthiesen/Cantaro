@@ -90,7 +90,7 @@ jobs:
           --health-retries 10
 
     env:
-      ASPIRE_VERSION: 17.0.0
+      ASPIRE_VERSION: 17.0.2
       CANTARO_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Database=cantaro_test;Username=postgres;Password=cantaro-ci-test
 
     steps:

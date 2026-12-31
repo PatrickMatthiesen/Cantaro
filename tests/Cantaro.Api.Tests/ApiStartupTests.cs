@@ -1,8 +1,11 @@
 using System.Net;
 using System.Text;
+using Amazon.Runtime;
+using Amazon.S3;
 using Cantaro.Api.Data;
 using Cantaro.Api.Services;
 using Cantaro.Api.Services.Spotify;
+using Garage.Client;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -20,6 +23,8 @@ public sealed class ApiStartupTests
 {
     private const string ApiOrigin = "https://cantaro.test";
     private const string FrontendOrigin = "https://frontend.cantaro.test";
+    private const string AvatarConnectionString =
+        "ServiceUrl=http://127.0.0.1:1;AccessKeyId=test;SecretAccessKey=test;Region=garage;ForcePathStyle=true;BucketName=cantaro-avatars";
 
     [PostgresFact]
     public async Task ProductionPipeline_FiltersHostsAndChallengesProtectedRoutesWithCors()
@@ -61,6 +66,12 @@ public sealed class ApiStartupTests
         await using (var scope = factory.Services.CreateAsyncScope())
         {
             var services = scope.ServiceProvider;
+            Assert.IsType<S3AvatarStore>(services.GetRequiredService<IAvatarStore>());
+            var avatars = services.GetRequiredKeyedService<GarageBucket>("avatars");
+            Assert.Equal("cantaro-avatars", avatars.BucketName);
+            var config = Assert.IsType<AmazonS3Config>(avatars.Client.Config);
+            Assert.True(config.ForcePathStyle);
+            Assert.Equal(RequestChecksumCalculation.WHEN_REQUIRED, config.RequestChecksumCalculation);
             Assert.NotNull(services.GetRequiredService<OutboundPlaylistSyncService>());
             Assert.NotNull(services.GetRequiredService<PlaylistSyncCoordinator>());
             Assert.NotNull(services.GetRequiredService<MusicSyncJobProcessor>());
@@ -105,8 +116,7 @@ public sealed class ApiStartupTests
                 new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:cantaro-db"] = connectionString,
-                    ["ConnectionStrings:avatars"] =
-                        "ServiceUrl=http://127.0.0.1:1;AccessKeyId=test;SecretAccessKey=test;Region=us-east-1;BucketName=test",
+                    ["ConnectionStrings:avatars"] = AvatarConnectionString,
                     ["Frontend:HttpsBaseUrl"] = ApiOrigin,
                     ["Frontend:BaseUrl"] = FrontendOrigin,
                     ["Frontend:TrustedOrigins:0"] = FrontendOrigin,
@@ -132,8 +142,7 @@ public sealed class ApiStartupTests
                 new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:cantaro-db"] = "Host=127.0.0.1;Database=cantaro_test;Username=postgres;Password=unused",
-                    ["ConnectionStrings:avatars"] =
-                        "ServiceUrl=http://127.0.0.1:1;AccessKeyId=test;SecretAccessKey=test;Region=us-east-1;BucketName=test",
+                    ["ConnectionStrings:avatars"] = AvatarConnectionString,
                     ["Frontend:HttpsBaseUrl"] = ApiOrigin,
                     ["Frontend:BaseUrl"] = FrontendOrigin,
                     ["Frontend:TrustedOrigins:0"] = FrontendOrigin,

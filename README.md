@@ -151,10 +151,15 @@ Create a GitHub environment named `Production` and add these environment secrets
 - `SSH_HOST` and `SSH_USER`
 - `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`
 - `CANTARO_POSTGRES_PASSWORD`
+- `CANTARO_GARAGE_RPC_SECRET` and `CANTARO_GARAGE_ADMIN_TOKEN`
+- `CANTARO_GARAGE_ACCESS_KEY_ID` and `CANTARO_GARAGE_SECRET_ACCESS_KEY`
 - `CANTARO_YOUTUBE_CLIENT_ID` and `CANTARO_YOUTUBE_CLIENT_SECRET`
 - `CANTARO_SPOTIFY_CLIENT_ID` and `CANTARO_SPOTIFY_CLIENT_SECRET`
 - `CANTARO_ANILIST_CLIENT_ID` and `CANTARO_ANILIST_CLIENT_SECRET`
 - `CANTARO_EXTENSION_AUTH_JWT_SIGNING_KEY`
+
+For an existing Garage volume, reuse all four original values before deploying.
+See [Garage avatar storage](docs/garage.md) for the parameter names and upgrade steps.
 
 Add the environment variable `CANTARO_HTTPS_BASE_URL` with the public HTTPS
 origin, for example `https://cantaro.example.com`.
