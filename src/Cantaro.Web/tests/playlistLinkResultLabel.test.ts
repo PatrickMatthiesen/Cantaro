@@ -84,6 +84,7 @@ describe('playlist link result label', () => {
     for (const issueCode of ['linked_write_uncertain', 'verification_pending']) {
       expect(playlistLinkMatchResult({ ...partial, issueCode })).toBe('review');
     }
-    expect(playlistLinkMatchResult({ ...partial, state: 'paused' })).toBe('review');
+    expect(playlistLinkMatchResult({ ...partial, state: 'paused' })).toBeNull();
+    expect(playlistLinkMatchResult({ ...partial, reconnectRequired: true })).toBeNull();
   });
 });

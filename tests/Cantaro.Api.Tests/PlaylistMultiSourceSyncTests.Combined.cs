@@ -14,10 +14,11 @@ public sealed partial class PlaylistMultiSourceSyncTests
     public async Task Sync_CombinedTargetedEditsAndVerifiedAppend(string service, bool loseResponse)
     {
         await using var scenario = await Scenario.CreateAsync(postgres: true, slotWriters: true);
-        var source = Assert.IsType<SlotSource>(service == "spotify" ? scenario.Spotify : scenario.YouTube);
-        var other = Assert.IsType<SlotSource>(service == "spotify" ? scenario.YouTube : scenario.Spotify);
-        var originalReceipts = service == "spotify" ? scenario.SpotifyOriginal : scenario.YouTubeOriginal;
-        var holds = service == "spotify" ? scenario.SpotifyHolds() : scenario.YouTubeHolds();
+        var spotify = service == "spotify";
+        var source = Assert.IsType<SlotSource>(spotify ? scenario.Spotify : scenario.YouTube);
+        var other = Assert.IsType<SlotSource>(spotify ? scenario.YouTube : scenario.Spotify);
+        var originalReceipts = spotify ? scenario.SpotifyOriginal : scenario.YouTubeOriginal;
+        var holds = spotify ? scenario.SpotifyHolds() : scenario.YouTubeHolds();
         await scenario.RunAsync();
         await scenario.AssertSourceAsync(source, originalReceipts, holds);
         var before = source.Remote;
@@ -52,9 +53,12 @@ public sealed partial class PlaylistMultiSourceSyncTests
         (expectedEntries[swap], expectedEntries[swap + 1]) = (expectedEntries[swap + 1], expectedEntries[swap]);
         Assert.Equal(expectedEntries.Select((entry, position) => entry with { Position = position }), local);
 
-        var editedSlots = before.Tracks.Where(slot => slot.Position != removal).ToArray();
+        var removedSlots = before.Tracks.Where(slot => slot.Position != removal)
+            .Select((slot, position) => slot with { Position = position }).ToArray();
+        var editedSlots = removedSlots.ToArray();
         (editedSlots[swap], editedSlots[swap + 1]) = (editedSlots[swap + 1], editedSlots[swap]);
         editedSlots = editedSlots.Select((slot, position) => slot with { Position = position }).ToArray();
+        var slotsBeforeAppend = spotify ? removedSlots : editedSlots;
         var receiptsById = originalReceipts.ToDictionary(item => item.ExternalId!);
         var retained = editedSlots.Select(slot => receiptsById[slot.ExternalId]).ToArray();
         PlaylistRemoteSnapshot? afterEdits = null;
@@ -70,19 +74,18 @@ public sealed partial class PlaylistMultiSourceSyncTests
         var firstRun = await scenario.MappingAsync(source);
         Assert.True(source.Appends.Count == 1,
             $"Expected one {service} append following the edits. Sync was '{firstRun.LastSyncStatus}'. {firstRun.LastError}");
-        Assert.Collection(source.Edits,
-            edit => Assert.Equal(new SlotSource.AppliedEdit(SlotIdentity(before.Tracks[removal]), null), edit),
-            edit => Assert.Equal(new SlotSource.AppliedEdit(SlotIdentity(before.Tracks[swap + 1]), swap), edit));
+        Assert.Equal(spotify ? 1 : 2, source.Edits.Count);
         Assert.Equal(before.Revision, Assert.Single(source.EditInputs).Revision);
         Assert.NotNull(afterEdits);
-        Assert.Equal(editedSlots.Select(SlotIdentity), afterEdits.Tracks.Select(SlotIdentity));
+        Assert.Equal(slotsBeforeAppend.Select(SlotIdentity), afterEdits.Tracks.Select(SlotIdentity));
         AssertAppend(source, afterEdits, song);
-        Assert.Equal(service == "youtube" ? 1 : 0, source.EditConfirmations);
+        Assert.Equal(spotify ? 0 : 1, source.EditConfirmations);
         Assert.Equal(local, await scenario.EntriesAsync());
 
         var addedSlot = source.Remote.Tracks[^1];
         var expectedRemote = editedSlots.Append(addedSlot).Select(SlotIdentity).ToArray();
         var expectedLocal = local;
+        string? revisionBeforeMove = null;
         if (loseResponse)
         {
             Assert.Equal("error", firstRun.LastSyncStatus);
@@ -92,19 +95,21 @@ public sealed partial class PlaylistMultiSourceSyncTests
             var append = Assert.IsType<PlaylistAppendCheckpoint>(write.Append);
             Assert.Null(append.Confirmation);
             Assert.Equal(afterEdits.Revision, pending.ProviderRevision);
-            Assert.Equal(editedSlots.Select(slot => slot.ExternalId), write.Before);
-            Assert.Equal(editedSlots.Select(slot => slot.RemoteItemId), append.SlotIds);
-            Assert.Equal(editedSlots.Select(slot => slot.ExternalId).Append(addedId), write.Target);
+            Assert.Equal(slotsBeforeAppend.Select(slot => slot.ExternalId), write.Before);
+            Assert.Equal(slotsBeforeAppend.Select(slot => slot.RemoteItemId), append.SlotIds);
+            Assert.Equal(slotsBeforeAppend.Select(slot => slot.ExternalId).Append(addedId), write.Target);
+            Assert.Equal(spotify ? 1 : 2, append.PriorEdits?.Edit.Steps.Length);
 
             var capturesBeforeRecovery = source.Captures;
             var phone = await scenario.AddSongAsync(OriginalCount + 1, service);
             source.AddFromProvider(phone);
             expectedRemote = [.. expectedRemote, SlotIdentity(source.Remote.Tracks[^1])];
+            revisionBeforeMove = source.Remote.Revision;
             await SetLinkAttemptTimeAsync(scenario, source, DateTimeOffset.UtcNow.AddMinutes(-1));
 
             await scenario.RunAsync(service);
 
-            Assert.Equal(capturesBeforeRecovery + 1, source.Captures);
+            Assert.Equal(capturesBeforeRecovery + (spotify ? 2 : 1), source.Captures);
             var recoveredEntries = await scenario.EntriesAsync();
             var phoneEntry = AssertImported(scenario, recoveredEntries, phone);
             Assert.Equal(phoneEntry, recoveredEntries[^1]);
@@ -115,6 +120,14 @@ public sealed partial class PlaylistMultiSourceSyncTests
         else
         {
             Assert.Equal(capturesBefore + 2, source.Captures);
+            if (spotify)
+            {
+                Assert.Equal("pending", firstRun.LastSyncStatus);
+                Assert.NotNull(firstRun.NextAttemptAt);
+                Assert.Null(firstRun.PendingWriteJson);
+                revisionBeforeMove = source.Remote.Revision;
+                await scenario.RunAsync(service);
+            }
         }
 
         await AssertCombinedResultAsync();
@@ -134,15 +147,20 @@ public sealed partial class PlaylistMultiSourceSyncTests
 
         async Task AssertCombinedResultAsync()
         {
-            Assert.Single(source.EditInputs);
-            Assert.Equal(2, source.Edits.Count);
+            Assert.Equal(spotify ? 2 : 1, source.EditInputs.Count);
+            if (spotify) Assert.Equal(revisionBeforeMove, source.EditInputs[1].Revision);
+            Assert.Collection(source.Edits,
+                edit => Assert.Equal(new SlotSource.AppliedEdit(SlotIdentity(before.Tracks[removal]), null), edit),
+                edit => Assert.Equal(new SlotSource.AppliedEdit(SlotIdentity(before.Tracks[swap + 1]), swap), edit));
             Assert.Single(source.Appends);
             Assert.Empty(source.UnexpectedOperations);
             Assert.Equal(expectedRemote, source.Remote.Tracks.Select(SlotIdentity));
             Assert.Equal(expectedLocal, await scenario.EntriesAsync());
             Assert.Equal(scenario.ExpectedObservations, await scenario.ObservationsAsync());
             await scenario.AssertSourceAsync(source, retained, holds);
-            var receipt = await scenario.ReceiptAsync(await scenario.MappingAsync(source));
+            var link = await scenario.MappingAsync(source);
+            Assert.Null(link.NextAttemptAt);
+            var receipt = await scenario.ReceiptAsync(link);
             var added = Assert.Single(receipt.Items, item => item.ExternalId == addedId);
             Assert.Equal((song.TrackId, (Guid?)song.Id, addedSlot.RemoteItemId, addedEntry.Id),
                 (added.TrackId, added.ObservationId, added.RemoteItemId, added.DestinationBinding!.EntryId));

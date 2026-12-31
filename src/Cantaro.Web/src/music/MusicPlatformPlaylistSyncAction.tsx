@@ -1,30 +1,31 @@
 import { Link } from '@tanstack/react-router';
 import { Check, Link2, LoaderCircle, RefreshCw, TriangleAlert } from 'lucide-react';
 import type { PlaylistSyncInfo } from '@cantaro/client-shared/music';
+import { playlistLinkResultLabel } from './playlistLinkResultLabel';
 import type { usePlatformPlaylistSync } from './usePlatformPlaylistSync';
 
 type PlaylistSyncState = ReturnType<typeof usePlatformPlaylistSync>;
 
 function mappingDescription(mapping: PlaylistSyncInfo) {
-  const statuses: Record<string, string> = {
-    partial_failure: 'Some tracks could not sync', error: 'Last sync failed',
-    rate_limited: 'Waiting for platform', quota_limited: 'Spotify quota reached', pending: 'Sync pending', running: 'Sync in progress',
-  };
-  const current = statuses[mapping.lastSyncStatus ?? ''];
-  if (current) return `${current}. Open Cantaro playlist`;
-  if (mapping.lastSyncStatus !== 'success' || !mapping.lastSyncedAt) return 'Linked to Cantaro. Open playlist';
-  return `Last synced ${new Date(mapping.lastSyncedAt).toLocaleString()}. Open Cantaro playlist`;
+  if (mapping.lastSyncStatus === 'success' && mapping.lastSyncedAt)
+    return `Last synced ${new Date(mapping.lastSyncedAt).toLocaleString()}. Open Cantaro playlist`;
+  const label = playlistLinkResultLabel({ service: mapping.service, lastSyncStatus: mapping.lastSyncStatus, state: 'active', nextAttemptAt: null });
+  return `${label}. Open Cantaro playlist`;
 }
 
-const mappingIcons: Record<string, typeof Check> = { success: Check, error: TriangleAlert, partial_failure: TriangleAlert, pending: RefreshCw, running: RefreshCw, rate_limited: RefreshCw, quota_limited: RefreshCw };
+const mappingIcons: Record<string, typeof Check> = {
+  success: Check, error: TriangleAlert, partial: TriangleAlert, partial_failure: TriangleAlert, order_conflict: TriangleAlert,
+  reconnect_required: TriangleAlert, initialization_pending: TriangleAlert,
+  pending: RefreshCw, running: RefreshCw, rate_limited: RefreshCw, quota_limited: RefreshCw,
+};
 
 function PlaylistSyncLink({ mapping }: { mapping: PlaylistSyncInfo }) {
-  const failed = mapping.lastSyncStatus === 'error' || mapping.lastSyncStatus === 'partial_failure';
   const Icon = mappingIcons[mapping.lastSyncStatus ?? ''] ?? Link2;
+  const color = Icon === Check ? 'text-success-content' : Icon === TriangleAlert ? 'text-warning-content' : 'text-content-muted';
   const label = mappingDescription(mapping);
   return (
     <Link to="/music/playlists/$playlistId" params={{ playlistId: mapping.playlistId }} title={label} aria-label={`${mapping.name}. ${label}`}
-      className={`inline-flex h-11 w-11 shrink-0 items-center justify-center transition hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus ${failed ? 'text-warning-content' : 'text-success-content'}`}>
+      className={`inline-flex h-11 w-11 shrink-0 items-center justify-center transition hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus ${color}`}>
       <Icon className="h-5 w-5" aria-hidden="true" />
     </Link>
   );

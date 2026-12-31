@@ -323,7 +323,7 @@ public sealed partial class PlaylistSyncCoordinator
                 QueueFreshMerge(link, read.OrderConflict);
                 return;
             }
-            verified = appended;
+            verified = appended.Snapshot;
             // AppendAsync verified every retained slot and matched each new
             // playlist item ID. The provider controls the new items' positions.
             VerifyTracks(verified, providerPlacement: true);

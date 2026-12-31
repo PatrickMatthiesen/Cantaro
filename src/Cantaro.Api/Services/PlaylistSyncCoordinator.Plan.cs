@@ -19,9 +19,23 @@ public sealed partial class PlaylistSyncCoordinator
         if (plan is null) return;
         if (plan.Projection is { } projection)
         {
+            if (link.Service == "spotify") link.UnresolvedCount = projection.Unresolved;
             await ReconcileAsync(playlist, read, projection, ct);
             return;
         }
+
+        // Matching can change local membership. Its saved matches are reusable,
+        // but the slots and removals were planned against the old revision.
+        if (link.Service == "spotify" && playlist.SyncRevision != revision)
+        {
+            QueueFreshMerge(link, read.OrderConflict);
+            return;
+        }
+
+        // Matching evidence is available before a write can hit Spotify's quota.
+        var additions = plan.Additions;
+        if (link.Service == "spotify" && !additions.More)
+            link.UnresolvedCount = additions.Unresolved;
 
         if (plan.Slots is { Edits.Count: > 0 } edits)
         {
@@ -31,19 +45,17 @@ public sealed partial class PlaylistSyncCoordinator
             read = updated;
         }
         var latest = read.Snapshot;
-        var additions = plan.Additions;
         var more = additions.More;
         if (additions.Additions.Count > 0)
         {
             if (await AppendAsync(playlist, read, additions, entries, revision, ct) is not { } appended) return;
-            latest = appended;
-            if (!more && plan.Limited && plan.Slots is not null && CanMoveSlots(read)
-                && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots)
+            latest = appended.Snapshot;
+            if (!more && (link.Service == "spotify" || plan.Limited) && plan.Slots is not null && CanMoveSlots(read)
+                && read.YouTubeRecovery == YouTubeRecoveryMode.None)
             {
                 // Continue only if the verified membership admits a targeted
                 // move. The next merge plans it against a fresh snapshot.
-                var accepted = await PlaylistReceiptStore.ReadAsync(db, link, ct);
-                more = accepted is not null && PlaylistSlotPlan.Create(link, latest, [], accepted.Items, entries,
+                more = PlaylistSlotPlan.Create(link, latest, [], appended.Items, entries,
                     protectedEntries, allowMoves: true).Edits.Count > 0;
             }
         }
@@ -64,8 +76,11 @@ public sealed partial class PlaylistSyncCoordinator
         if (!read.OrderConflict) link.LastError = null;
         link.NextAttemptAt = more ? clock.GetUtcNow().AddSeconds(1) : null;
         link.AttemptCount = 0;
-        link.MatchingProcessedCount = 0;
-        link.MatchingTotalCount = 0;
+        if (!more || link.MatchingProcessedCount == link.MatchingTotalCount)
+        {
+            link.MatchingProcessedCount = 0;
+            link.MatchingTotalCount = 0;
+        }
         if (read.Snapshot.SpotifyCatalogContinuationLinks?.Contains(link.Id) == true)
             ScheduleSpotifyCatalogContinuation(link);
     }
@@ -116,6 +131,32 @@ public sealed partial class PlaylistSyncCoordinator
         }
 
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
+        PlaylistSlotPlan? spotifyRemovals = null;
+        // Confirm necessary removals and verified additions before planning the remaining Spotify moves.
+        if (link.Service == "spotify" && slots is not null && (slots.More || slots.Edits.Any(edit => edit.MoveTo is not null))
+            && !read.ReplaceReviewedRepeats && link.PendingWriteJson is null
+            && Writer(link.Service) is IPlaylistAppendWriter
+            && PlaylistAppendPlan.ValidSnapshot(link, read.Account, read.Snapshot))
+        {
+            var removals = PlaylistSlotPlan.Create(link, read.Snapshot, read.Previous ?? [], read.Items, entries,
+                protectedEntries, allowMoves: false);
+            if (!removals.More)
+            {
+                spotifyRemovals = removals;
+                var (missing, deferredRepeat) = MissingEntries(read, entries, protectedEntries, playlist.AllowDuplicateTracks);
+                var verified = await MatchAdditionsAsync(playlist, read, protectedEntries, missing, progress,
+                    limited: true, ct, spotifyPriorityEntries: entries, verifiedOnly: !limited, keepNoMatches: slots.More);
+                if (verified is { Additions.Count: > 0 })
+                {
+                    link.UnresolvedCount = verified.Unresolved;
+                    return new(removals, verified with { More = verified.More || !limited && deferredRepeat }, limited,
+                        DeferredRepeatedEdit: limited && deferredRepeat);
+                }
+                if (limited && verified is not null)
+                    return new(verified.More ? removals : slots, verified, limited, DeferredRepeatedEdit: deferredRepeat);
+            }
+        }
+
         int? insertAt = null;
         var laterGaps = false;
         var (candidates, deferredRepeatedAddition) = limited
@@ -133,7 +174,18 @@ public sealed partial class PlaylistSyncCoordinator
         // A changed identity, deliberate duplicate, legacy recovery, or a
         // destination requiring search needs the complete matching rules.
         var projection = await MatchPlaylistAsync(playlist, read, entries, ct);
-        return projection is null ? null : new(null, new([], 0, false), false, projection);
+        if (projection is null) return null;
+        if (!limited && spotifyRemovals is not null && projection.ResolvedTracks)
+        {
+            // Full matching may have just verified a new destination. Reuse its
+            // checkpoint and give independent additions priority over survivor moves.
+            var (missing, deferredRepeat) = MissingEntries(read, projection.Entries, protectedEntries, playlist.AllowDuplicateTracks);
+            var verified = await MatchAdditionsAsync(playlist, read, protectedEntries, missing, projection.Progress,
+                limited: true, ct, spotifyPriorityEntries: projection.Entries, verifiedOnly: true);
+            if (verified is { Additions.Count: > 0 })
+                return new(spotifyRemovals, verified with { More = verified.More || deferredRepeat }, limited);
+        }
+        return new(null, new([], 0, false), false, projection);
     }
 
     private static bool CanMoveSlots(LinkRead read) => !read.OrderConflict && !read.KeepYouTubeSurvivorOrder
@@ -148,7 +200,7 @@ public sealed partial class PlaylistSyncCoordinator
         if (read.Source?.Capture is null || read.YouTubeRecovery != YouTubeRecoveryMode.None
             || read.YouTubeLocalOrder is not null && !read.KeepYouTubeSurvivorOrder
             || read.ProtectedYouTubeObservations is { Count: > 0 }
-            || read.SpotifyPendingWrite is not null || link.PendingWriteJson is not null || slots?.More == true
+            || read.SpotifyPendingWrite is not null || link.PendingWriteJson is not null
             || read.Snapshot.UnavailableItemCount != 0 || read.Items.Count != read.Snapshot.Tracks.Count
             || string.IsNullOrWhiteSpace(read.Snapshot.Revision)
             || read.Items.Any(item => item.TrackId is null || item.DestinationBinding is null)
@@ -157,6 +209,17 @@ public sealed partial class PlaylistSyncCoordinator
             || Writer(link.Service) is not IPlaylistAppendWriter) return null;
 
         var retained = slots?.Order.Select(index => read.Items[index]).ToList() ?? read.Items;
+        if (slots?.More == true)
+        {
+            // A partial move batch is safe when every remaining slot identifies
+            // exactly one desired entry. The next merge will plan the remaining moves.
+            if (link.Service != "spotify" || retained.Count != entries.Count
+                || retained.DistinctBy(item => item.ExternalId).Count() != retained.Count
+                || retained.DistinctBy(item => item.Identity).Count() != retained.Count) return null;
+            var byEntry = retained.ToLookup(item => item.DestinationBinding!.EntryId);
+            if (entries.Any(entry => byEntry[entry.Id].Count() != 1)) return null;
+            retained = entries.Select(entry => byEntry[entry.Id].Single()).ToList();
+        }
         if (read.YouTubeLocalOrder is { } localOrder)
         {
             // YouTube may sort every batch newest first. Check the existing

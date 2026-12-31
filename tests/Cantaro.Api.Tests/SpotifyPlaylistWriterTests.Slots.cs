@@ -7,6 +7,96 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class SpotifyPlaylistWriterTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ApplyEditsAsync_BatchesEquivalentMovesAndCheckpointsTheLogicalPrefix(bool right, bool repeated)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.AddRange(["a", "b", "c", "d", "e", "f", "g", "h"]);
+        IPlaylistSlotWriter writer = scope.Writer;
+        PlaylistSlotEdit[] moves = (right, repeated) switch
+        {
+            (true, false) => [new(3, 7), new(2, 6), new(1, 5)],
+            (true, true) => [new(1, 7), new(1, 7), new(1, 7)],
+            (false, false) => [new(4, 1), new(5, 2), new(6, 3)],
+            _ => [new(6, 1), new(6, 1), new(6, 1)]
+        };
+        var checkpoints = new List<(int, string?)>();
+
+        await writer.ApplyEditsAsync(PinnedAccount(scope), "playlist1", CurrentSnapshot(scope.Handler),
+            [.. moves, new(0, null)], _ => Task.CompletedTask, (count, revision, _) =>
+            {
+                checkpoints.Add((count, revision));
+                return Task.CompletedTask;
+            }, default);
+
+        string[] expected = right ? ["e", "f", "g", "h", "b", "c", "d"] : ["e", "f", "g", "b", "c", "d", "h"];
+        Assert.Equal(expected, scope.Handler.TrackIds);
+        Assert.Equal([(3, "slot1"), (4, "slot2")], checkpoints);
+        Assert.Collection(scope.Handler.Requests.Where(request => request.Method != HttpMethod.Get),
+            request => AssertMove(request, right ? 1 : 4, right ? 8 : 1, "revision1", length: 3),
+            request => AssertRemoval(request, ["spotify:track:a"], "slot1"));
+    }
+
+    [Fact]
+    public async Task ApplyEditsAsync_RangePreservesOpaqueAndDuplicateSlotsOutsideTheSource()
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.AddRange(["a", "!local", "a", "d", "e"]);
+        IPlaylistSlotWriter writer = scope.Writer;
+
+        await writer.ApplyEditsAsync(PinnedAccount(scope), "playlist1", CurrentSnapshot(scope.Handler),
+            [new(4, 1), new(4, 1)], _ => Task.CompletedTask, (count, _, _) =>
+            {
+                Assert.Equal(2, count);
+                return Task.CompletedTask;
+            }, default);
+
+        Assert.Equal(["a", "d", "e", "!local", "a"], scope.Handler.TrackIds);
+        AssertMove(Assert.Single(scope.Handler.Requests, request => request.Method != HttpMethod.Get),
+            3, 1, "revision1", length: 2);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ApplyEditsAsync_LeavesDuplicateOrOverlappingMovesAsSingles(bool duplicate)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.AddRange(duplicate ? ["a", "b", "dupe", "c", "dupe"] : ["a", "b", "c", "d", "e"]);
+        IPlaylistSlotWriter writer = scope.Writer;
+        var position = duplicate ? 3 : 1;
+
+        await writer.ApplyEditsAsync(PinnedAccount(scope), "playlist1", CurrentSnapshot(scope.Handler),
+            [new(position, 0), new(position, 0)], _ => Task.CompletedTask, (_, _, _) => Task.CompletedTask, default);
+
+        Assert.Collection(scope.Handler.Requests.Where(request => request.Method != HttpMethod.Get),
+            request => AssertMove(request, position, 0, "revision1"),
+            request => AssertMove(request, position, 0, "slot1"));
+    }
+
+    [Theory]
+    [InlineData("held")]
+    [InlineData("deferred")]
+    public async Task ApplyEditsAsync_RejectsProtectedSourcesBeforeSendingAnyRequest(string protection)
+    {
+        await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.AddRange(["a", "b", "c", "d", "e"]);
+        IPlaylistSlotWriter writer = scope.Writer;
+        var account = PinnedAccount(scope);
+        var expected = WithProtectedSlot(CurrentSnapshot(scope.Handler), account, protection);
+
+        var error = await Assert.ThrowsAsync<PlatformApiException>(() => writer.ApplyEditsAsync(account, "playlist1", expected,
+            [new(4, 1), new(4, 1), new(0, 2)], _ => throw new InvalidOperationException(),
+            (_, _, _) => throw new InvalidOperationException(), default));
+
+        Assert.Equal("remote_changed", error.Code);
+        Assert.Empty(scope.Handler.Requests);
+    }
+
     [Fact]
     public async Task ApplyEditsAsync_UsesSuccessorSnapshotsAndPreservesTheOpaqueSlot()
     {
@@ -154,11 +244,13 @@ public sealed partial class SpotifyPlaylistWriterTests
     public async Task ApplyEditsAsync_RejectsAStaleSnapshotBeforePreparingARequest()
     {
         await using var scope = await TestScope.CreateAsync();
+        scope.Handler.TrackIds.AddRange(["a", "b", "c"]);
+        var expected = CurrentSnapshot(scope.Handler);
         scope.Handler.Revision = "changed";
         IPlaylistSlotWriter writer = scope.Writer;
 
         var error = await Assert.ThrowsAsync<PlatformApiException>(() => writer.ApplyEditsAsync(PinnedAccount(scope),
-            "playlist1", Expected("a"), [new(0, null)],
+            "playlist1", expected, [new(1, 2), new(0, 1)],
             _ => throw new InvalidOperationException("Stale edit prepared a request."),
             (_, _, _) => throw new InvalidOperationException("Stale edit reached a checkpoint."), default));
 
@@ -166,14 +258,14 @@ public sealed partial class SpotifyPlaylistWriterTests
         Assert.All(scope.Handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
     }
 
-    private static void AssertMove(RecordedRequest request, int from, int insertBefore, string snapshot)
+    private static void AssertMove(RecordedRequest request, int from, int insertBefore, string snapshot, int length = 1)
     {
         Assert.Equal(HttpMethod.Put, request.Method);
         Assert.Equal("/v1/playlists/playlist1/items", request.Path);
         using var body = JsonDocument.Parse(request.Body!);
         Assert.Equal(snapshot, body.RootElement.GetProperty("snapshot_id").GetString());
         Assert.Equal(from, body.RootElement.GetProperty("range_start").GetInt32());
-        Assert.Equal(1, body.RootElement.GetProperty("range_length").GetInt32());
+        Assert.Equal(length, body.RootElement.GetProperty("range_length").GetInt32());
         Assert.Equal(insertBefore, body.RootElement.GetProperty("insert_before").GetInt32());
     }
 

@@ -21,5 +21,9 @@ export function MusicRelativeTime({ value }: { value: string }) {
 
 export function MusicDateTime({ timestamp }: { timestamp: number }) {
   const date = new Date(timestamp);
-  return <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time>;
+  return <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })}</time>;
+}
+
+export function MusicRetryTime({ timestamp, now }: { timestamp: number; now: number }) {
+  return <span>{timestamp > now ? 'Retry at' : 'Retry due since'} <MusicDateTime timestamp={timestamp} /></span>;
 }

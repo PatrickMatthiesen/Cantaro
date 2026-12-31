@@ -764,6 +764,30 @@ public sealed class PlaylistLinkLifecycleTests
         Assert.Null(status.IssueCode);
     }
 
+    [Fact]
+    public async Task Status_CountsSongsSeparatelyFromNonMusicSlots()
+    {
+        await using var scope = await Scope.CreateAsync("youtube");
+        scope.AddMapping();
+        foreach (var status in new[] { TrackMatchingStatuses.Pending, TrackMatchingStatuses.NotMusic })
+        {
+            scope.Db.PlaylistEntries.Add(new PlaylistEntry
+            {
+                Id = Guid.NewGuid(), OwnerUserId = scope.UserId, PlaylistId = scope.Playlist.Id,
+                Position = scope.Db.PlaylistEntries.Local.Count,
+                TrackObservation = new TrackObservation
+                {
+                    Id = Guid.NewGuid(), OwnerUserId = scope.UserId, SourceType = "youtube", ExternalId = status,
+                    InputKind = ObservationInputKind.Private, MatchStatus = status
+                }
+            });
+        }
+        await scope.Db.SaveChangesAsync();
+        var result = await scope.Lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default);
+        Assert.Equal(1, result.SongCount);
+        Assert.Equal(2, Assert.Single(result.Links).TotalCount);
+    }
+
     [Theory]
     [InlineData("pending", null, PlaylistSyncIssue.SyncInterrupted)]
     [InlineData("running", null, PlaylistSyncIssue.SyncInterrupted)]

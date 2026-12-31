@@ -38,6 +38,7 @@ public class PlaylistSyncInfo
     public required string ServicePlaylistId { get; set; }
     public DateTimeOffset? LastSyncedAt { get; set; }
     public string? LastSyncStatus { get; set; }
+    public bool HasHeldOccurrences { get; set; }
 }
 
 /// <summary>
@@ -98,10 +99,21 @@ public class SyncController : ControllerBase
 
         try
         {
+            // Kept decisions can be undone without changing the stored sync result.
+            // The detail endpoint resolves the decisions from the current evidence.
+            var heldOccurrences =
+                from snapshot in _dbContext.PlaylistSourceSnapshots
+                join slot in _dbContext.PlaylistSourceOccurrences on snapshot.MappingId equals slot.MappingId
+                join entry in _dbContext.PlaylistEntries on slot.EntryId equals (Guid?)entry.Id
+                where snapshot.UserId == userId && entry.OwnerUserId == userId && entry.PlaylistId == snapshot.PlaylistId
+                    && slot.IsAvailable && slot.Position >= 0 && slot.Position < snapshot.OccurrenceCount
+                    && (slot.IssueCode == PlaylistSyncIssue.RecordingConflict || slot.IssueCode == PlaylistSyncIssue.DuplicateMatch)
+                select snapshot;
+
             // Get all synced playlists for this user
             var mappings = await _dbContext.ServicePlaylistMappings
                 .AsNoTracking()
-                .Where(m => m.Playlist!.UserId == userId && m.State != "unlinked"
+                .Where(m => m.UserId == userId && m.Playlist!.UserId == userId && m.State != "unlinked"
                     && !m.ServicePlaylistId.StartsWith("pending:"))
                 .Select(m => new
                 {
@@ -111,7 +123,15 @@ public class SyncController : ControllerBase
                     m.ServicePlaylistId,
                     m.LastSyncedAt,
                     m.LastSyncStatus,
-                    m.SyncMode
+                    m.SyncMode,
+                    HasHeldOccurrences = m.State == "active" && m.ExternalAccountId != ""
+                        && m.ConnectedServiceAccount != null && m.ConnectedServiceAccount.ConnectionState == "connected"
+                        && m.ConnectedServiceAccount.UserId == userId && m.ConnectedServiceAccount.Service == m.Service
+                        && m.ConnectedServiceAccount.ExternalAccountId == m.ExternalAccountId
+                        && heldOccurrences.Any(snapshot => snapshot.MappingId == m.Id && snapshot.PlaylistId == m.PlaylistId
+                            && snapshot.ConnectedServiceAccountId == m.ConnectedServiceAccountId && snapshot.Service == m.Service
+                            && snapshot.ServicePlaylistId == m.ServicePlaylistId && snapshot.ExternalAccountId == m.ExternalAccountId
+                            && snapshot.TokenVersion == m.ConnectedServiceAccount.TokenVersion)
                 })
                 .ToListAsync(cancellationToken);
 
@@ -125,7 +145,8 @@ public class SyncController : ControllerBase
                     ServicePlaylistId = m.ServicePlaylistId,
                     LastSyncedAt = m.LastSyncedAt,
                     LastSyncStatus = m.LastSyncStatus,
-                    SyncMode = m.SyncMode
+                    SyncMode = m.SyncMode,
+                    HasHeldOccurrences = m.HasHeldOccurrences
                 })
                 .ToList();
 

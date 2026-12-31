@@ -259,40 +259,23 @@ public sealed class SpotifyPlaylistWriter(
 
         var sequence = edits.ToArray();
         if (sequence.Length == 0) return Task.CompletedTask;
-        var removalIds = ValidateSlotEdits(expected.Tracks, sequence);
+        var batches = PlanSlotBatches(expected.Tracks.Select(item => item.ExternalId).ToArray(), sequence,
+            index => IsProtectedSlot(expected.Tracks[index])) ?? throw PlaylistWritePreflight.RemoteChanged();
         var mutationStarted = false;
         return WithAuthorizedRetryAsync(account, async (accessToken, connectedAccount, operationCt) =>
         {
             await ValidateSnapshotMetadataAsync(accessToken, connectedAccount, playlistId, expected, operationCt);
             var snapshot = expected.Revision!;
-            var completed = 0;
-            while (completed < sequence.Length)
+            foreach (var batch in batches)
             {
-                var edit = sequence[completed];
-                string successor;
-                if (edit.MoveTo is { } moveTo)
-                {
-                    // Spotify indexes the insertion point before extracting the source slot.
-                    var insertBefore = moveTo > edit.Position ? moveTo + 1 : moveTo;
-                    successor = await apiClient.MovePlaylistItemAsync(accessToken, playlistId,
-                        edit.Position, insertBefore, snapshot, PrepareSendAsync, operationCt);
-                    completed++;
-                }
-                else
-                {
-                    var removals = new List<string>();
-                    while (removals.Count < WriteBatchSize && completed < sequence.Length
-                        && removalIds[completed] is { } trackId)
-                    {
-                        removals.Add(trackId);
-                        completed++;
-                    }
-                    successor = await apiClient.RemovePlaylistItemsAsync(accessToken, playlistId,
-                        removals, snapshot, PrepareSendAsync, operationCt);
-                }
+                var successor = batch.Move is { } move
+                    ? await apiClient.MovePlaylistRangeAsync(accessToken, playlistId,
+                        move.Start, move.Length, move.InsertBefore, snapshot, PrepareSendAsync, operationCt)
+                    : await apiClient.RemovePlaylistItemsAsync(accessToken, playlistId,
+                        batch.Removals, snapshot, PrepareSendAsync, operationCt);
 
                 RequireSuccessor(snapshot, successor);
-                await checkpoint(completed, successor, operationCt);
+                await checkpoint(batch.End, successor, operationCt);
                 snapshot = successor;
             }
 
@@ -306,39 +289,81 @@ public sealed class SpotifyPlaylistWriter(
         }, ct, canRetry: () => !mutationStarted);
     }
 
-    private static string?[] ValidateSlotEdits(IReadOnlyList<PlaylistRemoteTrack> tracks, IReadOnlyList<PlaylistSlotEdit> edits)
+    internal sealed record SlotEditBatch(int End, (int Start, int Length, int InsertBefore)? Move,
+        IReadOnlyList<string> Removals);
+
+    // Recovery reconstructs these same request boundaries from the persisted edits.
+    internal static List<SlotEditBatch>? PlanSlotBatches(IReadOnlyList<string> trackIds,
+        IReadOnlyList<PlaylistSlotEdit> edits, Func<int, bool> isProtected)
     {
-        var current = tracks.ToList();
+        var current = Enumerable.Range(0, trackIds.Count).ToList();
         // Deleting by URI addresses every occurrence. A duplicate cannot become unique
         // through a valid edit, since moves do not change multiplicity.
-        var counts = current.CountBy(item => item.ExternalId, StringComparer.Ordinal)
+        var counts = trackIds.CountBy(id => id, StringComparer.Ordinal)
             .ToDictionary(item => item.Key, item => item.Value, StringComparer.Ordinal);
         var removalIds = new string?[edits.Count];
+        var canBatchMove = new bool[edits.Count];
         for (var index = 0; index < edits.Count; index++)
         {
             var edit = edits[index];
-            if (edit.Position < 0 || edit.Position >= current.Count)
-                throw PlaylistWritePreflight.RemoteChanged();
+            if (edit is null || (uint)edit.Position >= current.Count) return null;
             var target = current[edit.Position];
-            if (!target.IsAvailable)
-                throw PlaylistWritePreflight.RemoteChanged();
+            if (isProtected(target)) return null;
+            var id = trackIds[target];
+            current.RemoveAt(edit.Position);
 
             if (edit.MoveTo is { } moveTo)
             {
-                if (moveTo < 0 || moveTo >= current.Count || moveTo == edit.Position)
-                    throw PlaylistWritePreflight.RemoteChanged();
-                current.RemoveAt(edit.Position);
+                if ((uint)moveTo > current.Count || moveTo == edit.Position) return null;
+                // Repeated IDs do not identify individual occurrences in a recovery read.
+                canBatchMove[index] = counts[id] == 1;
                 current.Insert(moveTo, target);
             }
             else
             {
-                if (counts[target.ExternalId] != 1)
-                    throw PlaylistWritePreflight.RemoteChanged();
-                removalIds[index] = target.ExternalId;
-                current.RemoveAt(edit.Position);
+                if (counts[id] != 1) return null;
+                removalIds[index] = id;
             }
         }
-        return removalIds;
+
+        var batches = new List<SlotEditBatch>();
+        var start = 0;
+        while (start < edits.Count)
+        {
+            var end = start;
+            if (edits[start].MoveTo is { } moveTo)
+            {
+                var position = edits[start].Position;
+                var movesRight = moveTo > position;
+                end++;
+                // Consecutive items either advance both indexes together or pass
+                // through a fixed pair of indexes as the playlist shifts.
+                var fixedIndexes = end < edits.Count && edits[end].Position == position;
+                var stride = fixedIndexes ? 0 : movesRight ? -1 : 1;
+                // A fixed index would start selecting the same items again after this distance.
+                var limit = fixedIndexes ? Math.Min(WriteBatchSize, Math.Abs(moveTo - position)) : WriteBatchSize;
+                while (canBatchMove[start] && end < edits.Count && end - start < limit && canBatchMove[end]
+                    && edits[end].Position == position + stride * (end - start)
+                    && edits[end].MoveTo == moveTo + stride * (end - start)) end++;
+
+                var length = end - start;
+                var rangeStart = movesRight != fixedIndexes ? position - length + 1 : position;
+                // Spotify indexes the insertion point before extracting the source range.
+                batches.Add(new(end, (rangeStart, length, movesRight ? moveTo + 1 : moveTo), []));
+            }
+            else
+            {
+                var removals = new List<string>();
+                while (removals.Count < WriteBatchSize && end < edits.Count && removalIds[end] is { } trackId)
+                {
+                    removals.Add(trackId);
+                    end++;
+                }
+                batches.Add(new(end, null, removals));
+            }
+            start = end;
+        }
+        return batches;
     }
 
     Task ISpotifyPlaylistBatchWriter.ReconcileBatchesAsync(
