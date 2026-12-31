@@ -1,7 +1,7 @@
 export type PlaylistSyncService = 'youtube' | 'spotify';
 export type PlaylistSyncMode = 'bidirectional' | 'import_only' | 'from_cantaro';
 export type PlaylistInitialMode = 'combine' | 'platform' | 'cantaro';
-export type PlaylistRecordingDecision = 'keep' | 'undo';
+export type PlaylistRecordingDecision = 'keep' | 'undo' | 'merge';
 
 export interface PlaylistHeldSong {
   position: number;
@@ -17,6 +17,7 @@ export interface PlaylistHeldSong {
   otherEntryId?: string | null;
   previewToken?: string | null;
   decision?: 'keep' | null;
+  canMerge?: boolean;
 }
 
 export interface PlaylistOrderComparison {
@@ -47,6 +48,7 @@ export interface PlaylistSyncLink {
   lastError: string | null;
   issueCode?: string | null;
   heldSongs?: PlaylistHeldSong[] | null;
+  orderDecisionPending?: boolean;
   orderComparison?: PlaylistOrderComparison | null;
   sourceCount?: number | null;
   sourceObservedAt?: string | null;

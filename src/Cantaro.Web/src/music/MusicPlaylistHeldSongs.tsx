@@ -8,6 +8,9 @@ type SongPage = Pick<MusicLibrarySong, 'id' | 'title' | 'artist'>;
 export type PlaylistSongsByEntryId = ReadonlyMap<string, SongPage>;
 type DecideRecording = (entryId: string, token: string, decision: PlaylistRecordingDecision) => void;
 
+const recordingDecisionButton = 'min-h-11 border border-border-strong px-3 font-semibold text-content hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus aria-disabled:opacity-50';
+const mergeEffect = 'Merge these two entries into one in Cantaro. No songs will be removed from linked playlists.';
+
 const recordingUrls = {
   spotify: /^https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]{22}$/,
   youtube: /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/,
@@ -50,18 +53,41 @@ function RecordingDecision({ song, title, service, busy, onDecision }: {
   song: PlaylistHeldSong; title: string; service: PlaylistSyncService; busy: boolean; onDecision: DecideRecording;
 }) {
   const decided = song.decision === 'keep';
-  const token = song.previewToken;
   const labels = decisionLabels[service];
+  const saved = decided ? <span className="text-xs font-medium text-content">{labels.saved}</span> : null;
+  const token = song.previewToken;
+  if (!token?.trim()) return saved;
+
+  const recording = `${title} at ${platformName(service)} position ${song.position + 1}`;
   const actionLabel = decided ? 'Undo' : labels.keep;
-  const action = token?.trim() ? <button type="button" aria-disabled={busy || undefined}
-    onClick={() => { if (!busy) onDecision(song.entryId, token, decided ? 'undo' : 'keep'); }}
-    aria-label={`${actionLabel} for ${title} at ${platformName(service)} position ${song.position + 1}`}
-    className="min-h-11 border border-border-strong px-3 font-semibold text-content hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus aria-disabled:opacity-50">{actionLabel}</button> : null;
-  if (!action && !decided) return null;
-  return <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-    {decided ? <span className="text-xs font-medium text-content">{labels.saved}</span> : null}
-    {action}
+  const merge = service === 'youtube' ? <YouTubeMergeChoice song={song} recording={recording} busy={busy}
+    onMerge={() => onDecision(song.entryId, token, 'merge')} /> : null;
+
+  return <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+    {saved}
+    <button type="button" aria-disabled={busy || undefined}
+      onClick={() => { if (!busy) onDecision(song.entryId, token, decided ? 'undo' : 'keep'); }}
+      aria-label={`${actionLabel} for ${recording}`} className={recordingDecisionButton}>{actionLabel}</button>
+    {merge}
   </div>;
+}
+
+function YouTubeMergeChoice({ song, recording, busy, onMerge }: {
+  song: PlaylistHeldSong; recording: string; busy: boolean; onMerge: () => void;
+}) {
+  if (song.canMerge === false && song.decision !== 'keep') {
+    return <p className="order-first w-full text-content-muted">Merge is unavailable for this match. You can leave it under review.</p>;
+  }
+  if (!song.canMerge) return null;
+  function confirmMerge() {
+    if (!busy && window.confirm(`Merge this match in Cantaro? ${mergeEffect}`)) onMerge();
+  }
+  return <>
+    <p className="order-first w-full text-content-muted">{mergeEffect}</p>
+    <button type="button" aria-disabled={busy || undefined}
+      onClick={confirmMerge} aria-label={`Merge in Cantaro for ${recording}`}
+      className={recordingDecisionButton}>Merge in Cantaro</button>
+  </>;
 }
 
 const decisionLabels = {
@@ -125,7 +151,7 @@ export function MusicPlaylistHeldSongs({ service, songs, songsByEntryId, panelId
       <button type="button" aria-label={`Close ${platform} recording comparison`} onClick={onClose} className="flex size-11 shrink-0 items-center justify-center text-content-muted hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus"><X className="size-4" aria-hidden /></button>
     </div>
     {needsRefresh ? <p className="pb-2 text-xs text-content-muted">Use {refreshLabel} to refresh the comparison.</p> : null}
-    <ul className="max-h-80 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:outline-focus sm:max-h-96" tabIndex={0} aria-labelledby={headingId}>
+    <ul className="max-h-96 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:outline-focus" tabIndex={0} aria-labelledby={headingId}>
       {[...songs].sort((a, b) => a.position - b.position).map((song) => <HeldSong key={`${song.entryId}-${song.position}`} song={song} service={service} songsByEntryId={songsByEntryId} busy={busy} onDecision={onDecision} />)}
     </ul>
   </section>;

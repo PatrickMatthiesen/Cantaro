@@ -1,5 +1,6 @@
 import { playlistSyncApi, type PlaylistSyncDetails } from '@cantaro/client-shared/music';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { hasPlaylistRecordingConflict, playlistLinkIssueGuidance } from './playlistLinkResultLabel';
 import { hasCompletedPlaylistLinkSync, isPlaylistLinkSyncPending, playlistSyncPollDelay, requestPlaylistSyncDataRefresh } from './playlistSyncProgress';
 
 type SyncOperation = () => Promise<PlaylistSyncDetails | void>;
@@ -24,9 +25,10 @@ function readStatus(playlistId: string, signal?: AbortSignal): Promise<SyncStatu
 
 async function loadFailedOperation(playlistId: string, operationError: unknown) {
   const failureMessage = message(operationError);
-  // The mutation can persist its failure on a link before returning an error.
   const { details } = await readStatus(playlistId);
-  const error = details?.links.some((link) => link.lastError === failureMessage) ? null : failureMessage;
+  // Suppress the operation error only when the link row already displays it.
+  const error = details?.links.some((link) => !hasPlaylistRecordingConflict(link)
+    && playlistLinkIssueGuidance(link) === failureMessage) ? null : failureMessage;
   return { details, error };
 }
 

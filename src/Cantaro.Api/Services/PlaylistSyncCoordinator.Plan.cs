@@ -35,7 +35,7 @@ public sealed partial class PlaylistSyncCoordinator
         var more = additions.More;
         if (additions.Additions.Count > 0)
         {
-            if (await AppendAsync(playlist, read, additions, revision, ct) is not { } appended) return;
+            if (await AppendAsync(playlist, read, additions, entries, revision, ct) is not { } appended) return;
             latest = appended;
             if (!more && plan.Limited && plan.Slots is not null && CanMoveSlots(read)
                 && read.YouTubeRecovery == YouTubeRecoveryMode.None && !read.HasOpaqueSpotifySlots)
@@ -146,7 +146,8 @@ public sealed partial class PlaylistSyncCoordinator
         laterGaps = false;
         var link = read.Link;
         if (read.Source?.Capture is null || read.YouTubeRecovery != YouTubeRecoveryMode.None
-            || read.YouTubeLocalOrder is not null || read.ProtectedYouTubeObservations is { Count: > 0 }
+            || read.YouTubeLocalOrder is not null && !read.KeepYouTubeSurvivorOrder
+            || read.ProtectedYouTubeObservations is { Count: > 0 }
             || read.SpotifyPendingWrite is not null || link.PendingWriteJson is not null || slots?.More == true
             || read.Snapshot.UnavailableItemCount != 0 || read.Items.Count != read.Snapshot.Tracks.Count
             || string.IsNullOrWhiteSpace(read.Snapshot.Revision)
@@ -156,10 +157,23 @@ public sealed partial class PlaylistSyncCoordinator
             || Writer(link.Service) is not IPlaylistAppendWriter) return null;
 
         var retained = slots?.Order.Select(index => read.Items[index]).ToList() ?? read.Items;
+        if (read.YouTubeLocalOrder is { } localOrder)
+        {
+            // YouTube may sort every batch newest first. Check the existing
+            // bindings against Cantaro's last accepted order before continuing.
+            if (retained.Count != localOrder.Length || slots?.Edits.Count > 0
+                || retained.DistinctBy(item => item.ExternalId).Count() != retained.Count
+                || localOrder.Distinct(StringComparer.Ordinal).Count() != localOrder.Length) return null;
+            var videos = retained.ToDictionary(item => item.ExternalId!, StringComparer.Ordinal);
+            if (!localOrder.All(videos.ContainsKey)) return null;
+            retained = localOrder.Select(id => videos[id]).ToList();
+        }
         var extra = entries.Count - retained.Count;
         if (extra < 0) return null;
-        // Keep every existing occurrence. Fill one contiguous gap per
-        // checkpoint and plan the next gap against the confirmed revision.
+        // YouTube chooses the placement. Once the survivors are verified in
+        // local order, collect additions from every gap in that order.
+        List<PlaylistEntry>? positionless = link.Service == "youtube" && slots?.Edits.Count is null or 0
+            && Writer(link.Service) is IYouTubeAppendBatchWriter ? [] : null;
         var next = 0;
         var count = 0;
         foreach (var item in retained)
@@ -167,8 +181,11 @@ public sealed partial class PlaylistSyncCoordinator
             var start = next;
             while (next < entries.Count && entries[next].Id != item.DestinationBinding!.EntryId) next++;
             if (next == entries.Count) return null;
-            if (next != start && insertAt is null)
+            if (next != start && positionless is not null)
+                positionless.AddRange(entries.GetRange(start, next - start));
+            else if (next != start && insertAt is null)
             {
+                // Spotify fills one contiguous gap per confirmed revision.
                 if (Writer(link.Service) is not IPlaylistInsertWriter || read.Deferred.Count > 0
                     || retained.Select(slot => slot.ExternalId).Distinct(StringComparer.Ordinal).Count() != retained.Count
                     || !read.Snapshot.Tracks.Select(slot => slot.ExternalId)
@@ -182,6 +199,11 @@ public sealed partial class PlaylistSyncCoordinator
                 || entry.TrackObservation?.MatchStatus == TrackMatchingStatuses.NotMusic
                 || progress.TryGetValue(entry.Id, out var saved) && (saved.ExternalId != item.ExternalId
                     || !PlaylistMatchingProgress.CanReuse(saved, entry, link))) return null;
+        }
+        if (positionless is not null)
+        {
+            positionless.AddRange(entries.GetRange(next, entries.Count - next));
+            return positionless;
         }
         if (insertAt is not { } position) return entries.GetRange(next, extra);
         laterGaps = count < extra;

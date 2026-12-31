@@ -101,6 +101,30 @@ internal static class PlaylistAppendPlan
             (item, slot) => item with { RemoteItemId = slot.RemoteItemId });
         var accepted = before.Items.ToList();
         accepted.InsertRange(append.InsertAt ?? accepted.Count, added);
+        if (link.Service == "youtube" && pending.YouTubeLocalOrder is { } localOrder)
+        {
+            // Attribute only our insertions. Leave independent additions to
+            // the next read and unpositioned unavailable receipts in place.
+            if (observed.Where((slot, index) => slot.Position != write.Before.Length + index).Any())
+            {
+                var positions = after.Tracks.ToDictionary(slot => slot.RemoteItemId!, slot => slot.Position);
+                bool HasPosition(PlaylistSyncItem item) => item.RemoteItemId is { } id && positions.ContainsKey(id);
+                var positioned = new Queue<PlaylistSyncItem>(accepted.Where(HasPosition)
+                    .OrderBy(item => positions[item.RemoteItemId!]));
+                accepted = accepted.Select(item => HasPosition(item) ? positioned.Dequeue() : item).ToList();
+            }
+
+            // Recovery may still have a deferred user move. Keep its saved
+            // comparison until the owner or the normal recovery path resolves it.
+            if (before.YouTubeRecovery == YouTubeRecoveryMode.None)
+            {
+                var videos = accepted.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
+                var local = localOrder.Where(videos.Contains).ToArray();
+                var shared = local.ToHashSet(StringComparer.Ordinal);
+                var remote = accepted.Select(item => item.ExternalId).OfType<string>().Where(shared.Contains);
+                before = before with { YouTubeLocalOrder = local.SequenceEqual(remote) ? null : local };
+            }
+        }
         return before with { Items = accepted, ProviderRevision = after.Revision };
     }
 
@@ -147,6 +171,11 @@ internal static class PlaylistAppendPlan
         for (var index = 0; index < requestedCount; index++)
         {
             var candidates = matches[pending.Items[index].ExternalId!];
+            // A phone can add the same video at the same time. Attribute
+            // only the returned item ID and leave other copies for the merge.
+            // Without a reply the video must still identify a single slot.
+            if (index < confirmed.Length)
+                candidates = candidates.Where(slot => slot.RemoteItemId == confirmed[index]);
             if (!candidates.Any())
             {
                 if (index < confirmed.Length) return null;
@@ -157,9 +186,11 @@ internal static class PlaylistAppendPlan
                 || candidates.Take(2).ToArray() is not [var slot] || !slot.IsAvailable
                 || originalIds.Contains(slot.RemoteItemId)) return null;
             var insertionPosition = write.Before.Length + index;
-            if (index < confirmed.Length ? slot.RemoteItemId != confirmed[index] : slot.Position < insertionPosition)
-                return null;
-            if (!independentAddition && slot.Position != insertionPosition) return null;
+            if (index >= confirmed.Length && slot.Position < insertionPosition) return null;
+            // Only a returned playlist item ID proves a non-tail insertion.
+            // Lost replies and older positional writes retain their original checks.
+            if (!independentAddition && slot.Position != insertionPosition
+                && (index >= confirmed.Length || pending.YouTubeLocalOrder is null)) return null;
             observed.Add(slot);
         }
 

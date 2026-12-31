@@ -16,6 +16,11 @@ public sealed partial class PlaylistSyncCoordinator
                 ?? throw new PlatformApiException("link_not_found", "Playlist link not found.", 404);
             if (link.LastSyncStatus != "order_conflict" && PlaylistReceiptStore.Header(link)?.OrderConflict != true)
                 throw new PlatformApiException("order_already_resolved", "This playlist no longer has an order conflict.", 409);
+            // A queued refresh retains the conflict and may still have the
+            // same comparison token in another open tab.
+            if (previewToken is not null && (link.LastSyncStatus != "order_conflict"
+                || link.NextAttemptAt is not null || link.PendingWriteJson is not null))
+                throw PlaylistOrderComparison.Changed();
             var confirmedEntries = new HashSet<Guid>();
             var read = await ReadLinkAsync(playlist, link, link.LastSyncStatus, confirmedEntries, token,
                 orderPreviewToken: previewToken);
@@ -81,13 +86,15 @@ public sealed partial class PlaylistSyncCoordinator
         wakeup?.Signal();
     }
 
-    private static string[] GetYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
+    internal static string[] GetYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
         IReadOnlyList<PlaylistSyncItem> acknowledged)
     {
-        var videos = acknowledged.Where(item => item.ExternalId is not null).DistinctBy(item => item.Identity)
-            .ToDictionary(item => item.Identity, item => item.ExternalId!, StringComparer.Ordinal);
-        return current.Select(item => videos.GetValueOrDefault(item.Identity)).OfType<string>()
-            .Distinct(StringComparer.Ordinal).ToArray();
+        var videos = acknowledged.Where(item => item.ExternalId is not null).GroupBy(item => item.Identity)
+            .ToDictionary(group => group.Key, group => new Queue<string>(group.Select(item => item.ExternalId!)), StringComparer.Ordinal);
+        var order = new List<string>();
+        foreach (var item in current)
+            if (videos.TryGetValue(item.Identity, out var matches) && matches.TryDequeue(out var video)) order.Add(video);
+        return order.ToArray();
     }
 
     private static string[] CaptureYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
@@ -98,11 +105,20 @@ public sealed partial class PlaylistSyncCoordinator
 
         // A move involving an unavailable video hasn't been acknowledged.
         // Keep its old slot among survivors until it can participate again.
-        var retained = previous.Intersect(order, StringComparer.Ordinal).ToHashSet(StringComparer.Ordinal);
+        var prior = Occurrences(previous);
+        var latest = Occurrences(order);
+        var retained = prior.Intersect(latest).ToHashSet();
         var deferred = unavailable.Select(item => item.ExternalId).OfType<string>().ToHashSet(StringComparer.Ordinal);
-        var readable = new Queue<string>(order.Where(id => retained.Contains(id) && !deferred.Contains(id)));
-        var survivors = new Queue<string>(previous.Distinct(StringComparer.Ordinal).Where(retained.Contains)
-            .Select(id => deferred.Contains(id) ? id : readable.Dequeue()));
-        return order.Select(id => retained.Contains(id) ? survivors.Dequeue() : id).ToArray();
+        var readable = new Queue<string>(latest.Where(item => retained.Contains(item) && !deferred.Contains(item.Video))
+            .Select(item => item.Video));
+        var survivors = new Queue<string>(prior.Where(retained.Contains)
+            .Select(item => deferred.Contains(item.Video) ? item.Video : readable.Dequeue()));
+        return latest.Select(item => retained.Contains(item) ? survivors.Dequeue() : item.Video).ToArray();
+
+        static (string Video, int Index)[] Occurrences(string[] ids)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            return ids.Select(id => (id, counts[id] = counts.GetValueOrDefault(id) + 1)).ToArray();
+        }
     }
 }

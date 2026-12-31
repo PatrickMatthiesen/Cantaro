@@ -37,8 +37,11 @@ function createPollingTest() {
 
   function mount(...action: Parameters<ReturnType<typeof usePlaylistSyncDetails>['perform']>) {
     function Playlist() {
-      const { perform } = usePlaylistSyncDetails(playlistId);
-      return <button type="button" onClick={() => void perform(...action)}>Run action</button>;
+      const { perform, error } = usePlaylistSyncDetails(playlistId);
+      return <>
+        <button type="button" onClick={() => void perform(...action)}>Run action</button>
+        {error ? <p role="alert">{error}</p> : null}
+      </>;
     }
     return act(async () => root.render(<Playlist />));
   }
@@ -47,6 +50,7 @@ function createPollingTest() {
     mount,
     request,
     refresh,
+    error: () => container.querySelector('[role="alert"]')?.textContent,
     setStatus: (...update: Parameters<typeof details>) => { status = details(...update); },
     submit: () => act(async () => container.querySelector('button')!.click()),
     advance: (ms: number) => act(async () => { jest.advanceTimersByTime(ms); }),
@@ -168,4 +172,26 @@ test('a running per-link sync pauses polling while hidden and resumes at five se
   expect(request).toHaveBeenCalledTimes(4);
   await advance(1);
   expect(request).toHaveBeenCalledTimes(5);
+});
+
+test('saving an order surfaces the server error when the link shows different guidance', async () => {
+  const { mount, error, request, setStatus, submit } = polling;
+  const message = 'YouTube moved a song. Check its current position before choosing again.';
+  await mount('order', () => playlistSyncApi.resolveOrder(playlistId, idleLink.mappingId, 'platform', 'order-token'));
+  setStatus({ lastSyncStatus: 'error', issueCode: 'track_verification', lastError: message, orderDecisionPending: true });
+  request.mockResolvedValueOnce(Response.json({ error: message }, { status: 409 }));
+  await submit();
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(error()).toBe(message);
+});
+
+test('a successful tokenized merge refreshes playlist data', async () => {
+  const { mount, request, refresh, submit } = polling;
+  await mount('recording-mapping',
+    () => playlistSyncApi.decideRecording(playlistId, idleLink.mappingId, 'entry', 'merge-token', 'merge'));
+  await submit();
+  expect(request).toHaveBeenLastCalledWith('/api/music/playlists/playlist/sync/links/mapping/recording', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ entryId: 'entry', previewToken: 'merge-token', decision: 'merge' }),
+  }));
+  expect(refresh).toHaveBeenCalledTimes(1);
 });

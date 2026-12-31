@@ -157,13 +157,16 @@ function OrderComparison({ platform, differences, songsByEntryId }: {
   </details>;
 }
 
-function orderReviewState(link: PlaylistSyncLink, busy: boolean) {
-  const reason = playlistLinkOrderBlockReason(link);
-  if (reason) return { reason };
-  const token = link.orderComparison?.previewToken;
-  if (!token?.trim()) return { reason: busy
-    ? 'Checking the latest song order…' : 'Choose Sync now to refresh the order comparison.' };
-  return { token };
+function orderReviewBlockReason(link: PlaylistSyncLink, busy: boolean, canRefresh: boolean) {
+  if (playlistLinkNeedsReconnect(link)) return 'Reconnect to refresh the order comparison.';
+  if (link.state === 'missing') return 'Check and sync to refresh the order comparison.';
+  const providerReason = playlistLinkOrderBlockReason(link);
+  if (providerReason) return providerReason;
+  if (playlistLinkSyncActivity(link) !== 'idle') return 'Wait for sync to finish before choosing an order.';
+  if (busy) return 'Wait for the current playlist action to finish.';
+  if (!canRefresh) return 'Order choices are on hold until the playlist can sync.';
+  if (link.lastSyncStatus === 'order_conflict' && link.orderComparison?.previewToken?.trim()) return null;
+  return `Choose ${playlistLinkSyncButton(link, false).label} to refresh the order comparison.`;
 }
 
 function orderReviewGuidance(link: PlaylistSyncLink) {
@@ -179,29 +182,37 @@ function orderReviewGuidance(link: PlaylistSyncLink) {
   return 'New songs can still be added while order is under review.';
 }
 
-function OrderConflictReview({ playlistId, link, busy, onAction, songsByEntryId }: {
+function OrderConflictReview({ playlistId, link, busy, canRefresh, onAction, songsByEntryId }: {
   playlistId: string;
   link: PlaylistSyncLink;
   busy: boolean;
+  canRefresh: boolean;
   onAction: LinkAction;
   songsByEntryId: PlaylistSongsByEntryId;
 }) {
-  if (link.lastSyncStatus !== 'order_conflict' || link.state !== 'active' || playlistLinkNeedsReconnect(link)) return null;
+  const pending = link.orderDecisionPending ?? link.lastSyncStatus === 'order_conflict';
+  if (!pending) return null;
   const platform = platformName(link.service);
   const differences = link.orderComparison?.differences;
-  const review = orderReviewState(link, busy);
-  const orderGuidance = orderReviewGuidance(link);
-  function resolveOrder(use: 'cantaro' | 'platform', token: string) {
+  const blocked = orderReviewBlockReason(link, busy, canRefresh);
+  const token = blocked ? undefined : link.orderComparison?.previewToken;
+  const guidance = blocked ?? orderReviewGuidance(link);
+  function resolveOrder(use: 'cantaro' | 'platform') {
+    if (!token) return;
     void onAction('order', () => playlistSyncApi.resolveOrder(playlistId, link.mappingId, use, token));
   }
   return <>
     {differences?.length ? <OrderComparison platform={platform} differences={differences} songsByEntryId={songsByEntryId} /> : null}
-    {!review.token ? <p role="status" className="mt-1 ml-9 max-w-prose text-sm leading-relaxed text-content-muted">{review.reason}</p>
-      : <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-warning-content">
-        {orderGuidance ? <span>{orderGuidance}</span> : null}
-        <button type="button" disabled={busy} onClick={() => resolveOrder('cantaro', review.token)} className="min-h-11 border border-warning-border px-3 font-bold disabled:opacity-50">Use Cantaro order</button>
-        <button type="button" disabled={busy} onClick={() => resolveOrder('platform', review.token)} className="min-h-11 border border-warning-border px-3 font-bold disabled:opacity-50">Use {platform} order</button>
-      </div>}
+    <div role="group" aria-label="Playlist order choices" className="mt-2 space-y-2 text-sm">
+      {guidance ? <p role={blocked ? 'status' : undefined} className="max-w-prose text-content-muted">{guidance}</p> : null}
+      {!blocked ? <p className="max-w-prose text-content-muted">
+        Keep the order in Cantaro or use {platform}’s order here. The chosen order may sync to linked platforms that accept changes.
+      </p> : null}
+      <div className="flex flex-wrap gap-2 text-warning-content">
+        <button type="button" disabled={!token} onClick={() => resolveOrder('cantaro')} className="min-h-11 border border-warning-border px-3 font-bold focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50">Use Cantaro order</button>
+        <button type="button" disabled={!token} onClick={() => resolveOrder('platform')} className="min-h-11 border border-warning-border px-3 font-bold focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50">Use {platform} order</button>
+      </div>
+    </div>
   </>;
 }
 
@@ -369,7 +380,7 @@ export function MusicPlaylistLinkRow({ playlistId, playlistName, link, linkCount
     <PlaylistCreatePanel open={createOpen} panelRef={createPanelRef} panelId={createPanelId} service={link.service} state={create} onSelect={(candidate) => { create.close(); setPreselected(candidate); setAttaching(true); }} />
     <LinkAttachPanel playlistId={playlistId} playlistName={playlistName} link={link} busy={busy} onAction={onAction} open={attaching} setOpen={setAttaching} panelRef={attachPanelRef} panelId={attachPanelId} preselected={preselected} triggerRef={createTriggerRef} />
     <LinkError playlistId={playlistId} link={link} busy={busy} onAction={onAction} />
-    <OrderConflictReview playlistId={playlistId} link={link} busy={busy || !sync} onAction={onAction} songsByEntryId={songsByEntryId} />
+    <OrderConflictReview playlistId={playlistId} link={link} busy={busy} canRefresh={sync !== null} onAction={onAction} songsByEntryId={songsByEntryId} />
     <CreationRecovery playlistId={playlistId} playlistName={playlistName} link={link} busy={busy} onAction={onAction} />
     <MusicPlaylistInitializationRetry playlistId={playlistId} link={link} busy={busy} onAction={onAction} />
     <MusicPlaylistNameProposal playlistId={playlistId} link={link} busy={busy} onAction={onAction} />

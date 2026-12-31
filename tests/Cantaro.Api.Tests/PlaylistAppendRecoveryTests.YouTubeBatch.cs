@@ -234,7 +234,7 @@ public sealed partial class PlaylistAppendRecoveryTests
         => new(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
 
     private static async Task<(YouTubeBatchProvider Provider, string[] Ids)> SeedYouTubeBatchAsync(
-        Scope scope, bool held, int count)
+        Scope scope, bool held, int count, bool unavailable = false)
     {
         var account = new PlatformAccountContext(scope.UserId, scope.Link.ConnectedServiceAccountId, scope.Link.ExternalAccountId);
         var firstSlot = Slot("youtube", HeldId, 0);
@@ -249,7 +249,8 @@ public sealed partial class PlaylistAppendRecoveryTests
             }
         } : WithReceipt(firstSlot, firstReceipt);
         var original = new PlaylistRemoteSnapshot(scope.Link.ServicePlaylistId, scope.Playlist.Name,
-            held ? [firstSlot, OpaqueSlot("youtube", 1)] : [firstSlot], BeforeRevision, UnavailableItemCount: held ? 1 : 0);
+            held || unavailable ? [firstSlot, OpaqueSlot("youtube", 1)] : [firstSlot], BeforeRevision,
+            UnavailableItemCount: held || unavailable ? 1 : 0);
         scope.Link.BaselineName = scope.Playlist.Name;
         scope.Link.BaselineJson = new PlaylistSyncBaseline([firstReceipt], BeforeRevision).Serialize();
         scope.Playlist.SyncRevision = LocalRevision;
@@ -360,9 +361,12 @@ public sealed partial class PlaylistAppendRecoveryTests
         public PlaylistRemoteSnapshot Original { get; } = original;
         public PlaylistRemoteSnapshot Remote { get; private set; } = original;
         public (int Captures, int Materializations, int WriterPreflights) Reads => (_captures, _materializations, _preflights);
+        public bool ResolveAdditions { get; set; }
         public string? RejectInsertFor { get; set; }
         public string? LoseResponseOn { get; set; }
         public bool? InterruptBeforeNextRequest { get; set; }
+        public bool ManualSortRequired { get; set; }
+        public bool NewestFirst { get; set; }
         public bool ReturnStaleConfirmation { get; set; }
         public List<Batch> Batches { get; } = [];
         public List<string> AttemptedInserts { get; } = [];
@@ -434,6 +438,8 @@ public sealed partial class PlaylistAppendRecoveryTests
                     InterruptBeforeNextRequest = null;
                     throw new HttpRequestException("The next insert may have reached YouTube.");
                 }
+                if (ManualSortRequired)
+                    throw new PlatformApiException("youtube_manual_sort_required", "Manual sorting required.", 422);
                 if (id == RejectInsertFor)
                 {
                     RejectInsertFor = null;
@@ -442,6 +448,8 @@ public sealed partial class PlaylistAppendRecoveryTests
 
                 var slot = WithReceipt(Slot("youtube", id, Remote.Tracks.Count), additions[id]);
                 AppendSlot(slot);
+                if (NewestFirst)
+                    Remote = WithTracks(Remote, [slot, .. Remote.Tracks.SkipLast(1)]);
                 if (id == LoseResponseOn)
                 {
                     LoseResponseOn = null;
@@ -474,7 +482,8 @@ public sealed partial class PlaylistAppendRecoveryTests
         public Task<PlaylistRemoteSnapshot> ReadAsync(PlatformAccountContext a, string id, CancellationToken ct)
             => throw Unexpected(nameof(ReadAsync));
         public Task<string?> ResolveAsync(PlatformAccountContext a, PlaylistEntry entry, CancellationToken ct)
-            => throw Unexpected(nameof(ResolveAsync));
+            => ResolveAdditions ? Task.FromResult(additions.Values.Single(item =>
+                item.DestinationBinding!.EntryId == entry.Id).ExternalId) : throw Unexpected(nameof(ResolveAsync));
         public Task<string> AppendAsync(PlatformAccountContext a, string id, IReadOnlyList<string> ids,
             PlaylistRemoteSnapshot expected, CancellationToken ct, Func<CancellationToken, Task>? beforeSend = null)
             => throw Unexpected(nameof(AppendAsync));
@@ -485,7 +494,11 @@ public sealed partial class PlaylistAppendRecoveryTests
         public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(PlatformAccountContext a, CancellationToken ct)
             => throw Unexpected(nameof(ListPlaylistsAsync));
         public Task RenameAsync(PlatformAccountContext a, string id, string name, CancellationToken ct)
-            => throw Unexpected(nameof(RenameAsync));
+        {
+            if (name != "New name") throw Unexpected(nameof(RenameAsync));
+            Remote = Remote with { Name = name };
+            return Task.CompletedTask;
+        }
         public Task DeleteAsync(PlatformAccountContext a, string id, CancellationToken ct)
             => throw Unexpected(nameof(DeleteAsync));
         public Task ValidateCreationAsync(PlatformAccountContext a, CancellationToken ct)

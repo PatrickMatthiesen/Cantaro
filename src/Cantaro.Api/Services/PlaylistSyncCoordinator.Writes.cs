@@ -297,7 +297,40 @@ public sealed partial class PlaylistSyncCoordinator
         // acknowledgement. Retain its suppression before that receipt can go away.
         await PlaylistExportAttemptStore.RecordAsync(db, read.Account, link.Service, link.ServicePlaylistId, exportIds, ct);
         var verified = fresh;
-        if (changesTracks || recovery is not null)
+        List<PlaylistSyncItem> appendCandidates = [];
+        // Full matching can find additions between survivors. Those gaps can
+        // use the append writer when their existing videos need no edits.
+        if (writer is IYouTubeAppendBatchWriter && read.Source?.Capture is not null
+            && link.PendingWriteJson is null && fresh.Revision == read.Snapshot.Revision
+            && writableIds.Length > before.Length)
+        {
+            var survivors = before.ToHashSet(StringComparer.Ordinal);
+            if (writableIds.Where(survivors.Contains).SequenceEqual(before)
+                && (read.YouTubeRecovery != YouTubeRecoveryMode.AllowReorder || writableIds.AsSpan().StartsWith(before)))
+                appendCandidates = desiredMembers.Where(item => !survivors.Contains(item.ExternalId!)).ToList();
+        }
+        if (appendCandidates.Count > 0
+            && appendCandidates.DistinctBy(item => item.ExternalId).Count() == appendCandidates.Count
+            && appendCandidates.All(item => item.TrackId is not null && item.DestinationBinding is not null)
+            && !appendCandidates.Select(item => item.ExternalId!).Except(exportIds, StringComparer.Ordinal).Any())
+        {
+            var additions = appendCandidates.Take(IYouTubeAppendBatchWriter.BatchSize).ToList();
+            var more = additions.Count < appendCandidates.Count;
+            if (await AppendAsync(playlist, read, new(additions, match.Unresolved, more), entries, revision, ct)
+                is not { } appended) return;
+            if (more)
+            {
+                QueueFreshMerge(link, read.OrderConflict);
+                return;
+            }
+            verified = appended;
+            // AppendAsync verified every retained slot and matched each new
+            // playlist item ID. The provider controls the new items' positions.
+            VerifyTracks(verified, providerPlacement: true);
+            // A subsequent rename must preserve the order YouTube confirmed.
+            writableIds = ReadableTrackIds(verified);
+        }
+        else if (changesTracks || recovery is not null)
         {
             var pendingMembers = desiredMembers;
             if (recovery is not null && resumeOffset is null)
@@ -475,8 +508,12 @@ public sealed partial class PlaylistSyncCoordinator
             else
             {
                 await provider.RenameAsync(read.Account, link.ServicePlaylistId, desiredName, verified.Name, ct);
-                verified = await RefreshForWriteAsync(playlist, read, ct);
-                VerifyTracks(verified);
+                var renamed = await RefreshForWriteAsync(playlist, read, ct);
+                VerifyTracks(renamed);
+                if (link.Service == "youtube" && !verified.Tracks.Select(slot => slot.RemoteItemId)
+                        .SequenceEqual(renamed.Tracks.Select(slot => slot.RemoteItemId)))
+                    throw PlaylistWritePreflight.RemoteChanged();
+                verified = renamed;
             }
         }
         if (link.DesiredName is { } expectedName && verified.Name != expectedName)
@@ -501,7 +538,7 @@ public sealed partial class PlaylistSyncCoordinator
                 read.YouTubeLocalOrder, read.Deferred);
             var shared = localOrder.ToHashSet(StringComparer.Ordinal);
             var remoteOrder = acknowledged.Select(item => item.ExternalId).OfType<string>()
-                .Where(shared.Contains).Distinct(StringComparer.Ordinal);
+                .Where(shared.Contains);
             if (!localOrder.SequenceEqual(remoteOrder))
                 youtubeLocalOrder = localOrder;
             else if (acknowledged.Count != verified.Tracks.Count
@@ -535,7 +572,7 @@ public sealed partial class PlaylistSyncCoordinator
         link.MatchingProcessedCount = 0;
         link.MatchingTotalCount = 0;
 
-        void VerifyTracks(PlaylistRemoteSnapshot snapshot)
+        void VerifyTracks(PlaylistRemoteSnapshot snapshot, bool providerPlacement = false)
         {
             RequireComplete(snapshot);
             if (read.YouTubeRecovery != YouTubeRecoveryMode.None
@@ -543,8 +580,11 @@ public sealed partial class PlaylistSyncCoordinator
                 throw PlaylistWritePreflight.RemoteChanged();
             VerifyScopedYouTube(snapshot);
             VerifyRetainedYouTubeOccurrences(snapshot);
-            if (!writableIds.SequenceEqual(ReadableTrackIds(snapshot))
-                || !unavailableIds.SequenceEqual(UnavailableTrackIds(snapshot)))
+            var actual = ReadableTrackIds(snapshot);
+            var matches = providerPlacement
+                ? actual.Order(StringComparer.Ordinal).SequenceEqual(writableIds.Order(StringComparer.Ordinal))
+                : writableIds.SequenceEqual(actual);
+            if (!matches || !unavailableIds.SequenceEqual(UnavailableTrackIds(snapshot)))
                 throw new PlatformApiException("playlist_verification_failed",
                     "The platform did not retain the requested tracks. Cantaro will retry from fresh state.", 502);
         }

@@ -272,6 +272,16 @@ public sealed partial class PlaylistSyncCoordinator
         }
         if (link.Service != "youtube" || write.YouTubeAcceptedAt is null) return;
 
+        // A phone edit or automatic sorting can hide a partial batch from
+        // prefix comparisons. Wait for every returned playlist item ID.
+        if (write.Append?.InsertedItemIds is { Length: > 0 } inserted
+            && PlaylistAppendPlan.ValidSnapshot(link, account, snapshot))
+        {
+            var visibleIds = snapshot.Tracks.Select(slot => slot.RemoteItemId).ToHashSet(StringComparer.Ordinal);
+            if (!inserted.All(visibleIds.Contains))
+                throw new PlatformApiException("youtube_changes_not_visible", PlaylistSyncIssue.UnverifiedChangeMessage, 503);
+        }
+
         // A successful write can briefly be followed by the old (otherwise
         // complete) list. Do not publish it or let recovery resend the change.
         // Leave independent edits and unavailable slots to the usual checks.
@@ -598,10 +608,23 @@ public sealed partial class PlaylistSyncCoordinator
             AmbiguousWrite = ambiguousWrite,
             YouTubeRecovery = recovery,
             StartingYouTubeRecovery = legacyYouTubeAdditionsOnly,
-            YouTubeLocalOrder = SupportsYouTubeRecovery(playlist, link) ? youtubeLocalOrder : null,
+            YouTubeLocalOrder = youtubeLocalOrder is not null
+                && link is { Service: "youtube", State: "active", SyncMode: "bidirectional" or "from_cantaro" }
+                && (recovery != YouTubeRecoveryMode.None || CanCompareOrder(previous) && CanCompareOrder(acknowledged))
+                ? youtubeLocalOrder : null,
             ProtectedYouTubeObservations = protectedYouTubeObservations,
             SpotifyPendingWrite = spotifyPendingWrite,
             OrderConflict = baseline?.OrderConflict == true || previousStatus == "order_conflict"
         };
+
+        // A phone can add a second copy of a video during confirmation.
+        // Compare those in occurrence order, but never guess between aliases.
+        static bool CanCompareOrder(List<PlaylistSyncItem>? items)
+        {
+            if (items is null) return false;
+            var pairs = items.DistinctBy(item => (item.ExternalId, item.Identity)).ToArray();
+            return pairs.DistinctBy(item => item.ExternalId).Count() == pairs.Length
+                && pairs.DistinctBy(item => item.Identity).Count() == pairs.Length;
+        }
     }
 }

@@ -48,6 +48,18 @@ public sealed partial class PlaylistSyncCoordinator
                     read.YouTubeLocalOrder = CaptureYouTubeLocalOrder(current, read.Acknowledged!, read.YouTubeLocalOrder,
                         read.Deferred);
             }
+            else if (!read.AmbiguousWrite && link.SyncMode == "from_cantaro"
+                && read.GetYouTubeLocalOrderBaseline() is { } placement)
+            {
+                // An outbound-only link skips the merge but still needs to
+                // detect intentional changes among the readable survivors.
+                var readable = read.Items.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
+                var survivors = placement.Where(item => readable.Contains(item.ExternalId)).ToList();
+                var localOrder = GetYouTubeLocalOrder(current, survivors);
+                var localVideos = localOrder.ToHashSet(StringComparer.Ordinal);
+                read.LocalReordered = !survivors.Select(item => item.ExternalId)
+                    .Where(id => id is not null && localVideos.Contains(id)).SequenceEqual(localOrder);
+            }
             if (!read.AmbiguousAppend) ObserveRemoteName(playlist, link, read.Snapshot.Name);
         }
         await PersistAtomicallyAsync(async () =>
@@ -219,13 +231,17 @@ public sealed partial class PlaylistSyncCoordinator
                     : DeferSpotifyOrder ? PlaylistSyncIssue.VerificationPending
                     : DeferredRemovals is { Count: > 0 } ? PlaylistSyncIssue.LinkedRecordingConflict : null);
         public bool KeepYouTubeSurvivorOrder => YouTubeRecovery == YouTubeRecoveryMode.KeepOrder
-            || YouTubeLocalOrder is not null && !LocalReordered;
+            || YouTubeRecovery == YouTubeRecoveryMode.None && YouTubeLocalOrder is not null && !LocalReordered;
 
         public IReadOnlyList<PlaylistSyncItem>? GetYouTubeLocalOrderBaseline()
         {
             if (YouTubeLocalOrder is null || Previous is null) return null;
-            var byVideo = Previous.ToLookup(item => item.ExternalId, StringComparer.Ordinal);
-            return YouTubeLocalOrder.Where(id => byVideo[id].Count() == 1).Select(id => byVideo[id].Single()).ToList();
+            var byVideo = Previous.Where(item => item.ExternalId is not null).GroupBy(item => item.ExternalId!)
+                .ToDictionary(group => group.Key, group => new Queue<PlaylistSyncItem>(group), StringComparer.Ordinal);
+            var baseline = new List<PlaylistSyncItem>();
+            foreach (var video in YouTubeLocalOrder)
+                if (byVideo.TryGetValue(video, out var copies) && copies.TryDequeue(out var copy)) baseline.Add(copy);
+            return baseline;
         }
 
         public bool HasRecoveryMembership(IEnumerable<PlaylistSyncItem> current)

@@ -877,7 +877,7 @@ public class YouTubeService : IYouTubePlaylistClient
     }
 
     async Task<string> IYouTubePlaylistClient.InsertPlaylistItemAsync(
-        PlatformAccountContext accountContext, string playlistId, string videoId, long position,
+        PlatformAccountContext accountContext, string playlistId, string videoId, long? position,
         CancellationToken cancellationToken)
     {
         var account = await RequireWritableAccountAsync(accountContext, cancellationToken);
@@ -903,7 +903,7 @@ public class YouTubeService : IYouTubePlaylistClient
     }
 
     private static async Task<string> InsertPlaylistItemCoreAsync(
-        Google.Apis.YouTube.v3.YouTubeService service, string playlistId, string videoId, long position,
+        Google.Apis.YouTube.v3.YouTubeService service, string playlistId, string videoId, long? position,
         CancellationToken cancellationToken)
     {
         var item = new PlaylistItem
@@ -953,7 +953,7 @@ public class YouTubeService : IYouTubePlaylistClient
         private (Google.Apis.YouTube.v3.YouTubeService Client, DateTimeOffset? ExpiresAt) _authorization = authorization;
 
         public async Task<string> InsertPlaylistItemAsync(
-            string playlistId, string videoId, long position, CancellationToken cancellationToken)
+            string playlistId, string videoId, long? position, CancellationToken cancellationToken)
         {
             var service = await GetClientForMutationAsync(cancellationToken);
             return await InsertPlaylistItemCoreAsync(service, playlistId, videoId, position, cancellationToken);
