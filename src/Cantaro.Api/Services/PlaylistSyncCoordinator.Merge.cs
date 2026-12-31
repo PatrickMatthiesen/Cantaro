@@ -4,7 +4,7 @@ namespace Cantaro.Api.Services;
 
 public sealed partial class PlaylistSyncCoordinator
 {
-    private async Task<(HashSet<Guid> ProtectedEntries, bool UnresolvedAppend)> MergeSelectedAsync(
+    private async Task<(HashSet<Guid> ProtectedEntries, bool UnresolvedAppend, ServicePlaylistMapping[] OtherLinks)> MergeSelectedAsync(
         Playlist playlist, string? service, List<LinkRead> reads, HashSet<Guid> confirmedEntries,
         bool readOnly, List<PlaylistEntry> entries, CancellationToken ct)
     {
@@ -122,7 +122,7 @@ public sealed partial class PlaylistSyncCoordinator
             }
             await db.SaveChangesAsync(ct);
         }, ct);
-        return (protectedEntries, unresolvedAppend);
+        return (protectedEntries, unresolvedAppend, otherLinks);
     }
 
     private async Task SaveMergedItemsAsync(Playlist playlist, List<PlaylistSyncItem> current,

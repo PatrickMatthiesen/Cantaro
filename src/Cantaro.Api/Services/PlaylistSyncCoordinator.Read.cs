@@ -34,7 +34,14 @@ public sealed partial class PlaylistSyncCoordinator
         var previous = selected.ToDictionary(link => link.Id, link => link.LastSyncStatus);
         foreach (var link in selected)
         {
-            if (!readOnly) link.AutomaticAttempt = automatic && (link.NextAttemptAt is null || link.AutomaticAttempt);
+            if (!readOnly)
+            {
+                link.AutomaticAttempt = automatic && (link.NextAttemptAt is null || link.AutomaticAttempt);
+                // A failed read cannot establish which previous matches still apply.
+                // Retain their evidence and recount after the merge.
+                link.MatchingProcessedCount = 0;
+                link.MatchingTotalCount = 0;
+            }
             link.LastSyncStatus = "running";
         }
         await db.SaveChangesAsync(ct);

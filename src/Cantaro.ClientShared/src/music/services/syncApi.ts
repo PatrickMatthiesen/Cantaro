@@ -17,6 +17,7 @@ export interface PlaylistSyncInfo {
   syncMode?: string;
   lastSyncedAt: string | null;
   lastSyncStatus: string | null;
+  hasHeldOccurrences?: boolean;
 }
 
 export interface SyncStatusResponse {

@@ -92,7 +92,9 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
                 || edit.Completed == 0 && edit.LastRevision is not null)
                 return null;
 
-            // A lost response can establish only the next request, with a successor snapshot.
+            // A new revision can appear before its items. When a reply was lost,
+            // only the next full request can prove the new order. Accepting the
+            // old prefix would let the next plan repeat a positional move.
             if (actual.Revision != (edit.LastRevision ?? pending.ProviderRevision))
                 lastPossible = batches.FirstOrDefault(batch => batch.End > edit.Completed)?.End ?? edit.Completed;
         }
@@ -106,7 +108,9 @@ internal sealed record PlaylistEditCheckpoint(PlatformAccountContext Account, Gu
         int[]? confirmed = null;
         for (var i = 0; i <= steps.Length; i++)
         {
-            if ((i == edit.Completed || i == lastPossible && (!edit.SpotifyRangeMoves || confirmed is null))
+            // Extra items can explain the revision change independently.
+            // Matches still requires every old slot in its confirmed order.
+            if ((i == lastPossible || i == edit.Completed && (!edit.SpotifyRangeMoves || actual.Tracks.Count > order.Count))
                 && edit.Matches(link.Service, write.Before, order, actual))
                 confirmed = [.. order];
             if (i == steps.Length) break;

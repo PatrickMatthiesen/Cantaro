@@ -68,8 +68,11 @@ public sealed partial class PlaylistSyncCoordinator
         if (!read.OrderConflict) link.LastError = null;
         link.NextAttemptAt = more ? clock.GetUtcNow().AddSeconds(1) : null;
         link.AttemptCount = 0;
-        link.MatchingProcessedCount = 0;
-        link.MatchingTotalCount = 0;
+        if (!more || link.MatchingProcessedCount == link.MatchingTotalCount)
+        {
+            link.MatchingProcessedCount = 0;
+            link.MatchingTotalCount = 0;
+        }
         if (read.Snapshot.SpotifyCatalogContinuationLinks?.Contains(link.Id) == true)
             ScheduleSpotifyCatalogContinuation(link);
     }

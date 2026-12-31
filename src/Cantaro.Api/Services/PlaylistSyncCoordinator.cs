@@ -145,7 +145,7 @@ public sealed partial class PlaylistSyncCoordinator(
         var beforeMerge = playlist.SyncRevision;
         var entries = await local.GetAsync(ct);
         var mergingService = incomplete && reads.Count == 1 ? reads[0].Link.Service : service;
-        var (protectedEntries, unresolvedAppend) = await MergeSelectedAsync(
+        var (protectedEntries, unresolvedAppend, otherLinks) = await MergeSelectedAsync(
             playlist, mergingService, reads, confirmedEntries, readOnly, entries, ct);
         if (readOnly) return reads;
         if (!incomplete && !unresolvedAppend && service is null && playlist.SyncEnabled && createMissingLinks)
@@ -169,6 +169,18 @@ public sealed partial class PlaylistSyncCoordinator(
             ProtectPendingEntries(read.Link, protectedEntries);
         }
         if (service is null) playlist.NextSyncAt = playlist.SyncEnabled ? clock.GetUtcNow().AddDays(1) : null;
+        // A cooldown can split Sync all into separate runs. Once Spotify is
+        // readable, schedule one joint read to check its disputed recordings.
+        // The retry itself stays scoped to the requested service.
+        if (playlist.SyncEnabled && !playlist.AllowDuplicateTracks && !unresolvedAppend
+            && reads is [{ Link: { Service: "spotify", SyncMode: "bidirectional", PendingWriteJson: null },
+                RecordingIssue: PlaylistSyncIssue.RecordingConflict } spotify]
+            && IsProviderCooldown(spotify.PreviousStatus) && spotify.Link.LastSyncStatus is "partial" or "pending"
+            && otherLinks is [{ Service: "youtube", SyncMode: "bidirectional", PendingWriteJson: null } youtube])
+        {
+            var readyAt = new[] { spotify.Link.NextAttemptAt, youtube.NextAttemptAt }.Max();
+            PlaylistSyncScheduler.ScheduleAfterChange(playlist, clock.GetUtcNow(), readyAt);
+        }
         if (requestedLinks is not null && incomplete && playlist.SyncRevision != beforeMerge)
         {
             // If a deferred source imported an edit, only then wake copies

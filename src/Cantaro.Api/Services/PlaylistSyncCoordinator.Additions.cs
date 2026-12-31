@@ -147,6 +147,11 @@ public sealed partial class PlaylistSyncCoordinator
             else unknown.Add(entry);
         }
 
+        if (limited && (!verifiedOnly || ready.Count > 0))
+        {
+            link.MatchingTotalCount = candidates.Count;
+            link.MatchingProcessedCount = candidates.Count - unknown.Count;
+        }
         if (verifiedOnly)
             return new(ready.Take(limit).ToList(), unresolved + unknown.Count, unknown.Count > 0 || ready.Count > limit);
 
@@ -160,9 +165,10 @@ public sealed partial class PlaylistSyncCoordinator
             var searched = 0;
             try
             {
+                await SaveMatchingProgressAsync(link, progress, ct);
                 foreach (var entry in unknown)
                 {
-                    if (searched++ >= 25 || clock.GetElapsedTime(started) >= TimeSpan.FromMinutes(2))
+                    if (searched >= 25 || clock.GetElapsedTime(started) >= TimeSpan.FromMinutes(2))
                     {
                         more = true;
                         break;
@@ -179,6 +185,8 @@ public sealed partial class PlaylistSyncCoordinator
                         unresolved++;
                     }
                     progress[entry.Id] = PlaylistMatchingProgress.Create(link, refreshed, id);
+                    link.MatchingProcessedCount++;
+                    searched++;
                     if (searched % 10 == 0) await SaveMatchingProgressAsync(link, progress, ct);
                 }
                 await SaveMatchingProgressAsync(link, progress, ct);
@@ -204,7 +212,8 @@ public sealed partial class PlaylistSyncCoordinator
         }
 
         bool CanSelect(PlaylistEntry entry, string id)
-            => !reserved.Contains(id) && (claims is null || !claims.TryGetValue(id, out var claim) || claim.EntryId == entry.Id);
+            => !reserved.Contains(id) && (claims is null || !claims.TryGetValue(id, out var claim) || claim.EntryId == entry.Id
+                || playlist.AllowDuplicateTracks && entry.TrackId is { } trackId && claim.TrackId == trackId);
     }
 
     private int AppendLimit(ServicePlaylistMapping link) => link.Service == "spotify" ? 100

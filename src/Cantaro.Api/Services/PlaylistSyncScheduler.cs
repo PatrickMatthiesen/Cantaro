@@ -11,10 +11,11 @@ public sealed class PlaylistSyncScheduler(IServiceScopeFactory scopes, IConfigur
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(15);
 
     // Link retry times are enforced independently when reading a scheduled playlist.
-    internal static void ScheduleAfterChange(Playlist playlist, DateTimeOffset now)
+    internal static void ScheduleAfterChange(Playlist playlist, DateTimeOffset now, DateTimeOffset? notBefore = null)
     {
         if (!playlist.SyncEnabled) return;
         var due = now.AddSeconds(30);
+        if (notBefore > due) due = notBefore.Value;
         if (playlist.NextSyncAt is null || playlist.NextSyncAt > due)
             playlist.NextSyncAt = due;
     }

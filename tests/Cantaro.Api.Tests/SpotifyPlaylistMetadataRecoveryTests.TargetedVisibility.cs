@@ -37,9 +37,13 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
 
-        handler.AfterPlaylistMutation = _ => handler.PlaylistWrites.Count == loseAt
-            ? throw new HttpRequestException("Lost the Spotify reorder response.")
-            : Task.CompletedTask;
+        var visible = original;
+        handler.AfterPlaylistMutation = _ =>
+        {
+            if (handler.PlaylistWrites.Count == loseAt) throw new HttpRequestException("Lost the Spotify reorder response.");
+            visible = handler.RemoteIds.ToArray();
+            return Task.CompletedTask;
+        };
         await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
 
         Assert.Equal(Enumerable.Repeat(2, loseAt), handler.ReorderLengths);
@@ -54,7 +58,14 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         db.ChangeTracker.Clear();
         clock.SetUtcNow(interrupted.NextAttemptAt!.Value);
         handler.AfterPlaylistMutation = null;
+        handler.VisibleIdsAfterWrite = visible;
         await coordinator.RunScheduledLinkAsync(scope.UserId, scope.Playlist.Id, scope.Link.Id, automaticEnabled: true, default);
+        var stale = await db.ServicePlaylistMappings.AsNoTracking().SingleAsync();
+        Assert.Equal(loseAt, handler.PlaylistWrites.Count);
+        Assert.Equal(interrupted.PendingWriteJson, stale.PendingWriteJson);
+        handler.VisibleIdsAfterWrite = null;
+        db.ChangeTracker.Clear();
+        await coordinator.RunAsync(scope.UserId, scope.Playlist.Id, "spotify", default);
 
         Assert.Equal([HttpMethod.Put, HttpMethod.Put], handler.PlaylistWrites);
         Assert.Equal([2, 2], handler.ReorderLengths);

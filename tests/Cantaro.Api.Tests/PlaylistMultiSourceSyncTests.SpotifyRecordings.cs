@@ -1,6 +1,7 @@
 using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cantaro.Api.Tests;
@@ -62,9 +63,40 @@ public sealed partial class PlaylistMultiSourceSyncTests
             await db.SaveChangesAsync();
         }
 
+        // Spotify's retry runs alone. YouTube already finished this Sync all.
+        var clock = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        var due = clock.GetUtcNow();
+        await using (var db = scenario.Scope.NewContext())
+        {
+            var playlist = await db.Playlists.SingleAsync();
+            playlist.SyncEnabled = true;
+            playlist.ManualSyncRequestedAt = due.AddMinutes(-5);
+            playlist.NextSyncAt = due.AddDays(1);
+            var spotifyLink = await db.ServicePlaylistMappings.SingleAsync(m => m.Service == "spotify");
+            spotifyLink.LastSyncStatus = "quota_limited";
+            spotifyLink.AutomaticAttempt = false;
+            spotifyLink.NextAttemptAt = due;
+            var youtubeLink = await db.ServicePlaylistMappings.SingleAsync(m => m.Service == "youtube");
+            youtubeLink.LastSyncStatus = "success";
+            youtubeLink.NextAttemptAt = null;
+            await db.SaveChangesAsync();
+        }
+        await using (var db = scenario.Scope.NewContext())
+            await scenario.Coordinator(db, clock).RunScheduledLinkAsync(scenario.Scope.UserId, scenario.Scope.Playlist.Id,
+                scenario.Spotify.Link.Id, automaticEnabled: true, default);
+        Assert.Equal(0, scenario.YouTube.Captures);
+        Assert.Equal(OriginalCount + DisagreementPositions.Length, (await scenario.EntriesAsync()).Length);
+        Assert.Equal(due.AddSeconds(30), await scenario.NextSyncAtAsync());
+        clock.Advance(TimeSpan.FromSeconds(30));
+
         for (var pass = 0; pass < 2; pass++)
         {
-            await scenario.RunAsync();
+            if (pass == 0)
+            {
+                await using var run = scenario.Scope.NewContext();
+                await scenario.Coordinator(run, clock).RunScheduledPlaylistAsync(scenario.Scope.UserId, scenario.Scope.Playlist.Id, default);
+            }
+            else await scenario.RunAsync();
             Assert.Equal(expected, (await scenario.EntriesAsync()).Select(e => e.Id));
             AssertNoWrites(scenario.Spotify, spotify);
             AssertNoWrites(scenario.YouTube, youtube);

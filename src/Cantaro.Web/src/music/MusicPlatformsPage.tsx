@@ -15,7 +15,7 @@ import { MusicLibraryPanel } from './MusicLibraryPanel';
 import { MusicPageShell } from './MusicPageShell';
 import { MusicRetryTime } from './MusicRelativeTime';
 import { formatRelativeTime, isPlatformId, latestTimestamp, platformName } from './musicPresentation';
-import { currentPlaylistStatuses, overviewSyncHealth, playlistSyncOverview, type PlaylistOverview, type PlaylistOverviewMapping } from './playlistSyncOverview';
+import { overviewSyncHealth, playlistSyncOverview, type PlaylistOverview, type PlaylistOverviewMapping } from './playlistSyncOverview';
 import {
   consumePlaylistSyncActivityFocus,
   progressFromSyncJob,
@@ -24,7 +24,7 @@ import {
   type PlaylistSyncProgress,
 } from './playlistSyncProgress';
 import { useConnectedMusicPlatforms } from './useConnectedMusicPlatforms';
-import { useAddPlatformMenu, useOverviewPlaylistDetails, useOverviewSyncStatus, usePlaylistSyncJobs } from './useMusicPlatformsOverview';
+import { useAddPlatformMenu, useOverviewPlaylistSync, usePlaylistSyncJobs } from './useMusicPlatformsOverview';
 import { usePlaylistRetryClock } from './usePlaylistRetryClock';
 
 type SyncOverviewView = 'platform' | 'syncGroup';
@@ -584,9 +584,7 @@ function OverviewMetrics({
 function MusicPlatformsOverview({ library }: { library: MusicLibraryResponse }) {
   const [view, setView] = useState<SyncOverviewView>('platform');
   const activitySectionRef = useRef<HTMLElement | null>(null);
-  const syncStatus = useOverviewSyncStatus();
-  const latestStatuses = useMemo(() => currentPlaylistStatuses(library.playlists, syncStatus?.playlists), [library.playlists, syncStatus]);
-  const details = useOverviewPlaylistDetails(latestStatuses);
+  const { syncStatus, latestStatuses, details } = useOverviewPlaylistSync(library.playlists);
   const syncJobs = usePlaylistSyncJobs();
   const {
     addPlatformMenuRef,
