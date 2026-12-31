@@ -129,10 +129,13 @@ public sealed partial class PlaylistSyncCoordinator(
         var local = new PlaylistReadEntries(token => LoadForMergeAsync(playlist, token));
         var (reads, incomplete) = await ReadSelectedAsync(playlist, service, readOnly, confirmedEntries,
             automatic, requestedLinks, local, ct);
+        // A manual batch for just the remaining links does not fulfill an
+        // already scheduled check of the whole playlist.
+        var updateSchedule = service is null && (requestedLinks is null || !incomplete || playlist.NextSyncAt is null);
         if (incomplete && reads.Count == 0)
         {
             // Provider failures retain independent retry deadlines.
-            if (service is null && !readOnly && playlist.SyncEnabled && !(playlist.NextSyncAt > clock.GetUtcNow()))
+            if (updateSchedule && !readOnly && playlist.SyncEnabled && !(playlist.NextSyncAt > clock.GetUtcNow()))
             {
                 playlist.NextSyncAt = clock.GetUtcNow().AddDays(1);
                 await db.SaveChangesAsync(ct);
@@ -168,7 +171,7 @@ public sealed partial class PlaylistSyncCoordinator(
             catch (Exception ex) { RecordFailure(read.Link, ex, stage: "write"); await db.SaveChangesAsync(ct); }
             ProtectPendingEntries(read.Link, protectedEntries);
         }
-        if (service is null) playlist.NextSyncAt = playlist.SyncEnabled ? clock.GetUtcNow().AddDays(1) : null;
+        if (updateSchedule) playlist.NextSyncAt = playlist.SyncEnabled ? clock.GetUtcNow().AddDays(1) : null;
         // A cooldown can split Sync all into separate runs. Once Spotify is
         // readable, schedule one joint read to check its disputed recordings.
         // The retry itself stays scoped to the requested service.

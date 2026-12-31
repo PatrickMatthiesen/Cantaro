@@ -76,6 +76,21 @@ public sealed partial class PlaylistMultiSourceSyncTests
             spotifyLink.LastSyncStatus = "quota_limited";
             spotifyLink.AutomaticAttempt = false;
             spotifyLink.NextAttemptAt = due;
+            // The old writer hit quota before confirming any moves. The
+            // complete Spotify read still shows the original order.
+            var before = spotify.Tracks.Select(slot => slot.ExternalId).ToArray();
+            var target = before.ToArray();
+            var moves = DisagreementPositions.Select(i => new PlaylistSlotEdit(i + 2, i + 1)).ToArray();
+            foreach (var i in DisagreementPositions)
+                (target[i + 1], target[i + 2]) = (target[i + 2], target[i + 1]);
+            spotifyLink.PendingWriteJson = new PlaylistSyncBaseline([], spotify.Revision)
+            {
+                TrackWrite = new(before, target, [])
+                {
+                    Edit = new(scenario.Spotify.Account, spotifyLink.Id, spotifyLink.ServicePlaylistId,
+                        spotify.Tracks.Select(slot => slot.RemoteItemId).ToArray(), [], moves)
+                }
+            }.Serialize();
             var youtubeLink = await db.ServicePlaylistMappings.SingleAsync(m => m.Service == "youtube");
             youtubeLink.LastSyncStatus = "success";
             youtubeLink.NextAttemptAt = null;
@@ -85,9 +100,28 @@ public sealed partial class PlaylistMultiSourceSyncTests
             await scenario.Coordinator(db, clock).RunScheduledLinkAsync(scenario.Scope.UserId, scenario.Scope.Playlist.Id,
                 scenario.Spotify.Link.Id, automaticEnabled: true, default);
         Assert.Equal(0, scenario.YouTube.Captures);
+        Assert.Null((await scenario.MappingAsync(scenario.Spotify)).PendingWriteJson);
         Assert.Equal(OriginalCount + DisagreementPositions.Length, (await scenario.EntriesAsync()).Length);
         Assert.Equal(due.AddSeconds(30), await scenario.NextSyncAtAsync());
-        clock.Advance(TimeSpan.FromSeconds(30));
+        // A remaining Spotify matching batch resumes the same manual request.
+        // It must neither read YouTube early nor postpone the joint check.
+        await using (var db = scenario.Scope.NewContext())
+        {
+            var playlist = await db.Playlists.SingleAsync();
+            playlist.ManualSyncRequestedAt = due;
+            var link = await db.ServicePlaylistMappings.SingleAsync(m => m.Service == "spotify");
+            link.LastSyncStatus = "pending";
+            link.AutomaticAttempt = false;
+            link.NextAttemptAt = due.AddSeconds(1);
+            await db.SaveChangesAsync();
+        }
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await using (var db = scenario.Scope.NewContext())
+            await scenario.Coordinator(db, clock).RunScheduledLinkAsync(scenario.Scope.UserId, scenario.Scope.Playlist.Id,
+                scenario.Spotify.Link.Id, automaticEnabled: true, default);
+        Assert.Equal(0, scenario.YouTube.Captures);
+        Assert.Equal(due.AddSeconds(30), await scenario.NextSyncAtAsync());
+        clock.Advance(TimeSpan.FromSeconds(29));
 
         for (var pass = 0; pass < 2; pass++)
         {
