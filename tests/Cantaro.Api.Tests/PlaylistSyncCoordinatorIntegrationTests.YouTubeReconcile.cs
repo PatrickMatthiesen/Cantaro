@@ -258,7 +258,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal(0, client.OtherWriteCount);
         Assert.Null((await ReadOnlyYouTubeLinkAsync(scenario)).PendingWriteJson);
 
-        if (!repeat) return;
+        if (video != "C") return;
         // A subsequent ordinary addition must not require manual sorting
         // just because two occurrences of C survived the previous sync.
         scenario.Db.PlaylistEntries.Add(new PlaylistEntry

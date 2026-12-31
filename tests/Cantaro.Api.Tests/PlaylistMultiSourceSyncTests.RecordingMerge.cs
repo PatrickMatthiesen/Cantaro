@@ -1,3 +1,4 @@
+using Cantaro.Api.Models;
 using Cantaro.Api.Services;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
@@ -8,9 +9,10 @@ namespace Cantaro.Api.Tests;
 public sealed partial class PlaylistMultiSourceSyncTests
 {
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview(bool recovery)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview(bool recovery, bool allowDuplicates)
     {
         await using var scenario = await Scenario.CreateAsync(youtubeRecovery: recovery, slotWriters: true);
         var (scope, youtube, spotify) = (scenario.Scope, scenario.YouTube, scenario.Spotify);
@@ -21,6 +23,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
         youtube.RemoveFromProvider(otherVideo);
         await using (var db = scope.NewContext())
         {
+            (await db.Playlists.SingleAsync()).AllowDuplicateTracks = allowDuplicates;
             var link = await db.ServicePlaylistMappings.SingleAsync(item => item.Id == youtube.Link.Id);
             var baseline = PlaylistReceiptStore.Header(link)!;
             link.BaselineJson = (baseline with
@@ -32,9 +35,27 @@ public sealed partial class PlaylistMultiSourceSyncTests
             await db.SaveChangesAsync();
         }
 
+        if (!recovery)
+        {
+            // The later copy of an earlier video must not shift the merge position.
+            youtube.AddFromProvider(new()
+            {
+                SourceType = "youtube", ExternalId = ExternalId("youtube", DuplicatePosition - 4),
+                MatchStatus = TrackMatchingStatuses.Pending
+            });
+        }
+
         var youtubeBefore = youtube.Remote;
         var spotifyBefore = spotify.Remote;
         await scenario.RunAsync();
+        AssertNoWrites(youtube, youtubeBefore);
+        var beforeMerge = await scenario.EntriesAsync();
+        if (allowDuplicates)
+        {
+            Assert.Equal(scenario.OriginalEntries[DuplicatePosition - 4].TrackId, beforeMerge[^1].TrackId);
+            Assert.Equal(scenario.OriginalEntries, beforeMerge[..^1]);
+        }
+        else Assert.Equal(scenario.OriginalEntries, beforeMerge);
         if (!recovery)
         {
             // A song imported independently between the two entries has
@@ -74,7 +95,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
         Assert.Empty(Assert.IsType<SlotSource>(youtube).Edits);
         Assert.Empty(Assert.IsType<SlotSource>(spotify).Edits);
         var entries = await scenario.EntriesAsync();
-        Assert.Equal(scenario.OriginalEntries.Where(entry => entry.Id != held.Id)
+        Assert.Equal(beforeMerge.Where(entry => entry.Id != held.Id)
             .Select((entry, position) => entry with { Position = position }), entries);
         Assert.Equal(scenario.ExpectedObservations, await scenario.ObservationsAsync());
         var savedSpotify = await scenario.ReceiptAsync(await scenario.MappingAsync(spotify));

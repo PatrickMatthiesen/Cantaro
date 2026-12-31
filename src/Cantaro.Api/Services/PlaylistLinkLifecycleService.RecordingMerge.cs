@@ -54,12 +54,17 @@ public sealed partial class PlaylistLinkLifecycleService
             var previous = baseline.YouTubeLocalOrder ?? baseline.Items.Select(item => item.ExternalId).OfType<string>().ToArray();
             var earlier = entries.TakeWhile(entry => entry.Id != merge.SurvivorId).Select(entry => entry.Id).ToHashSet();
             var local = entries.ToLookup(entry => PlaylistSyncItem.From(entry).Identity, StringComparer.Ordinal);
-            var before = baseline.Items.Where(item => item.DestinationBinding is { } binding
-                    ? earlier.Contains(binding.EntryId)
-                    : local[item.Identity].Take(2).ToArray() is [var match] && earlier.Contains(match.Id))
-                .Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
-            var order = previous.Where(id => id != video).ToList();
-            order.Insert(order.Count(before.Contains), video);
+            // Several YouTube slots can represent one local entry. Count each
+            // earlier entry once, even when its video also appears later.
+            var before = baseline.Items.Where(item => item.ExternalId is not null && item.ExternalId != video)
+                .Select(item => (Video: item.ExternalId!, Entry: item.DestinationBinding?.EntryId
+                    ?? (local[item.Identity].Take(2).ToArray() is [var match] ? match.Id : (Guid?)null)))
+                .Where(pair => pair.Entry is { } id && earlier.Contains(id))
+                .DistinctBy(pair => pair.Entry).CountBy(pair => pair.Video).ToDictionary();
+            var others = previous.Where(id => id != video);
+            var order = (current.AllowDuplicateTracks ? others : others.Distinct()).ToList();
+            var position = order.CountBy(id => id).Sum(pair => Math.Min(pair.Value, before.GetValueOrDefault(pair.Key)));
+            order.Insert(position, video);
             if (!previous.SequenceEqual(order)) baseline = baseline with { YouTubeLocalOrder = order.ToArray() };
         }
         await PlaylistReceiptStore.StageAsync(store, youtube, baseline, ct);
