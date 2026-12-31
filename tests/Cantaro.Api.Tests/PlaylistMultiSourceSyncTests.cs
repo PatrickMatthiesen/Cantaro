@@ -1690,10 +1690,12 @@ public sealed partial class PlaylistMultiSourceSyncTests : PlaylistUnmatchedRevi
         public sealed record AppendRequest(PlatformAccountContext Account, string PlaylistId, string[] ExternalIds,
             PlaylistRemoteSnapshot Expected);
 
-        public void AddFromProvider(TrackObservation observation)
+        public void AddFromProvider(TrackObservation observation, int? position = null)
         {
             Assert.Equal(PlatformId, observation.SourceType);
-            ChangeTracks([.. Remote.Tracks, NewSlot(observation.ExternalId, Remote.Tracks.Count)]);
+            var tracks = Remote.Tracks.ToList();
+            tracks.Insert(position ?? tracks.Count, NewSlot(observation.ExternalId, tracks.Count));
+            ChangeTracks(tracks.ToArray());
         }
 
         public void ReplaceFromProvider(int position, TrackObservation observation)

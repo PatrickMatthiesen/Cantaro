@@ -86,7 +86,7 @@ public sealed partial class PlaylistSyncCoordinator
         wakeup?.Signal();
     }
 
-    private static string[] GetYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
+    internal static string[] GetYouTubeLocalOrder(IEnumerable<PlaylistSyncItem> current,
         IReadOnlyList<PlaylistSyncItem> acknowledged)
     {
         var videos = acknowledged.Where(item => item.ExternalId is not null).GroupBy(item => item.Identity)

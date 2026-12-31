@@ -12,7 +12,9 @@ public sealed partial class PlaylistMultiSourceSyncTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview(bool recovery, bool allowDuplicates)
+    [InlineData(false, true, true)]
+    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview(
+        bool recovery, bool allowDuplicates, bool repeatBeforeSurvivor = false)
     {
         await using var scenario = await Scenario.CreateAsync(youtubeRecovery: recovery, slotWriters: true);
         var (scope, youtube, spotify) = (scenario.Scope, scenario.YouTube, scenario.Spotify);
@@ -42,7 +44,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
             {
                 SourceType = "youtube", ExternalId = ExternalId("youtube", DuplicatePosition - 4),
                 MatchStatus = TrackMatchingStatuses.Pending
-            });
+            }, repeatBeforeSurvivor ? DuplicatePosition - 3 : null);
         }
 
         var youtubeBefore = youtube.Remote;
@@ -52,8 +54,10 @@ public sealed partial class PlaylistMultiSourceSyncTests
         var beforeMerge = await scenario.EntriesAsync();
         if (allowDuplicates)
         {
-            Assert.Equal(scenario.OriginalEntries[DuplicatePosition - 4].TrackId, beforeMerge[^1].TrackId);
-            Assert.Equal(scenario.OriginalEntries, beforeMerge[..^1]);
+            var index = repeatBeforeSurvivor ? DuplicatePosition - 3 : beforeMerge.Length - 1;
+            Assert.Equal(scenario.OriginalEntries[DuplicatePosition - 4].TrackId, beforeMerge[index].TrackId);
+            Assert.Equal(scenario.OriginalEntries, beforeMerge.Where((_, i) => i != index)
+                .Select((entry, position) => entry with { Position = position }));
         }
         else Assert.Equal(scenario.OriginalEntries, beforeMerge);
         if (!recovery)

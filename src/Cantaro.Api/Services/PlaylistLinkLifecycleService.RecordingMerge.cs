@@ -52,15 +52,12 @@ public sealed partial class PlaylistLinkLifecycleService
             // any other local edits still compare against their prior order.
             var video = slot.ExternalId!;
             var previous = baseline.YouTubeLocalOrder ?? baseline.Items.Select(item => item.ExternalId).OfType<string>().ToArray();
-            var earlier = entries.TakeWhile(entry => entry.Id != merge.SurvivorId).Select(entry => entry.Id).ToHashSet();
-            var local = entries.ToLookup(entry => PlaylistSyncItem.From(entry).Identity, StringComparer.Ordinal);
-            // Several YouTube slots can represent one local entry. Count each
-            // earlier entry once, even when its video also appears later.
-            var before = baseline.Items.Where(item => item.ExternalId is not null && item.ExternalId != video)
-                .Select(item => (Video: item.ExternalId!, Entry: item.DestinationBinding?.EntryId
-                    ?? (local[item.Identity].Take(2).ToArray() is [var match] ? match.Id : (Guid?)null)))
-                .Where(pair => pair.Entry is { } id && earlier.Contains(id))
-                .DistinctBy(pair => pair.Entry).CountBy(pair => pair.Video).ToDictionary();
+            // Project the same occurrences as sync. A video can have several
+            // local entries even when the receipts share a binding or lack one.
+            var earlier = entries.TakeWhile(entry => entry.Id != merge.SurvivorId)
+                .Where(entry => entry.Id != entryId).Select(PlaylistSyncItem.From);
+            var before = PlaylistSyncCoordinator.GetYouTubeLocalOrder(earlier, baseline.Items)
+                .CountBy(id => id).ToDictionary();
             var others = previous.Where(id => id != video);
             var order = (current.AllowDuplicateTracks ? others : others.Distinct()).ToList();
             var position = order.CountBy(id => id).Sum(pair => Math.Min(pair.Value, before.GetValueOrDefault(pair.Key)));
