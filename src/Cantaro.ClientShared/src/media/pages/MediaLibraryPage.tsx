@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { ActionButton } from '../../ui';
 import { LibraryContentSection } from '../components/media-library/LibraryContentSection';
 import { LibraryFiltersPanel } from '../components/media-library/LibraryFiltersPanel';
 import { MediaLibraryRefreshErrorNotice } from '../components/media-library/MediaLibraryHeader';
@@ -70,6 +71,15 @@ export function MediaLibraryPage({
         onUpdateProviderFilter={library.updateProviderFilter}
         onToggleSortDir={library.toggleSortDir}
       />
+      {(library.filters.page ?? 1) > 1 && (
+        <ActionButton
+          type="button"
+          tone="ghost"
+          onClick={() => library.setFilters((prev) => ({ ...prev, page: 1 }))}
+        >
+          Back to start
+        </ActionButton>
+      )}
       <LibraryContentSection
         error={library.error}
         isLoading={library.isLoading}
@@ -77,12 +87,13 @@ export function MediaLibraryPage({
         items={library.items}
         filters={library.filters}
         hasActiveFilters={library.hasActiveFilters}
-        totalPages={library.totalPages}
-        onRetry={() => library.loadLibrary(library.filters)}
+        hasNextPage={library.hasNextPage}
+        isLoadingMore={library.isLoadingMore}
+        loadMoreError={library.loadMoreError}
+        loadNextPage={library.loadNextPage}
+        onRetry={library.loadLibrary}
         onNavigateEntry={onNavigateEntry}
         onNavigateProviders={onNavigateProviders ? () => onNavigateProviders() : undefined}
-        onPreviousPage={library.goToPreviousPage}
-        onNextPage={library.goToNextPage}
         density={density}
       />
     </div>
