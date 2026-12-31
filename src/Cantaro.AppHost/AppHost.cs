@@ -151,6 +151,13 @@ api.WithReference(migrationService)
 
 if (builder.ExecutionContext.IsPublishMode)
 {
+    // Garage preview.8 wraps keys in QuotedParameter, which Aspire 17.0.2 Compose
+    // cannot resolve during prepare. Keep the bucket reference and use its original
+    // parameters with the same quoting in the published connection string.
+    var bucket = avatars.Resource;
+    api.WithEnvironment("ConnectionStrings__avatars",
+        ReferenceExpression.Create($"ServiceUrl={bucket.Parent.S3Endpoint};AccessKeyId=\"{bucket.AccessKeyId}\";SecretAccessKey=\"{bucket.SecretAccessKey}\";Region={bucket.Parent.Region};ForcePathStyle=true;BucketName={bucket.BucketName}"));
+
     api.WithHttpsEndpoint(port: 7689, name: "https")
         .WithExternalHttpEndpoints()
         .PublishAsDockerComposeService((_, service) =>
