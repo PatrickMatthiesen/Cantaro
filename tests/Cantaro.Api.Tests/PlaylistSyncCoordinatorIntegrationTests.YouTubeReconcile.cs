@@ -186,15 +186,17 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, true)]
+    [InlineData(true, false, "phone-video")]
+    [InlineData(false, false, "phone-video")]
+    [InlineData(false, true, "phone-video")]
+    [InlineData(true, false, "C")]
+    [InlineData(false, false, "X")]
+    [InlineData(true, false, "X")]
     public async Task YouTubeFullReconcile_IndependentPhoneAdditionMergesOnRetry(
-        bool interrupted, bool lostReply, bool repeat)
+        bool interrupted, bool lostReply, string video)
     {
         await using var scenario = await CreateYouTubeReconcileScenarioAsync();
-        var video = repeat ? "C" : "phone-video";
+        var repeat = video != "phone-video";
         scenario.Playlist.AllowDuplicateTracks = repeat;
         var phoneTrack = repeat ? scenario.TrackId(video) : scenario.AddTrack(video);
         await scenario.SaveAsync();
@@ -242,8 +244,8 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         var merged = await ConfirmationEntriesAsync(scenario);
         Assert.Equal(entries.Take(2), merged.Take(2));
         // A second copy keeps the original C as the first occurrence.
-        Assert.Equal(entries[2].Id, merged[repeat ? 2 : 3].Id);
-        Assert.Equal(phoneTrack, merged[repeat ? 3 : 2].Track);
+        Assert.Equal(entries[2].Id, merged[video == "C" ? 2 : 3].Id);
+        Assert.Equal(phoneTrack, merged[video == "C" ? 3 : 2].Track);
         var receipt = await PlaylistReceiptStore.ReadAsync(scenario.Db, confirmed, default);
         Assert.NotNull(receipt);
         Assert.Equal(["item-A", "item-C", "inserted-1", "phone-item"], receipt.Items.Select(item => item.RemoteItemId));
@@ -255,6 +257,23 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         Assert.Equal([("X", 2L)], client.Inserts);
         Assert.Equal(0, client.OtherWriteCount);
         Assert.Null((await ReadOnlyYouTubeLinkAsync(scenario)).PendingWriteJson);
+
+        if (!repeat) return;
+        // A subsequent ordinary addition must not require manual sorting
+        // just because two occurrences of C survived the previous sync.
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = userId, PlaylistId = playlistId,
+            TrackId = scenario.AddTrack("Y"), Position = merged.Count
+        });
+        (await scenario.Db.Playlists.SingleAsync()).SyncRevision++;
+        await scenario.SaveAsync();
+        scenario.Db.ChangeTracker.Clear();
+        await coordinator.RunAsync(userId, playlistId, "youtube", default);
+        Assert.Equal([("X", 2L), ("Y", 4L)], client.Inserts);
+        Assert.Null(client.RequestedPosition);
+        Assert.Equal(0, client.OtherWriteCount);
+        Assert.Equal("success", (await ReadOnlyYouTubeLinkAsync(scenario)).LastSyncStatus);
     }
 
     [Theory]
@@ -455,6 +474,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         public List<(string Video, long Position)> Inserts { get; } = [];
         public List<(string ItemId, long Position)> Moves { get; } = [];
         public List<string> Deletes { get; } = [];
+        public long? RequestedPosition { get; private set; }
         public int PreflightCount { get; private set; }
         public int OtherWriteCount => Moves.Count + Deletes.Count;
 
@@ -479,6 +499,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
                 RejectNextInsert = false;
                 throw new PlatformApiException("youtube_rate_limited", "Quota exhausted.", 429, TimeSpan.FromMinutes(1));
             }
+            RequestedPosition = position;
             var insertionIndex = (int)(position ?? _appliedItems.Count);
             Inserts.Add((videoId, insertionIndex));
             var insertedId = $"inserted-{Inserts.Count}";

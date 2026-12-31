@@ -53,7 +53,10 @@ public sealed partial class PlaylistLinkLifecycleService
             var video = slot.ExternalId!;
             var previous = baseline.YouTubeLocalOrder ?? baseline.Items.Select(item => item.ExternalId).OfType<string>().ToArray();
             var earlier = entries.TakeWhile(entry => entry.Id != merge.SurvivorId).Select(entry => entry.Id).ToHashSet();
-            var before = baseline.Items.Where(item => item.DestinationBinding is { } binding && earlier.Contains(binding.EntryId))
+            var local = entries.ToLookup(entry => PlaylistSyncItem.From(entry).Identity, StringComparer.Ordinal);
+            var before = baseline.Items.Where(item => item.DestinationBinding is { } binding
+                    ? earlier.Contains(binding.EntryId)
+                    : local[item.Identity].Take(2).ToArray() is [var match] && earlier.Contains(match.Id))
                 .Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
             var order = previous.Where(id => id != video).ToList();
             order.Insert(order.Count(before.Contains), video);

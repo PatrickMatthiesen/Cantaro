@@ -165,7 +165,11 @@ public sealed partial class PlaylistAppendRecoveryTests
         var clock = BatchClock();
         provider.ResolveAdditions = true;
         provider.NewestFirst = true;
-        await RunFreshSyncAsync(scope, provider, clock);
+        scope.Link.DesiredName = scope.Playlist.Name = "New name";
+        await scope.Db.SaveChangesAsync();
+        var renamed = await RunFreshSyncAsync(scope, provider, clock);
+        Assert.Equal("New name", provider.Remote.Name);
+        Assert.Equal("success", renamed.LastSyncStatus);
         Assert.Empty(provider.OtherCalls);
         Assert.Equal(ids, provider.AttemptedInserts);
         Assert.Equal(provider.Original.Tracks.Select(slot => slot.RemoteItemId),

@@ -494,7 +494,11 @@ public sealed partial class PlaylistAppendRecoveryTests
         public Task<IReadOnlyList<PlaylistRemoteCatalogItem>> ListPlaylistsAsync(PlatformAccountContext a, CancellationToken ct)
             => throw Unexpected(nameof(ListPlaylistsAsync));
         public Task RenameAsync(PlatformAccountContext a, string id, string name, CancellationToken ct)
-            => throw Unexpected(nameof(RenameAsync));
+        {
+            if (name != "New name") throw Unexpected(nameof(RenameAsync));
+            Remote = Remote with { Name = name };
+            return Task.CompletedTask;
+        }
         public Task DeleteAsync(PlatformAccountContext a, string id, CancellationToken ct)
             => throw Unexpected(nameof(DeleteAsync));
         public Task ValidateCreationAsync(PlatformAccountContext a, CancellationToken ct)

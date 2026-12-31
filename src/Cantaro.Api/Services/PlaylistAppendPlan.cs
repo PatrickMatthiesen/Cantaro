@@ -171,6 +171,11 @@ internal static class PlaylistAppendPlan
         for (var index = 0; index < requestedCount; index++)
         {
             var candidates = matches[pending.Items[index].ExternalId!];
+            // A phone can add the same video at the same time. Attribute
+            // only the returned item ID and leave other copies for the merge.
+            // Without a reply the video must still identify a single slot.
+            if (index < confirmed.Length)
+                candidates = candidates.Where(slot => slot.RemoteItemId == confirmed[index]);
             if (!candidates.Any())
             {
                 if (index < confirmed.Length) return null;
@@ -181,8 +186,7 @@ internal static class PlaylistAppendPlan
                 || candidates.Take(2).ToArray() is not [var slot] || !slot.IsAvailable
                 || originalIds.Contains(slot.RemoteItemId)) return null;
             var insertionPosition = write.Before.Length + index;
-            if (index < confirmed.Length ? slot.RemoteItemId != confirmed[index] : slot.Position < insertionPosition)
-                return null;
+            if (index >= confirmed.Length && slot.Position < insertionPosition) return null;
             // Only a returned playlist item ID proves a non-tail insertion.
             // Lost replies and older positional writes retain their original checks.
             if (!independentAddition && slot.Position != insertionPosition

@@ -35,6 +35,19 @@ public sealed partial class PlaylistMultiSourceSyncTests
         var youtubeBefore = youtube.Remote;
         var spotifyBefore = spotify.Remote;
         await scenario.RunAsync();
+        if (!recovery)
+        {
+            // A song imported independently between the two entries has
+            // recording identity but no outbound destination binding.
+            await using var db = scope.NewContext();
+            var link = await db.ServicePlaylistMappings.SingleAsync(item => item.Id == youtube.Link.Id);
+            var saved = (await PlaylistReceiptStore.ReadAsync(db, link, default))!;
+            var baseline = saved with { Items = [.. saved.Items] };
+            var index = baseline.Items.FindIndex(item => item.ExternalId == ExternalId("youtube", DuplicatePosition + 1));
+            baseline.Items[index] = baseline.Items[index] with { DestinationBinding = null };
+            await PlaylistReceiptStore.StageAsync(db, link, baseline, default);
+            await db.SaveChangesAsync();
+        }
         var spotifyReceipts = (await scenario.ReceiptAsync(await scenario.MappingAsync(spotify))).Items;
         var orderBefore = (await scenario.ReceiptAsync(await scenario.MappingAsync(youtube))).YouTubeLocalOrder;
         await using (var db = scope.NewContext())
