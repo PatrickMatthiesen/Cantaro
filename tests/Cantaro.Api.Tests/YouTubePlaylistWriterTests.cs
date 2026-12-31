@@ -414,11 +414,12 @@ public sealed partial class YouTubePlaylistWriterTests
         }
 
         public Task<string> InsertPlaylistItemAsync(
-            PlatformAccountContext account, string playlistId, string videoId, long position,
+            PlatformAccountContext account, string playlistId, string videoId, long? position,
             CancellationToken cancellationToken)
         {
             var id = $"item-{_nextId++}";
-            _items.Insert((int)position, new YouTubeWritablePlaylistItem(id, videoId, position));
+            var insertionIndex = (int)(position ?? _items.Count);
+            _items.Insert(insertionIndex, new YouTubeWritablePlaylistItem(id, videoId, insertionIndex));
             InsertedVideoIds.Add(videoId);
             InsertCount++;
             MaybeFail();

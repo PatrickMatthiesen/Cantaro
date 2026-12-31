@@ -297,7 +297,28 @@ public sealed partial class PlaylistSyncCoordinator
         // acknowledgement. Retain its suppression before that receipt can go away.
         await PlaylistExportAttemptStore.RecordAsync(db, read.Account, link.Service, link.ServicePlaylistId, exportIds, ct);
         var verified = fresh;
-        if (changesTracks || recovery is not null)
+        // Full matching (for example with unavailable slots) can still
+        // produce just a tail addition. It needs no positional permission.
+        if (writer is IYouTubeAppendBatchWriter && read.Source?.Capture is not null
+            && link.PendingWriteJson is null && fresh.Revision == read.Snapshot.Revision
+            && writableIds.Length > before.Length && writableIds.AsSpan().StartsWith(before)
+            && writableIds.Distinct(StringComparer.Ordinal).Count() == writableIds.Length
+            && desiredMembers.Skip(before.Length).All(item => item.TrackId is not null && item.DestinationBinding is not null)
+            && !writableIds.Skip(before.Length).Except(exportIds, StringComparer.Ordinal).Any())
+        {
+            var tail = desiredMembers.Skip(before.Length).Take(IYouTubeAppendBatchWriter.BatchSize).ToList();
+            var more = before.Length + tail.Count < writableIds.Length;
+            if (await AppendAsync(playlist, read, new(tail, match.Unresolved, more), entries, revision, ct)
+                is not { } appended) return;
+            if (more)
+            {
+                QueueFreshMerge(link, read.OrderConflict);
+                return;
+            }
+            verified = appended;
+            VerifyTracks(verified);
+        }
+        else if (changesTracks || recovery is not null)
         {
             var pendingMembers = desiredMembers;
             if (recovery is not null && resumeOffset is null)

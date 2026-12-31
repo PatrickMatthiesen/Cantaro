@@ -495,7 +495,10 @@ public sealed partial class PlaylistSyncCoordinator
         link.AttemptCount++;
         var verifyMutation = stage == "write" && PlaylistSyncBaseline.Parse(link.PendingWriteJson)?.TrackWrite
             is { Append: not null } or { Edit: not null };
-        var issue = verifyMutation ? PlaylistSyncIssue.WriteUncertain : PlaylistSyncIssue.Classify(failure.Code, diagnosticReason);
+        // A manual-sort rejection has a definite remedy even when we still need
+        // a fresh read to verify earlier steps of the write.
+        var uncertain = verifyMutation && failure.Code != "youtube_manual_sort_required";
+        var issue = uncertain ? PlaylistSyncIssue.WriteUncertain : PlaylistSyncIssue.Classify(failure.Code, diagnosticReason);
         // A catalog disagreement or duplicate will survive a short backoff.
         // Leave daily and manual reads enabled. Preserve interrupted write recovery.
         var persistentReadConflict = stage == "read" && link.PendingWriteJson is null
@@ -518,7 +521,7 @@ public sealed partial class PlaylistSyncCoordinator
         if (link.State == "active")
         {
             link.LastSyncIssueCode = issue;
-            link.LastError = verifyMutation ? PlaylistSyncIssue.UnverifiedChangeMessage
+            link.LastError = uncertain ? PlaylistSyncIssue.UnverifiedChangeMessage
                 : PlaylistSyncIssue.FailureMessage(link.LastSyncIssueCode, failure.Code, failure.Message);
         }
         LogFailure(failure.Code, exception is PlatformApiException or HttpRequestException or OperationCanceledException

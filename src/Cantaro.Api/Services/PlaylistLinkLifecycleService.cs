@@ -16,7 +16,7 @@ public sealed record PlaylistLinkStatus(
     string? LastError, string? PendingName, bool CanDeleteRemote, bool ReconnectRequired = false,
     int MatchingProcessedCount = 0, int MatchingTotalCount = 0, string? IssueCode = null,
     IReadOnlyList<PlaylistHeldSong>? HeldSongs = null, int? SourceCount = null, DateTimeOffset? SourceObservedAt = null,
-    PlaylistOrderComparison? OrderComparison = null);
+    PlaylistOrderComparison? OrderComparison = null, bool OrderDecisionPending = false);
 
 public sealed record PlaylistSyncStatus(
     Guid PlaylistId, string Name, bool SyncEnabled, bool AllowDuplicateTracks,
@@ -116,7 +116,8 @@ public sealed partial class PlaylistLinkLifecycleService(
                     && link.ConnectedServiceAccount.ConnectionState == "connected"
                     && link.ConnectedServiceAccount.ExternalAccountId == link.ExternalAccountId,
                 NeedsReconnect(link), link.MatchingProcessedCount, link.MatchingTotalCount, issueCode,
-                source?.HeldSongs, source?.Count, source?.ObservedAt, source?.OrderComparison);
+                source?.HeldSongs, source?.Count, source?.ObservedAt, source?.OrderComparison,
+                link.State == "active" && (status == "order_conflict" || PlaylistReceiptStore.Header(link)?.OrderConflict == true));
         }).ToList();
         return new PlaylistSyncStatus(playlist.Id, playlist.Name, playlist.SyncEnabled,
             playlist.AllowDuplicateTracks, playlist.NextSyncAt, links);

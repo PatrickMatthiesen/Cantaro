@@ -455,16 +455,17 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         public Task<IYouTubePlaylistWriteSession> OpenWriteSessionAsync(PlatformAccountContext account, CancellationToken ct)
             => Task.FromResult<IYouTubePlaylistWriteSession>(this);
 
-        public Task<string> InsertPlaylistItemAsync(string playlistId, string videoId, long position, CancellationToken ct)
+        public Task<string> InsertPlaylistItemAsync(string playlistId, string videoId, long? position, CancellationToken ct)
         {
             if (RejectNextInsert)
             {
                 RejectNextInsert = false;
                 throw new PlatformApiException("youtube_rate_limited", "Quota exhausted.", 429, TimeSpan.FromMinutes(1));
             }
-            Inserts.Add((videoId, position));
+            var insertionIndex = (int)(position ?? _appliedItems.Count);
+            Inserts.Add((videoId, insertionIndex));
             var insertedId = $"inserted-{Inserts.Count}";
-            _appliedItems.Insert((int)position, new(insertedId, videoId, position));
+            _appliedItems.Insert(insertionIndex, new(insertedId, videoId, insertionIndex));
             if (LoseNextInsertReply)
             {
                 LoseNextInsertReply = false;
@@ -503,7 +504,7 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
         public Task ValidatePlaylistCreationAsync(PlatformAccountContext account, CancellationToken ct) => throw new NotSupportedException();
         public Task<string> CreatePrivatePlaylistAsync(PlatformAccountContext account, string name, CancellationToken ct) => throw new NotSupportedException();
         public Task ValidateWritablePlaylistAsync(PlatformAccountContext account, string playlistId, CancellationToken ct) => throw new NotSupportedException();
-        public Task<string> InsertPlaylistItemAsync(PlatformAccountContext account, string playlistId, string videoId, long position,
+        public Task<string> InsertPlaylistItemAsync(PlatformAccountContext account, string playlistId, string videoId, long? position,
             CancellationToken ct) => throw new NotSupportedException();
         public Task MovePlaylistItemAsync(PlatformAccountContext account, string playlistId, YouTubeWritablePlaylistItem item, long position,
             CancellationToken ct) => throw new NotSupportedException();

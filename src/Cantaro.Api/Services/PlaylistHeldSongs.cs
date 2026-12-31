@@ -10,14 +10,15 @@ namespace Cantaro.Api.Services;
 
 public sealed record PlaylistHeldSong(int Position, Guid EntryId, string Reason, string Title, string? Artist,
     string? PlatformUrl, int? LocalPosition, string? OtherTitle, string? OtherArtist, int? OtherPosition,
-    Guid? OtherEntryId = null, string? PreviewToken = null, string? Decision = null);
+    Guid? OtherEntryId = null, string? PreviewToken = null, string? Decision = null, bool CanMerge = false);
 
-internal static class PlaylistHeldSongs
+internal static partial class PlaylistHeldSongs
 {
     internal sealed record SourceStatus(int Count, DateTimeOffset ObservedAt, IReadOnlyList<PlaylistHeldSong>? HeldSongs,
         PlaylistOrderComparison? OrderComparison = null);
 
-    internal sealed record Review(string EvidenceFingerprint, string Token, bool Kept, Guid Generation, long TokenVersion, Guid? Version);
+    internal sealed record Review(string EvidenceFingerprint, string Token, bool Kept, Guid Generation, long TokenVersion,
+        Guid? Version, YouTubeMerge? Merge);
 
     internal static async Task<Dictionary<Guid, SourceStatus>> LoadAsync(ApplicationDbContext db, int userId,
         Guid playlistId, IReadOnlyList<ServicePlaylistMapping> mappings, CancellationToken ct, bool includeOrder = true,
@@ -60,7 +61,7 @@ internal static class PlaylistHeldSongs
             statuses.Add(link.Id, new SourceStatus(snapshot.OccurrenceCount, snapshot.CompletedAt, null, order));
         }
         var classified = scopedRows.Where(row => row.Occurrence.HasValue)
-            .Select(row => (row.Snapshot, Occurrence: row.Occurrence!.Value)).ToArray();
+            .Select(row => (row.Snapshot, row.SyncRevision, Occurrence: row.Occurrence!.Value)).ToArray();
         var heldRows = classified.Where(row => IsHeld(row.Occurrence)
             && row.Occurrence.Position < row.Snapshot.OccurrenceCount).ToList();
         if (heldRows.Count == 0) return statuses;
@@ -90,14 +91,12 @@ internal static class PlaylistHeldSongs
         var catalog = await LoadCatalogAsync(db, heldRows.Select(row => row.Occurrence.ExternalId)
             .Concat(entries.Select(entry => entry.TrackObservation?.ExternalId)), ct);
         var comparisonSlots = classified.ToLookup(row => row.Snapshot.MappingId, row => row.Occurrence);
+        Task<MergeEvidence?>? mergeEvidence = null;
 
         foreach (var group in heldRows.GroupBy(row => row.Snapshot.MappingId))
         {
             var snapshot = group.First().Snapshot;
             var fingerprints = Fingerprints(snapshot, comparisonSlots[group.Key], entriesById, entriesByTrack, catalog, now);
-            var reviews = new Dictionary<Guid, Review>();
-            foreach (var (entryId, fingerprint) in fingerprints)
-                reviews.Add(entryId, ToReview(snapshot, fingerprint, saved.GetValueOrDefault((group.Key, entryId))));
             var songs = new List<PlaylistHeldSong>();
             foreach (var row in group.OrderBy(row => row.Occurrence.Position))
             {
@@ -110,10 +109,23 @@ internal static class PlaylistHeldSongs
                 var url = occurrence.ExternalId is { } externalId
                     && catalog.GetValueOrDefault((snapshot.Service, externalId))?.VisibilityState != CatalogVisibility.Withdrawn
                     ? PlatformUrl(row.Snapshot.Service, externalId) : null;
-                var review = reviews.GetValueOrDefault(entry.Id);
+                Review? review = null;
+                if (fingerprints.TryGetValue(entry.Id, out var fingerprint))
+                {
+                    var decision = saved.GetValueOrDefault((group.Key, entry.Id));
+                    YouTubeMerge? merge = null;
+                    if (snapshot.Service == "youtube" && !IsKept(decision, fingerprint))
+                    {
+                        mergeEvidence ??= LoadMergeEvidenceAsync(db, userId, playlistId, heldRows
+                            .Where(held => held.Snapshot is { Service: "youtube", IsClassified: true })
+                            .Select(held => held.Occurrence).ToArray(), ct);
+                        merge = ReviewYouTubeMerge(await mergeEvidence, snapshot, entry.Id, row.SyncRevision);
+                    }
+                    review = ToReview(snapshot, fingerprint, decision, merge);
+                }
                 songs.Add(new PlaylistHeldSong(occurrence.Position, entry.Id, occurrence.IssueCode!, title ?? "Unknown song",
                     artist, url, entry.Position, otherTitle, otherArtist, otherEntry?.Position, otherEntry?.Id,
-                    review?.Token, review?.Kept == true ? "keep" : null));
+                    review?.Token, review?.Kept == true ? "keep" : null, review?.Merge is not null));
             }
 
             statuses[group.Key] = statuses[group.Key] with { HeldSongs = songs };
@@ -152,7 +164,7 @@ internal static class PlaylistHeldSongs
             select decision).ToArrayAsync(ct);
         if (saved.Length == 0) return [];
 
-        var (captured, fingerprints) = await LoadFingerprintsAsync(db, snapshots, link.UserId, link.PlaylistId,
+        var (captured, fingerprints, _) = await LoadFingerprintsAsync(db, snapshots, link.UserId, link.PlaylistId,
             saved.Select(decision => decision.EntryId).ToArray(), ct);
         var accepted = saved.Where(decision => fingerprints.GetValueOrDefault(decision.EntryId) == decision.EvidenceFingerprint)
             .Select(decision => decision.EntryId).ToHashSet();
@@ -168,7 +180,7 @@ internal static class PlaylistHeldSongs
             snapshot.MappingId == mappingId && db.Playlists.Any(current => current.Id == snapshot.PlaylistId
                 && current.SyncLeaseId == playlist.SyncLeaseId && current.SyncLeaseExpiresAt > now
                 && current.SyncRevision == playlist.SyncRevision));
-        var (snapshot, fingerprints) = await LoadFingerprintsAsync(db, snapshots, playlist.UserId, playlist.Id, [entryId], ct);
+        var (snapshot, fingerprints, slots) = await LoadFingerprintsAsync(db, snapshots, playlist.UserId, playlist.Id, [entryId], ct);
         if (snapshot is null || !fingerprints.TryGetValue(entryId, out var fingerprint)) return null;
 
         var saved = db.PlaylistRecordingDecisions.AsNoTracking().Where(decision => decision.EntryId == entryId);
@@ -177,17 +189,28 @@ internal static class PlaylistHeldSongs
             join decision in saved on current.MappingId equals decision.MappingId into matching
             from decision in matching.DefaultIfEmpty()
             select new { Decision = decision }).SingleOrDefaultAsync(ct);
-        return checkedScope is null ? null : ToReview(snapshot, fingerprint, checkedScope.Decision);
+        if (checkedScope is null) return null;
+        var merge = snapshot.Service == "youtube" && !IsKept(checkedScope.Decision, fingerprint)
+            ? ReviewYouTubeMerge(await LoadMergeEvidenceAsync(db, playlist.UserId, playlist.Id, slots, ct),
+                snapshot, entryId, playlist.SyncRevision) : null;
+        return ToReview(snapshot, fingerprint, checkedScope.Decision, merge);
     }
 
-    private static Review ToReview(PlaylistSourceSnapshot snapshot, string fingerprint, PlaylistRecordingDecision? saved)
+    private static bool IsKept(PlaylistRecordingDecision? saved, string fingerprint)
+        => saved is { Keep: true } && saved.EvidenceFingerprint == fingerprint;
+
+    private static Review ToReview(PlaylistSourceSnapshot snapshot, string fingerprint, PlaylistRecordingDecision? saved,
+        YouTubeMerge? merge)
     {
         var current = saved?.EvidenceFingerprint == fingerprint ? saved : null;
-        var token = Hash(new { snapshot.Generation, snapshot.TokenVersion, Fingerprint = fingerprint, Version = current?.Version });
-        return new(fingerprint, token, current?.Keep == true, snapshot.Generation, snapshot.TokenVersion, saved?.Version);
+        var token = merge is null
+            ? Hash(new { snapshot.Generation, snapshot.TokenVersion, Fingerprint = fingerprint, Version = current?.Version })
+            : Hash(new { snapshot.Generation, snapshot.TokenVersion, Fingerprint = fingerprint, Version = current?.Version,
+                Merge = merge.Fingerprint });
+        return new(fingerprint, token, current?.Keep == true, snapshot.Generation, snapshot.TokenVersion, saved?.Version, merge);
     }
 
-    private static async Task<(PlaylistSourceSnapshot? Snapshot, Dictionary<Guid, string> Fingerprints)> LoadFingerprintsAsync(
+    private static async Task<(PlaylistSourceSnapshot? Snapshot, Dictionary<Guid, string> Fingerprints, ClassifiedOccurrence[] Slots)> LoadFingerprintsAsync(
         ApplicationDbContext db, IQueryable<PlaylistSourceSnapshot> snapshots, int userId, Guid playlistId,
         Guid[] entryIds, CancellationToken ct)
     {
@@ -200,14 +223,14 @@ internal static class PlaylistHeldSongs
             select new { Snapshot = snapshot, Slot = new ClassifiedOccurrence(slot.Position,
                 slot.ExternalId, slot.RemoteItemId, slot.IsAvailable, slot.EntryId, slot.IssueCode, slot.CandidateTrackId) })
             .ToArrayAsync(ct);
-        if (rows.Length == 0) return (null, []);
+        if (rows.Length == 0) return (null, [], []);
 
         var snapshotRow = rows[0].Snapshot;
         var slots = rows.Select(row => row.Slot).ToArray();
         var entries = await LoadEntriesAsync(owned, slots.Where(IsHeld).ToArray(), ct);
         var catalog = await LoadCatalogAsync(db, slots.Select(slot => slot.ExternalId), ct);
         return (snapshotRow, Fingerprints(snapshotRow, slots, entries.ToDictionary(entry => entry.Id), ByTrack(entries),
-            catalog, DateTimeOffset.UtcNow));
+            catalog, DateTimeOffset.UtcNow), slots);
     }
 
     // Keep approval only while the same classified receipt and comparison survive.

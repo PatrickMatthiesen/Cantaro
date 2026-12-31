@@ -748,7 +748,7 @@ public sealed partial class PlaylistSyncCoordinatorPostgresTests
         public Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
             PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<YouTubeWritablePlaylistItem>>([]);
-        public Task<string> InsertPlaylistItemAsync(PlatformAccountContext account, string playlistId, string videoId, long position, CancellationToken ct)
+        public Task<string> InsertPlaylistItemAsync(PlatformAccountContext account, string playlistId, string videoId, long? position, CancellationToken ct)
             => throw new NotSupportedException();
         public Task MovePlaylistItemAsync(PlatformAccountContext account, string playlistId, YouTubeWritablePlaylistItem item, long position, CancellationToken ct)
             => throw new NotSupportedException();

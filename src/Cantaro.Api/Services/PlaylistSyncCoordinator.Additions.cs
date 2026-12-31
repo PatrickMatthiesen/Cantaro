@@ -191,7 +191,7 @@ public sealed partial class PlaylistSyncCoordinator
         : Writer(link.Service) is IYouTubeAppendBatchWriter ? IYouTubeAppendBatchWriter.BatchSize : 1;
 
     private async Task<PlaylistRemoteSnapshot?> AppendAsync(Playlist playlist, LinkRead read, AdditionPlan plan,
-        long revision, CancellationToken ct)
+        List<PlaylistEntry> entries, long revision, CancellationToken ct)
     {
         var link = read.Link;
         var additions = plan.Additions;
@@ -202,6 +202,16 @@ public sealed partial class PlaylistSyncCoordinator
         var earlierIntent = link.PendingWriteJson;
         var pending = PlaylistAppendPlan.Prepare(link, read.Account, read.Snapshot, revision, additions, batch is not null,
             read.AppliedEdits, plan.InsertAt);
+        if (batch is not null)
+        {
+            // YouTube chooses where to put new videos. Remember the local
+            // order at send time so automatic sorting cannot move Spotify songs.
+            pending = pending with
+            {
+                YouTubeLocalOrder = CaptureYouTubeLocalOrder(entries.Select(PlaylistSyncItem.From),
+                    [.. before.Items, .. additions], read.YouTubeLocalOrder, read.Deferred)
+            };
+        }
         var ids = additions.Select(item => item.ExternalId!).ToArray();
 
         var prepared = false;
@@ -283,7 +293,8 @@ public sealed partial class PlaylistSyncCoordinator
                 await RecordAsync(1, await writer.AppendAsync(read.Account, link.ServicePlaylistId, ids, read.Snapshot,
                     ct, BeforeSendAsync), ct);
         }
-        catch (PlatformApiException ex) when (prepared && ex.StatusCode is 400 or 401 or 403 or 404 or 429)
+        catch (PlatformApiException ex) when (prepared &&
+            (ex.StatusCode is 400 or 401 or 403 or 404 or 429 || link.Service == "youtube" && ex.StatusCode == 422))
         {
             // A retry first verifies the confirmed prefix and any in-flight
             // insert. A rejection alone does not prove that nothing changed.

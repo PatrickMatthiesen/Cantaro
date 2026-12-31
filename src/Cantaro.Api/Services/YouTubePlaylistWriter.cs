@@ -8,7 +8,7 @@ internal sealed record YouTubeWritablePlaylistItem(
 internal interface IYouTubePlaylistWriteSession : IAsyncDisposable
 {
     Task<string> InsertPlaylistItemAsync(
-        string playlistId, string videoId, long position, CancellationToken cancellationToken);
+        string playlistId, string videoId, long? position, CancellationToken cancellationToken);
     Task MovePlaylistItemAsync(
         string playlistId, YouTubeWritablePlaylistItem item, long position, CancellationToken cancellationToken);
     Task DeletePlaylistItemAsync(string itemId, CancellationToken cancellationToken);
@@ -22,7 +22,7 @@ internal interface IYouTubePlaylistClient
     Task<IReadOnlyList<YouTubeWritablePlaylistItem>> GetPlaylistWritePreflightAsync(
         PlatformAccountContext account, string playlistId, PlaylistRemoteSnapshot expected, CancellationToken cancellationToken);
     Task<string> InsertPlaylistItemAsync(
-        PlatformAccountContext account, string playlistId, string videoId, long position, CancellationToken cancellationToken);
+        PlatformAccountContext account, string playlistId, string videoId, long? position, CancellationToken cancellationToken);
     Task MovePlaylistItemAsync(
         PlatformAccountContext account, string playlistId, YouTubeWritablePlaylistItem item,
         long position, CancellationToken cancellationToken);
@@ -34,7 +34,7 @@ internal interface IYouTubePlaylistClient
     private sealed class DelegatingWriteSession(IYouTubePlaylistClient client, PlatformAccountContext account)
         : IYouTubePlaylistWriteSession
     {
-        public Task<string> InsertPlaylistItemAsync(string playlistId, string videoId, long position, CancellationToken cancellationToken)
+        public Task<string> InsertPlaylistItemAsync(string playlistId, string videoId, long? position, CancellationToken cancellationToken)
             => client.InsertPlaylistItemAsync(account, playlistId, videoId, position, cancellationToken);
         public Task MovePlaylistItemAsync(string playlistId, YouTubeWritablePlaylistItem item, long position, CancellationToken cancellationToken)
             => client.MovePlaylistItemAsync(account, playlistId, item, position, cancellationToken);
@@ -207,7 +207,6 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
         if (videoIds.Count != videos.Length)
             throw new ArgumentException("YouTube append videos must be distinct.", nameof(additions));
         var itemIds = ValidateExpectedSlots(account, playlistId, expected, videoIds);
-        var appendPosition = expected.Tracks.Count;
 
         var mutationStarted = false;
         try
@@ -226,7 +225,8 @@ public sealed class YouTubePlaylistWriter : IYouTubeAppendBatchWriter, IPlaylist
                 mutationStarted = true;
                 try
                 {
-                    lastInsertedId = await session.InsertPlaylistItemAsync(playlistId, videos[index], appendPosition + index, ct);
+                    // Supplying a position requires the playlist to use manual sorting.
+                    lastInsertedId = await session.InsertPlaylistItemAsync(playlistId, videos[index], position: null, ct);
                 }
                 catch (InvalidOperationException ex)
                 {

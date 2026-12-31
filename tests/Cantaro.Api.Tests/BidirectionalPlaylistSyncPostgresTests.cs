@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
@@ -396,8 +395,8 @@ public sealed partial class BidirectionalPlaylistSyncPostgresTests(ITestOutputHe
                         var snippet = body.RootElement.GetProperty("snippet");
                         Assert.Equal(YouTubePlaylistId, snippet.GetProperty("playlistId").GetString());
                         var inserted = NewItem(snippet.GetProperty("resourceId").GetProperty("videoId").GetString()!);
-                        var position = int.Parse(snippet.GetProperty("position").ToString(), CultureInfo.InvariantCulture);
-                        _items.Insert(position, inserted);
+                        var insertionIndex = snippet.TryGetProperty("position", out var position) ? position.GetInt32() : _items.Count;
+                        _items.Insert(insertionIndex, inserted);
                         InsertedVideoIds.Add(inserted.VideoId);
                         _revision++;
                         return Json(new { id = inserted.Id });

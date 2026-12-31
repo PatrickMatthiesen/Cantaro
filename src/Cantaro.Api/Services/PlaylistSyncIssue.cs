@@ -108,6 +108,9 @@ internal static class PlaylistSyncIssue
             (PlaylistChanged, _) => (PlaylistChanged, "The playlist changed during sync."),
             (null or WriteUncertain, RestoreRecoverySettingsMessage or ReviewRecoveryDuplicatesMessage
                 or ReviewRecoveryMatchesMessage) => (WriteUncertain, link.LastError),
+            (WriteUncertain, UnverifiedChangeMessage) when link.Service == "youtube"
+                && PlaylistSyncBaseline.Parse(link.PendingWriteJson)?.TrackWrite?.Append is { Rejected: true }
+                => (SyncFailed, "YouTube declined a song addition. Choose Retry sync to check the playlist before trying again."),
             (WriteUncertain, _) or (null, LegacyInterruptedWriteMessage or InterruptedWriteMessage or UnverifiedChangeMessage)
                 => (WriteUncertain, link.PendingWriteJson is not null && link.LastError == InterruptedWriteMessage
                     ? InterruptedWriteMessage : UnverifiedChangeMessage),

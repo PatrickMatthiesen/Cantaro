@@ -101,6 +101,20 @@ internal static class PlaylistAppendPlan
             (item, slot) => item with { RemoteItemId = slot.RemoteItemId });
         var accepted = before.Items.ToList();
         accepted.InsertRange(append.InsertAt ?? accepted.Count, added);
+        if (link.Service == "youtube" && pending.YouTubeLocalOrder is { } localOrder
+            && observed.Where((slot, index) => slot.Position != write.Before.Length + index).Any())
+        {
+            // A confirmed video can land anywhere in an automatically sorted
+            // playlist. Acknowledge only our insertions, leaving independent
+            // additions for the ordinary merge on the next read.
+            var positions = after.Tracks.ToDictionary(slot => slot.RemoteItemId!, slot => slot.Position);
+            if (accepted.All(item => item.RemoteItemId is { } id && positions.ContainsKey(id)))
+            {
+                accepted = accepted.OrderBy(item => positions[item.RemoteItemId!]).ToList();
+                var videos = accepted.Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
+                before = before with { YouTubeLocalOrder = localOrder.Where(videos.Contains).ToArray() };
+            }
+        }
         return before with { Items = accepted, ProviderRevision = after.Revision };
     }
 
@@ -159,7 +173,10 @@ internal static class PlaylistAppendPlan
             var insertionPosition = write.Before.Length + index;
             if (index < confirmed.Length ? slot.RemoteItemId != confirmed[index] : slot.Position < insertionPosition)
                 return null;
-            if (!independentAddition && slot.Position != insertionPosition) return null;
+            // Only a returned playlist item ID proves a non-tail insertion.
+            // Lost replies and older positional writes retain their original checks.
+            if (!independentAddition && slot.Position != insertionPosition
+                && (index >= confirmed.Length || pending.YouTubeLocalOrder is null)) return null;
             observed.Add(slot);
         }
 

@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Text;
@@ -63,6 +62,37 @@ public sealed class YouTubeProviderWriteTests
         Assert.Equal(1, scope.Wire.Refreshes);
         Assert.All(scope.Wire.ApiTokens, token => Assert.Equal("access-1", token));
         Assert.Equal(scope.Wire.CreatedClients, scope.Wire.DisposedClients);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AppendOmitsPositionForAutomaticallySortedPlaylists(bool batch)
+    {
+        await using var scope = await Scope.CreateAsync();
+        scope.Wire.AutomaticallySorted = true;
+        var expected = new PlaylistRemoteSnapshot("owned", "Songs",
+            [new PlaylistRemoteTrack("a", null, null, "a", 0, RemoteItemId: "item-a")], "revision");
+        IYouTubeAppendBatchWriter writer = scope.Writer;
+
+        if (batch)
+        {
+            var receipts = new List<string>();
+            await writer.AppendBatchAsync(scope.Account, "owned", ["b", "c"], expected, _ => Task.CompletedTask,
+                (_, itemId, _) =>
+                {
+                    receipts.Add(itemId);
+                    return Task.CompletedTask;
+                }, default);
+
+            Assert.Equal(["inserted-1", "inserted-2"], receipts);
+            Assert.Equal(2, scope.Wire.Writes);
+        }
+        else
+        {
+            Assert.Equal("inserted-1", await writer.AppendAsync(scope.Account, "owned", ["b"], expected, default));
+            Assert.Equal(1, scope.Wire.Writes);
+        }
     }
 
     [Fact]
@@ -417,6 +447,7 @@ public sealed class YouTubeProviderWriteTests
         public Action? OnItemRead { get; set; }
         public (int Status, string Reason)? ReadFailure { get; set; }
         public (int Status, string Reason)? InsertFailure { get; set; }
+        public bool AutomaticallySorted { get; set; }
         public int Refreshes { get; private set; }
         public int PlaylistReads { get; private set; }
         public int ItemReads { get; private set; }
@@ -501,9 +532,11 @@ public sealed class YouTubeProviderWriteTests
                     using var body = await JsonDocument.ParseAsync(gzip ?? content, cancellationToken: cancellationToken);
                     var snippet = body.RootElement.GetProperty("snippet");
                     var videoId = snippet.GetProperty("resourceId").GetProperty("videoId").GetString()!;
+                    var hasPosition = snippet.TryGetProperty("position", out var position);
+                    if (wire.AutomaticallySorted && hasPosition)
+                        return Error((400, "manualSortRequired"));
                     if (wire.InsertFailure is not { Status: 404 })
-                        wire.Items.Insert(int.Parse(snippet.GetProperty("position").ToString(), CultureInfo.InvariantCulture),
-                            (itemId, videoId, true));
+                        wire.Items.Insert(hasPosition ? position.GetInt32() : wire.Items.Count, (itemId, videoId, true));
                     return wire.InsertFailure is { } failure ? Error(failure) : Json(new { id = itemId });
                 }
                 throw new InvalidOperationException($"Unexpected request {request.Method} {request.RequestUri}.");

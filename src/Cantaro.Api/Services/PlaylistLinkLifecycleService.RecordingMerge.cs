@@ -1,0 +1,84 @@
+using Cantaro.Api.Data;
+using Cantaro.Api.Models;
+using Microsoft.EntityFrameworkCore;
+
+namespace Cantaro.Api.Services;
+
+public sealed partial class PlaylistLinkLifecycleService
+{
+    private static async Task FenceRecordingMergeAsync(ApplicationDbContext store, Playlist playlist, CancellationToken ct)
+    {
+        if (!store.Database.IsRelational()) return;
+        var now = DateTimeOffset.UtcNow;
+        // Local edits and reconciliation use the playlist revision. Source publication uses the mapping fence.
+        var locked = await store.Playlists.Where(row => row.Id == playlist.Id && row.UserId == playlist.UserId
+            && row.SyncRevision == playlist.SyncRevision && row.SyncLeaseId == playlist.SyncLeaseId
+            && row.SyncLeaseExpiresAt > now).ExecuteUpdateAsync(set => set.SetProperty(row => row.SyncRevision, row => row.SyncRevision), ct);
+        if (locked != 1) throw RecordingPreviewChanged();
+        if (store.Database.IsNpgsql())
+        {
+            var mappingIds = await store.ServicePlaylistMappings.Where(link => link.PlaylistId == playlist.Id
+                && link.UserId == playlist.UserId && link.State != "unlinked").Select(link => link.Id).ToArrayAsync(ct);
+            await PlaylistPostgresReceipts.FenceAsync(store, mappingIds, ct);
+        }
+    }
+
+    private static async Task MergeYouTubeRecordingAsync(ApplicationDbContext store, Playlist playlist,
+        Guid mappingId, Guid entryId, long tokenVersion, PlaylistHeldSongs.YouTubeMerge merge, CancellationToken ct)
+    {
+        var current = await store.Playlists.AsTracking().SingleAsync(item => item.Id == playlist.Id && item.UserId == playlist.UserId, ct);
+        var links = await store.ServicePlaylistMappings.IgnoreAutoIncludes().AsTracking().Where(link =>
+            link.PlaylistId == playlist.Id && link.UserId == playlist.UserId && link.State != "unlinked").ToArrayAsync(ct);
+        var youtube = links.Single(link => link.Id == mappingId);
+        var account = new PlaylistReadAccount(new(playlist.UserId, youtube.ConnectedServiceAccountId, youtube.ExternalAccountId),
+            youtube.Service, youtube.ExternalAccountId, tokenVersion);
+        await account.ValidateAsync(store, ct, lockUntilCommit: true);
+
+        var slot = await store.PlaylistSourceOccurrences.AsTracking().SingleAsync(item => item.MappingId == mappingId
+            && item.Position == merge.Position && item.EntryId == entryId && item.IssueCode == PlaylistSyncIssue.DuplicateMatch, ct);
+        // Repoint the observed occurrence and its last accepted membership. The Spotify row and its receipt already
+        // belong to the surviving entry, so the two platforms retain their own item IDs and ordering.
+        slot.EntryId = merge.SurvivorId;
+        slot.IssueCode = null;
+        slot.CandidateTrackId = null;
+        await PlaylistReceiptStore.StageAsync(store, youtube, merge.Baseline, ct);
+
+        if (!merge.HasOtherHolds && youtube.LastSyncIssueCode == PlaylistSyncIssue.DuplicateMatch)
+        {
+            youtube.LastSyncIssueCode = null;
+            if (youtube.LastSyncStatus != "order_conflict")
+            {
+                youtube.LastError = null;
+                youtube.LastSyncStatus = merge.Baseline.OrderConflict ? "order_conflict"
+                    : youtube.UnresolvedCount > 0 || merge.Baseline is { PreserveRepeatedItems: true } or { DeferredRemovals.Count: > 0 }
+                        ? "partial" : "success";
+            }
+        }
+
+        foreach (var link in links.Where(link => link.MatchingProgressJson is not null))
+        {
+            var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
+            if (progress.Remove(entryId)) link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(progress);
+        }
+        var decisions = await store.PlaylistRecordingDecisions.AsTracking().Where(item => item.EntryId == entryId).ToArrayAsync(ct);
+        store.PlaylistRecordingDecisions.RemoveRange(decisions);
+
+        var entries = await store.PlaylistEntries.IgnoreAutoIncludes().AsTracking()
+            .Where(item => item.PlaylistId == current.Id && item.OwnerUserId == current.UserId)
+            .OrderBy(item => item.Position).ToArrayAsync(ct);
+        store.PlaylistEntries.Remove(entries.Single(item => item.Id == entryId));
+        var moves = entries.Where(item => item.Id != entryId).Select((entry, position) => (entry, position))
+            .Where(move => move.entry.Position != move.position).ToArray();
+        if (moves.Length > 0 && store.Database.IsRelational())
+        {
+            // Vacate occupied positions before applying the compacted order under the unique index.
+            var temporary = Math.Max(entries[^1].Position, entries.Length - 2);
+            foreach (var (entry, _) in moves) entry.Position = checked(++temporary);
+            await store.SaveChangesAsync(ct);
+        }
+        foreach (var (entry, position) in moves) entry.Position = position;
+        current.SyncRevision++;
+        current.UpdatedAt = DateTimeOffset.UtcNow;
+        await store.SaveChangesAsync(ct);
+    }
+}

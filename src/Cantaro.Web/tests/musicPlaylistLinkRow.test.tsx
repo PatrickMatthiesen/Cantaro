@@ -458,6 +458,21 @@ test('recording actions require a token and saved choices stay distinct from pen
   expect(button(renderComparison('youtube', [{ ...saved, previewToken: null }]), 'Undo')).toBeUndefined();
 });
 
+test('only an eligible YouTube recording with a token offers to merge in Cantaro', () => {
+  const song = { ...heldSong, canMerge: true, previewToken: 'reviewed-token' };
+  const eligible = renderComparison('youtube', [song]);
+  expect(button(eligible, 'Merge in Cantaro')).toBeDefined();
+  expect(button(eligible, 'Keep separate')).toBeDefined();
+  expect(eligible).toContain('Merge these two entries into one in Cantaro. No songs will be removed from linked playlists.');
+  expect(eligible).not.toContain('reviewed-token');
+  expect(button(renderComparison('youtube', [{ ...song, previewToken: null }]), 'Merge in Cantaro')).toBeUndefined();
+  expect(button(renderComparison('spotify', [{ ...song, reason: 'recording_conflict' }]), 'Merge in Cantaro')).toBeUndefined();
+  const ineligible = renderComparison('youtube', [{ ...song, canMerge: false }]);
+  expect(button(ineligible, 'Keep separate')).toBeDefined();
+  expect(button(ineligible, 'Merge in Cantaro')).toBeUndefined();
+  expect(ineligible).toContain('You can leave it under review.');
+});
+
 test('all saved recording choices keep checked totals and give way to independent sync issues', () => {
   const saved = { ...heldSong, decision: 'keep' as const, previewToken: 'undo-token' };
   const link = { lastSyncStatus: 'partial', issueCode: null, unresolvedCount: 0,
@@ -649,13 +664,29 @@ test('a queued order refresh keeps the decision visible and prevents a second su
   expect(button(queued, 'Use YouTube order')).toContain('disabled=""');
   const queuedWithoutToken = renderRow({ lastSyncStatus: 'order_conflict', nextAttemptAt });
   expect(button(queuedWithoutToken, 'Queued')).toContain('disabled=""');
-  expect(button(queuedWithoutToken, 'Use Cantaro order')).toBeUndefined();
-  expect(button(queuedWithoutToken, 'Use YouTube order')).toBeUndefined();
+  expect(button(queuedWithoutToken, 'Use Cantaro order')).toContain('disabled=""');
+  expect(button(queuedWithoutToken, 'Use YouTube order')).toContain('disabled=""');
   expect(queuedWithoutToken).not.toContain('Choose Sync now');
   const disconnected = renderRow({ ...order, reconnectRequired: true });
   expect(button(disconnected, 'Reconnect')).toBeDefined();
-  expect(button(disconnected, 'Use Cantaro order')).toBeUndefined();
-  expect(button(disconnected, 'Use YouTube order')).toBeUndefined();
+  expect(button(disconnected, 'Use Cantaro order')).toContain('disabled=""');
+  expect(button(disconnected, 'Use YouTube order')).toContain('disabled=""');
+});
+
+test('an unresolved order remains visible but cannot be chosen until sync restores the conflict status', () => {
+  for (const [lastSyncStatus, guidance] of [
+    ['error', 'Choose Retry sync to refresh the order comparison.'],
+    ['running', 'Wait for sync to finish before choosing an order.'],
+  ]) {
+    for (const orderComparison of [undefined, emptyOrderComparison]) {
+      const html = renderRow({ lastSyncStatus, orderDecisionPending: true, orderComparison });
+      expect(button(html, 'Use Cantaro order')).toContain('disabled=""');
+      expect(button(html, 'Use YouTube order')).toContain('disabled=""');
+      expect(html).toContain(guidance);
+    }
+    expect(button(renderRow({ lastSyncStatus }), 'Use Cantaro order')).toBeUndefined();
+  }
+  expect(button(renderRow({ lastSyncStatus: 'success', orderDecisionPending: false }), 'Use YouTube order')).toBeUndefined();
 });
 
 test('order choices remain available with protected recordings and repeated songs', () => {
@@ -696,15 +727,15 @@ test('order conflicts disclose the two positions and their songs before either o
   expect(button(html, 'Use Spotify order')).toContain('disabled=""');
 });
 
-test('an order conflict without a token offers one sync action instead of either order choice', () => {
+test('an order conflict without a token keeps both choices disabled until another sync', () => {
   for (const orderComparison of [undefined, null, { previewToken: '', differences: [] }, { previewToken: ' ', differences: [] }]) {
     const html = renderRow({ lastSyncStatus: 'order_conflict', orderComparison });
     expect(html).not.toContain('Compare song order');
     expect(html).toContain('Choose Sync now to refresh the order comparison.');
     expect(html.match(/Sync now<\/button>/g)).toHaveLength(1);
     expect(button(html, 'Sync now')).not.toContain('disabled=""');
-    expect(button(html, 'Use Cantaro order')).toBeUndefined();
-    expect(button(html, 'Use YouTube order')).toBeUndefined();
+    expect(button(html, 'Use Cantaro order')).toContain('disabled=""');
+    expect(button(html, 'Use YouTube order')).toContain('disabled=""');
   }
 });
 
@@ -712,13 +743,14 @@ test('a complete comparison with no comparable differences enables both order ch
   const html = renderRow({ lastSyncStatus: 'order_conflict', orderComparison: emptyOrderComparison });
   expect(html).not.toContain('Compare song order');
   expect(html).not.toContain('refresh the order comparison');
+  expect(html).toContain('The chosen order may sync to linked platforms that accept changes.');
   for (const label of ['Use Cantaro order', 'Use YouTube order']) {
     expect(button(html, label)).toBeDefined();
     expect(button(html, label)).not.toContain('disabled=""');
   }
 });
 
-test('Spotify order choices are hidden while some items cannot be verified', () => {
+test('Spotify order choices are disabled while some items cannot be verified', () => {
   for (const [issueCode, guidance] of [
     ['unavailable_items', 'This Spotify playlist contains local files or unavailable items. New songs can still be added to Spotify.'],
     ['verification_pending', 'Cantaro is waiting for Spotify to verify some songs.'],
@@ -728,8 +760,8 @@ test('Spotify order choices are hidden while some items cannot be verified', () 
     expect(html).toContain('Order choices on hold');
     expect(html).toMatch(/<p role="status"[^>]*>[^<]+/);
     expect(html).toContain(guidance);
-    expect(button(html, 'Use Cantaro order')).toBeUndefined();
-    expect(button(html, 'Use Spotify order')).toBeUndefined();
+    expect(button(html, 'Use Cantaro order')).toContain('disabled=""');
+    expect(button(html, 'Use Spotify order')).toContain('disabled=""');
     expect(button(html, 'Sync now')).toBeDefined();
     expect(button(html, 'Compare 1 match')).toBeDefined();
     expect(html).not.toContain('role="alert"');

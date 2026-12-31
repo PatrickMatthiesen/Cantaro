@@ -1,0 +1,77 @@
+using Cantaro.Api.Services;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace Cantaro.Api.Tests;
+
+public sealed partial class PlaylistMultiSourceSyncTests
+{
+    [Fact]
+    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview()
+    {
+        await using var scenario = await Scenario.CreateAsync(youtubeRecovery: true, slotWriters: true);
+        var (scope, youtube, spotify) = (scenario.Scope, scenario.YouTube, scenario.Spotify);
+        var held = scenario.OriginalEntries[DuplicatePosition];
+        var survivor = scenario.OriginalEntries[DuplicateCandidatePosition];
+        var otherVideo = ExternalId("youtube", DuplicateCandidatePosition);
+        // Only the held video belongs to YouTube. The surviving row already belongs to Spotify.
+        youtube.RemoveFromProvider(otherVideo);
+        await using (var db = scope.NewContext())
+        {
+            var link = await db.ServicePlaylistMappings.SingleAsync(item => item.Id == youtube.Link.Id);
+            var baseline = PlaylistReceiptStore.Header(link)!;
+            link.BaselineJson = (baseline with
+            {
+                ProviderRevision = youtube.Remote.Revision,
+                Items = baseline.Items.Where(item => item.ExternalId != otherVideo).ToList(),
+                YouTubeLocalOrder = baseline.YouTubeLocalOrder!.Where(video => video != otherVideo).ToArray()
+            }).Serialize();
+            await db.SaveChangesAsync();
+        }
+
+        var youtubeBefore = youtube.Remote;
+        var spotifyBefore = spotify.Remote;
+        await scenario.RunAsync();
+        var spotifyReceipts = (await scenario.ReceiptAsync(await scenario.MappingAsync(spotify))).Items;
+        var orderBefore = (await scenario.ReceiptAsync(await scenario.MappingAsync(youtube))).YouTubeLocalOrder;
+        await using (var db = scope.NewContext())
+        {
+            var lifecycle = new PlaylistLinkLifecycleService(db, new PlatformRegistry([]), [spotify, youtube],
+                scenario.Coordinator(db), new EphemeralDataProtectionProvider());
+            var status = await lifecycle.GetStatusAsync(scope.UserId, scope.Playlist.Id, default);
+            var link = Assert.Single(status.Links, item => item.Service == "youtube");
+            var song = Assert.Single(link.HeldSongs!);
+            Assert.Equal(held.Id, song.EntryId);
+            Assert.Equal(survivor.Id, song.OtherEntryId);
+            Assert.True(song.CanMerge);
+            var result = await lifecycle.DecideRecordingAsync(scope.UserId, scope.Playlist.Id, youtube.Link.Id,
+                song.EntryId, Assert.IsType<string>(song.PreviewToken), "merge", default);
+            var resolved = Assert.Single(result.Links, item => item.Service == "youtube");
+            Assert.Null(resolved.HeldSongs);
+            Assert.NotNull(resolved.OrderComparison);
+        }
+
+        await scenario.RunAsync();
+
+        AssertNoWrites(youtube, youtubeBefore);
+        AssertNoWrites(spotify, spotifyBefore);
+        Assert.Empty(Assert.IsType<SlotSource>(youtube).Edits);
+        Assert.Empty(Assert.IsType<SlotSource>(spotify).Edits);
+        var entries = await scenario.EntriesAsync();
+        Assert.Equal(scenario.OriginalEntries.Where(entry => entry.Id != held.Id)
+            .Select((entry, position) => entry with { Position = position }), entries);
+        Assert.Equal(scenario.ExpectedObservations, await scenario.ObservationsAsync());
+        var savedSpotify = await scenario.ReceiptAsync(await scenario.MappingAsync(spotify));
+        Assert.Equal(spotifyReceipts, savedSpotify.Items);
+        var savedYouTube = await scenario.ReceiptAsync(await scenario.MappingAsync(youtube));
+        var receipt = Assert.Single(savedYouTube.Items, item => item.ExternalId == ExternalId("youtube", DuplicatePosition));
+        Assert.Equal((survivor.Id, survivor.TrackId, survivor.ObservationId),
+            (receipt.DestinationBinding!.EntryId, receipt.TrackId, receipt.ObservationId));
+        Assert.Equal(youtubeBefore.Tracks.Select(slot => slot.RemoteItemId), savedYouTube.Items.Select(item => item.RemoteItemId));
+        Assert.True(savedYouTube.OrderConflict);
+        Assert.Equal(YouTubeRecoveryMode.KeepOrder, savedYouTube.YouTubeRecovery);
+        Assert.Equal(orderBefore, savedYouTube.YouTubeLocalOrder);
+        Assert.Contains(scenario.OriginalEntries[ProtectedOmittedPosition].ObservationId!.Value, savedYouTube.ProtectedYouTubeObservations!);
+    }
+}

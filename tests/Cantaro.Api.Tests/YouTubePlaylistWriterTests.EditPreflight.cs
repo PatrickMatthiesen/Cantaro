@@ -154,6 +154,7 @@ public sealed partial class YouTubePlaylistWriterTests
             await ((IYouTubeAppendBatchWriter)writer).AppendBatchAsync(Account, "owned", ["c"], confirmed,
                 _ => Task.CompletedTask, (_, _, _) => Task.CompletedTask, default);
             Assert.Equal(["metadata", "items", "metadata", "insert"], wire.Calls);
+            Assert.Equal([("c", null)], wire.Inserts);
         }
         else Assert.Null(confirmed);
     }
@@ -169,7 +170,7 @@ public sealed partial class YouTubePlaylistWriterTests
         public List<string> Targets { get; } = [];
         public List<string> Videos { get; } = [];
         public List<(string, int)> Moves { get; } = [];
-        public List<(string, int)> Inserts { get; } = [];
+        public List<(string Video, int? Position)> Inserts { get; } = [];
         public string? Deleted { get; private set; }
 
         public PlaylistRemoteSnapshot Capture()
@@ -259,10 +260,11 @@ public sealed partial class YouTubePlaylistWriterTests
                         var snippet = body.RootElement.GetProperty("snippet");
                         Assert.Equal("owned", snippet.GetProperty("playlistId").GetString());
                         var video = snippet.GetProperty("resourceId").GetProperty("videoId").GetString()!;
-                        var position = snippet.GetProperty("position").GetInt32();
+                        int? position = snippet.TryGetProperty("position", out var requestedPosition)
+                            ? requestedPosition.GetInt32() : null;
                         var slot = new Slot($"inserted-{Inserts.Count}", video);
                         Inserts.Add((video, position));
-                        _slots.Insert(position, slot);
+                        _slots.Insert(position ?? _slots.Count, slot);
                         _revision++;
                         return Json(new { id = InsertReplyId is null ? slot.Id : InsertReplyId(slot.Id) });
                     }
