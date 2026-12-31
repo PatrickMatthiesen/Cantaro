@@ -1,3 +1,4 @@
+using Amazon.Runtime;
 using Cantaro.Api.Configuration;
 using Cantaro.Api.Data;
 using Cantaro.Api.Models;
@@ -40,7 +41,8 @@ builder.Services.PostConfigure<OpenTelemetry.Instrumentation.AspNetCore.AspNetCo
 // Add PostgreSQL database context via Aspire defaults.
 builder.Configuration.ConfigurePostgresConnection("cantaro-db");
 builder.AddNpgsqlDbContext<ApplicationDbContext>(connectionName: "cantaro-db");
-builder.AddS3ObjectStorage("avatars");
+builder.AddGarageBucket("avatars", configureClient: config =>
+    config.RequestChecksumCalculation = RequestChecksumCalculation.WHEN_REQUIRED);
 
 // Add Data Protection for auth cookies and token encryption.
 builder.Services

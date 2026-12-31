@@ -26,7 +26,7 @@ jobs:
     environment:
       name: "Production"
     env:
-      ASPIRE_VERSION: 17.0.0
+      ASPIRE_VERSION: 17.0.2
       DOCKER_CONTEXT_NAME: docker-host-${{ github.run_id }}
 
     steps:
@@ -143,7 +143,15 @@ jobs:
           Parameters__TrustedProxyIp: ${{ secrets.CANTARO_TRUSTED_PROXY_IP }}
           Parameters__ExtensionAuthJwtSigningKey: ${{ secrets.CANTARO_EXTENSION_AUTH_JWT_SIGNING_KEY }}
           Parameters__postgres_password: ${{ secrets.CANTARO_POSTGRES_PASSWORD }}
+          Parameters__garage_rpc_secret: ${{ secrets.CANTARO_GARAGE_RPC_SECRET }}
+          Parameters__garage_admin_token: ${{ secrets.CANTARO_GARAGE_ADMIN_TOKEN }}
+          Parameters__garage_access_key_id: ${{ secrets.CANTARO_GARAGE_ACCESS_KEY_ID }}
+          Parameters__garage_secret_access_key: ${{ secrets.CANTARO_GARAGE_SECRET_ACCESS_KEY }}
         run: |
+          : "${Parameters__garage_rpc_secret:?Missing CANTARO_GARAGE_RPC_SECRET}"
+          : "${Parameters__garage_admin_token:?Missing CANTARO_GARAGE_ADMIN_TOKEN}"
+          : "${Parameters__garage_access_key_id:?Missing CANTARO_GARAGE_ACCESS_KEY_ID}"
+          : "${Parameters__garage_secret_access_key:?Missing CANTARO_GARAGE_SECRET_ACCESS_KEY}"
           docker context create "$DOCKER_CONTEXT_NAME" --docker "host=ssh://$DEPLOY_USER@$DEPLOY_HOST"
           docker context use "$DOCKER_CONTEXT_NAME"
           apphost="$GITHUB_WORKSPACE/src/Cantaro.AppHost/Cantaro.AppHost.csproj"

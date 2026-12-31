@@ -70,7 +70,19 @@ if (builder.ExecutionContext.IsRunMode) {
 var db = postgres.AddDatabase("cantaro-db");
 
 #pragma warning disable ASPIRETERMINAL001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
-var garage = builder.AddGarage("garage", new GarageResourceOptions { ConfigPath = "Garage/garage.toml" })
+// A fresh deployment runner must reuse the volume's secrets. Locally, Garage persists them in user secrets.
+IResourceBuilder<ParameterResource>? GarageSecret(string name) =>
+    builder.ExecutionContext.IsPublishMode ? builder.AddParameter(name, secret: true) : null;
+
+var garage = builder.AddGarage("garage", new GarageResourceOptions
+    {
+        ConfigPath = "Garage/garage.toml",
+        UseLegacySharedKey = true
+    },
+    rpcSecret: GarageSecret("garage-rpc-secret"),
+    adminToken: GarageSecret("garage-admin-token"),
+    accessKeyId: GarageSecret("garage-access-key-id"),
+    secretAccessKey: GarageSecret("garage-secret-access-key"))
     // Clean up the development container on shutdown; the named volume retains its data.
     .WithLifetime(ContainerLifetime.Session)
     .WithDataVolume("cantaro-garage-data")
