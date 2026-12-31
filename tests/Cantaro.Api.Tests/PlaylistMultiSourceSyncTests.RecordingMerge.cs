@@ -7,10 +7,12 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class PlaylistMultiSourceSyncTests
 {
-    [Fact]
-    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SyncAfterYouTubeRecordingMergePreservesBothCopiesAndOrderReview(bool recovery)
     {
-        await using var scenario = await Scenario.CreateAsync(youtubeRecovery: true, slotWriters: true);
+        await using var scenario = await Scenario.CreateAsync(youtubeRecovery: recovery, slotWriters: true);
         var (scope, youtube, spotify) = (scenario.Scope, scenario.YouTube, scenario.Spotify);
         var held = scenario.OriginalEntries[DuplicatePosition];
         var survivor = scenario.OriginalEntries[DuplicateCandidatePosition];
@@ -25,7 +27,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
             {
                 ProviderRevision = youtube.Remote.Revision,
                 Items = baseline.Items.Where(item => item.ExternalId != otherVideo).ToList(),
-                YouTubeLocalOrder = baseline.YouTubeLocalOrder!.Where(video => video != otherVideo).ToArray()
+                YouTubeLocalOrder = baseline.YouTubeLocalOrder?.Where(video => video != otherVideo).ToArray()
             }).Serialize();
             await db.SaveChangesAsync();
         }
@@ -49,7 +51,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
                 song.EntryId, Assert.IsType<string>(song.PreviewToken), "merge", default);
             var resolved = Assert.Single(result.Links, item => item.Service == "youtube");
             Assert.Null(resolved.HeldSongs);
-            Assert.NotNull(resolved.OrderComparison);
+            Assert.Equal(recovery, resolved.OrderComparison is not null);
         }
 
         await scenario.RunAsync();
@@ -69,7 +71,8 @@ public sealed partial class PlaylistMultiSourceSyncTests
         Assert.Equal((survivor.Id, survivor.TrackId, survivor.ObservationId),
             (receipt.DestinationBinding!.EntryId, receipt.TrackId, receipt.ObservationId));
         Assert.Equal(youtubeBefore.Tracks.Select(slot => slot.RemoteItemId), savedYouTube.Items.Select(item => item.RemoteItemId));
-        Assert.True(savedYouTube.OrderConflict);
+        Assert.Equal(recovery, savedYouTube.OrderConflict);
+        if (!recovery) return;
         Assert.Equal(YouTubeRecoveryMode.KeepOrder, savedYouTube.YouTubeRecovery);
         Assert.Equal(orderBefore, savedYouTube.YouTubeLocalOrder);
         Assert.Contains(scenario.OriginalEntries[ProtectedOmittedPosition].ObservationId!.Value, savedYouTube.ProtectedYouTubeObservations!);

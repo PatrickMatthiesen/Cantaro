@@ -41,7 +41,25 @@ public sealed partial class PlaylistLinkLifecycleService
         slot.EntryId = merge.SurvivorId;
         slot.IssueCode = null;
         slot.CandidateTrackId = null;
-        await PlaylistReceiptStore.StageAsync(store, youtube, merge.Baseline, ct);
+        var entries = await store.PlaylistEntries.IgnoreAutoIncludes().AsTracking()
+            .Where(item => item.PlaylistId == current.Id && item.OwnerUserId == current.UserId)
+            .OrderBy(item => item.Position).ToArrayAsync(ct);
+        var baseline = merge.Baseline;
+        if (!baseline.OrderConflict && baseline.YouTubeRecovery == YouTubeRecoveryMode.None)
+        {
+            // Moving the receipt to the surviving row isn't a request to move
+            // the video. Adjust only this video's expected local position so
+            // any other local edits still compare against their prior order.
+            var video = slot.ExternalId!;
+            var previous = baseline.YouTubeLocalOrder ?? baseline.Items.Select(item => item.ExternalId).OfType<string>().ToArray();
+            var earlier = entries.TakeWhile(entry => entry.Id != merge.SurvivorId).Select(entry => entry.Id).ToHashSet();
+            var before = baseline.Items.Where(item => item.DestinationBinding is { } binding && earlier.Contains(binding.EntryId))
+                .Select(item => item.ExternalId).ToHashSet(StringComparer.Ordinal);
+            var order = previous.Where(id => id != video).ToList();
+            order.Insert(order.Count(before.Contains), video);
+            if (!previous.SequenceEqual(order)) baseline = baseline with { YouTubeLocalOrder = order.ToArray() };
+        }
+        await PlaylistReceiptStore.StageAsync(store, youtube, baseline, ct);
 
         if (!merge.HasOtherHolds && youtube.LastSyncIssueCode == PlaylistSyncIssue.DuplicateMatch)
         {
@@ -63,9 +81,6 @@ public sealed partial class PlaylistLinkLifecycleService
         var decisions = await store.PlaylistRecordingDecisions.AsTracking().Where(item => item.EntryId == entryId).ToArrayAsync(ct);
         store.PlaylistRecordingDecisions.RemoveRange(decisions);
 
-        var entries = await store.PlaylistEntries.IgnoreAutoIncludes().AsTracking()
-            .Where(item => item.PlaylistId == current.Id && item.OwnerUserId == current.UserId)
-            .OrderBy(item => item.Position).ToArrayAsync(ct);
         store.PlaylistEntries.Remove(entries.Single(item => item.Id == entryId));
         var moves = entries.Where(item => item.Id != entryId).Select((entry, position) => (entry, position))
             .Where(move => move.entry.Position != move.position).ToArray();

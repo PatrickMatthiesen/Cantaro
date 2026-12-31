@@ -21,7 +21,7 @@ public sealed partial class PlaylistMultiSourceSyncTests : PlaylistUnmatchedRevi
 {
     private const int OriginalCount = 445;
     private const int DuplicatePosition = 399;
-    private const int DuplicateCandidatePosition = 400;
+    private const int DuplicateCandidatePosition = 401;
     private const int ProtectedOmittedPosition = 252;
     private const int FirstSwappedYouTubeSlot = 30;
     private static readonly int[] DisagreementPositions = Enumerable.Range(0, 13).Select(index => 17 + 29 * index).ToArray();
@@ -640,7 +640,13 @@ public sealed partial class PlaylistMultiSourceSyncTests : PlaylistUnmatchedRevi
         Assert.NotEqual(original, updated);
         youtube.RemoveFromProvider(ExternalId("youtube", 45));
         await AssertStaleAsync(updated, "cantaro");
-        Assert.NotEqual(updated, await PreviewAsync());
+        var latest = await PreviewAsync();
+        Assert.NotEqual(updated, latest);
+
+        await using var queue = scope.NewContext();
+        await scenario.Coordinator(queue).RequestLinkSyncAsync(scope.UserId, scope.Playlist.Id, null, default);
+        await AssertStaleAsync(latest, "platform");
+        Assert.NotNull((await scenario.MappingAsync(youtube)).NextAttemptAt);
 
         async Task<string> PreviewAsync()
         {

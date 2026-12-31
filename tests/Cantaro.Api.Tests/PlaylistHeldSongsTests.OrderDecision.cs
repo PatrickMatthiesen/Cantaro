@@ -5,20 +5,27 @@ namespace Cantaro.Api.Tests;
 
 public sealed partial class PlaylistHeldSongsTests
 {
-    [Fact]
-    public async Task OrderDecisionRemainsVisibleWithoutAnActionablePreviewDuringWriteRecovery()
+    [Theory]
+    [InlineData("active")]
+    [InlineData("missing")]
+    public async Task OrderDecisionRemainsVisibleWithoutAnActionablePreviewDuringRecovery(string state)
     {
         await using var fixture = await Fixture.CreateAsync("youtube");
+        fixture.Link.State = state;
         fixture.Link.LastSyncStatus = "error";
-        fixture.Link.LastSyncIssueCode = PlaylistSyncIssue.WriteUncertain;
         fixture.Link.BaselineJson = new PlaylistSyncBaseline([]) { OrderConflict = true }.Serialize();
-        fixture.Link.PendingWriteJson = new PlaylistSyncBaseline([]).Serialize();
+        if (state == "active")
+        {
+            fixture.Link.LastSyncIssueCode = PlaylistSyncIssue.WriteUncertain;
+            fixture.Link.PendingWriteJson = new PlaylistSyncBaseline([]).Serialize();
+        }
         await fixture.Db.SaveChangesAsync();
 
         var link = await fixture.GetLinkAsync();
         Assert.True(link.OrderDecisionPending);
         Assert.Null(link.OrderComparison);
-        Assert.Equal(PlaylistSyncIssue.WriteUncertain, link.IssueCode);
+        if (state == "missing") Assert.Equal(PlaylistSyncIssue.MissingPlaylistMessage, link.LastError);
+        else Assert.Equal(PlaylistSyncIssue.WriteUncertain, link.IssueCode);
 
         fixture.Link.BaselineJson = new PlaylistSyncBaseline([]).Serialize();
         await fixture.Db.SaveChangesAsync();

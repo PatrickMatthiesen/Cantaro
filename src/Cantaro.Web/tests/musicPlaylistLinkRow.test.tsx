@@ -687,6 +687,10 @@ test('an unresolved order remains visible but cannot be chosen until sync restor
     expect(button(renderRow({ lastSyncStatus }), 'Use Cantaro order')).toBeUndefined();
   }
   expect(button(renderRow({ lastSyncStatus: 'success', orderDecisionPending: false }), 'Use YouTube order')).toBeUndefined();
+  const missing = renderRow({ state: 'missing', lastSyncStatus: 'error', orderDecisionPending: true });
+  expect(missing).toContain('Check and sync to refresh the order comparison.');
+  expect(button(missing, 'Use Cantaro order')).toContain('disabled=""');
+  expect(button(missing, 'Use YouTube order')).toContain('disabled=""');
 });
 
 test('order choices remain available with protected recordings and repeated songs', () => {

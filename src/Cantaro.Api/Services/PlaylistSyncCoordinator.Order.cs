@@ -16,6 +16,11 @@ public sealed partial class PlaylistSyncCoordinator
                 ?? throw new PlatformApiException("link_not_found", "Playlist link not found.", 404);
             if (link.LastSyncStatus != "order_conflict" && PlaylistReceiptStore.Header(link)?.OrderConflict != true)
                 throw new PlatformApiException("order_already_resolved", "This playlist no longer has an order conflict.", 409);
+            // A queued refresh retains the conflict and may still have the
+            // same comparison token in another open tab.
+            if (previewToken is not null && (link.LastSyncStatus != "order_conflict"
+                || link.NextAttemptAt is not null || link.PendingWriteJson is not null))
+                throw PlaylistOrderComparison.Changed();
             var confirmedEntries = new HashSet<Guid>();
             var read = await ReadLinkAsync(playlist, link, link.LastSyncStatus, confirmedEntries, token,
                 orderPreviewToken: previewToken);

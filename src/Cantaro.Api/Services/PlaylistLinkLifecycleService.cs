@@ -117,7 +117,8 @@ public sealed partial class PlaylistLinkLifecycleService(
                     && link.ConnectedServiceAccount.ExternalAccountId == link.ExternalAccountId,
                 NeedsReconnect(link), link.MatchingProcessedCount, link.MatchingTotalCount, issueCode,
                 source?.HeldSongs, source?.Count, source?.ObservedAt, source?.OrderComparison,
-                link.State == "active" && (status == "order_conflict" || PlaylistReceiptStore.Header(link)?.OrderConflict == true));
+                link.State is "active" or "missing"
+                    && (status == "order_conflict" || PlaylistReceiptStore.Header(link)?.OrderConflict == true));
         }).ToList();
         return new PlaylistSyncStatus(playlist.Id, playlist.Name, playlist.SyncEnabled,
             playlist.AllowDuplicateTracks, playlist.NextSyncAt, links);
