@@ -6,11 +6,13 @@ import {
   type MusicLibraryPlaylist,
   type MusicSyncJobResponse,
   type PlaylistSyncDetails,
+  type PlaylistSyncInfo,
   type SyncStatusResponse,
 } from '@cantaro/client-shared/music';
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
-import { currentPlaylistStatuses } from './playlistSyncOverview';
+import { currentPlaylistStatuses, overviewDetailEntryCount, playlistOverviewLinkKey } from './playlistSyncOverview';
 import {
+  hasCompletedPlaylistLinkSync,
   playlistSyncDataRefreshEventName,
   playlistSyncPollDelay,
   requestPlaylistSyncDataRefresh,
@@ -55,12 +57,47 @@ export function useAddPlatformMenu() {
 }
 
 const emptyDetails = new Map<string, PlaylistSyncDetails>();
+const overviewSummaryPollDelay = 60_000;
 const overviewDetailRetryDelay = 60_000;
+
+function libraryLinkStatuses(playlists: MusicLibraryPlaylist[]): PlaylistSyncInfo[] {
+  return playlists.flatMap(({ id, name, services }) =>
+    services.map((link) => ({
+      ...link, playlistId: id, name, lastSyncedAt: link.lastSyncedAt ?? null, lastSyncStatus: link.lastSyncStatus ?? null,
+    })));
+}
+
+function overviewSummaryChanges(previousLinks: PlaylistSyncInfo[], currentLinks: PlaylistSyncInfo[]) {
+  const remaining = new Map(previousLinks.map((link) => [playlistOverviewLinkKey(link.playlistId, link), link]));
+  const changed = new Set<string>();
+  let libraryChanged = false;
+  for (const link of currentLinks) {
+    const key = playlistOverviewLinkKey(link.playlistId, link);
+    const before = remaining.get(key);
+    remaining.delete(key);
+    const syncTimeChanged = before?.lastSyncedAt !== link.lastSyncedAt;
+    const sameResult = before?.lastSyncStatus === link.lastSyncStatus
+      && Boolean(before.hasHeldOccurrences) === Boolean(link.hasHeldOccurrences);
+    if (syncTimeChanged || !sameResult) {
+      changed.add(link.playlistId);
+      libraryChanged ||= syncTimeChanged || (link.lastSyncStatus === 'success' && !link.hasHeldOccurrences);
+    }
+  }
+  for (const link of remaining.values()) changed.add(link.playlistId);
+  return { changed, libraryChanged: libraryChanged || remaining.size > 0 };
+}
+
+function overviewDetailLibraryChanged(playlist: MusicLibraryPlaylist | undefined, previous: PlaylistSyncDetails | undefined, current: PlaylistSyncDetails) {
+  if (hasCompletedPlaylistLinkSync(previous ?? null, current)) return true;
+  if (!playlist) return false;
+  const count = overviewDetailEntryCount(playlist, current);
+  const previousCount = overviewDetailEntryCount(playlist, previous) ?? playlist.entryCount;
+  return count !== undefined && count !== previousCount;
+}
 
 export function useOverviewPlaylistSync(playlists: MusicLibraryPlaylist[]) {
   const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
   const [details, setDetails] = useState<ReadonlyMap<string, PlaylistSyncDetails>>(emptyDetails);
-  const refresh = useRef<(() => void) | null>(null);
   const getPlaylists = useEffectEvent(() => playlists);
 
   useEffect(() => {
@@ -69,7 +106,9 @@ export function useOverviewPlaylistSync(playlists: MusicLibraryPlaylist[]) {
     let status: SyncStatusResponse | null = null;
     let affected = new Set<string>();
     let loaded = emptyDetails;
+    let nextSummaryAt = 0;
     let refreshRequested = false;
+    let notifyingLibrary = false;
     let loading = false;
     let timer: number | undefined;
 
@@ -80,22 +119,21 @@ export function useOverviewPlaylistSync(playlists: MusicLibraryPlaylist[]) {
     function schedule() {
       window.clearTimeout(timer);
       if (request.signal.aborted || !isVisible() || loading) return;
-      if (refreshRequested) {
+      let next = nextSummaryAt;
+      for (const dueAt of pollAt.values()) next = Math.min(next, dueAt);
+      const delay = next - Date.now();
+      if (refreshRequested || delay <= 0) {
         void load();
         return;
       }
-      let next = Infinity;
-      for (const dueAt of pollAt.values()) next = Math.min(next, dueAt);
-      if (Number.isFinite(next)) timer = window.setTimeout(() => void load(), Math.max(0, next - Date.now()));
+      timer = window.setTimeout(() => void load(), delay);
     }
 
-    function requestedDetails(refreshAll: boolean) {
-      const held = new Set(status?.playlists.filter((link) => link.hasHeldOccurrences).map((link) => link.playlistId));
+    function requestedDetails(refreshAll: boolean, changed: ReadonlySet<string> | undefined, library: MusicLibraryPlaylist[]) {
       const previousAffected = affected;
-      affected = new Set(currentPlaylistStatuses(getPlaylists(), status?.playlists)
-        .filter((playlist) => playlist.services.length > 0
-          && (held.has(playlist.id) || playlist.services.some((link) => link.lastSyncStatus !== 'success')))
-        .map(({ id }) => id));
+      const links = status?.playlists ?? libraryLinkStatuses(library);
+      affected = new Set(links.filter((link) => link.hasHeldOccurrences || link.lastSyncStatus !== 'success')
+        .map((link) => link.playlistId));
 
       for (const id of pollAt.keys()) {
         if (!affected.has(id)) pollAt.delete(id);
@@ -106,25 +144,45 @@ export function useOverviewPlaylistSync(playlists: MusicLibraryPlaylist[]) {
       }
 
       const now = Date.now();
-      return [...affected].filter((id) => refreshAll || !previousAffected.has(id) || (pollAt.get(id) ?? Infinity) <= now);
+      // Keep requests due if the tab hides before all batches can start.
+      for (const id of affected) {
+        if (refreshAll || !previousAffected.has(id) || changed?.has(id)) pollAt.set(id, now);
+      }
+      return [...affected].filter((id) => (pollAt.get(id) ?? Infinity) <= now);
     }
 
-    async function loadBatch(batch: string[]) {
+    async function loadBatch(batch: string[], libraryPlaylists: ReadonlyMap<string, MusicLibraryPlaylist>) {
       const results = await Promise.all(batch.map((id) => playlistSyncApi.get(id, request.signal).catch(() => null)));
-      if (request.signal.aborted) return;
+      if (request.signal.aborted) return false;
       const next = new Map(loaded);
       const now = Date.now();
+      let libraryChanged = false;
       for (const [index, id] of batch.entries()) {
         const result = results[index];
-        if (result) next.set(id, result);
-        const latest = next.get(id);
-        const delay = (latest ? playlistSyncPollDelay(latest, now) : null)
-          ?? (result ? null : overviewDetailRetryDelay);
+        const previous = loaded.get(id);
+        if (result) {
+          next.set(id, result);
+          libraryChanged ||= overviewDetailLibraryChanged(libraryPlaylists.get(id), previous, result);
+        }
+        const latest = result ?? previous;
+        const scheduledDelay = latest ? playlistSyncPollDelay(latest, now) : null;
+        const delay = result ? scheduledDelay : Math.min(scheduledDelay ?? Infinity, overviewDetailRetryDelay);
         if (delay === null) pollAt.delete(id);
         else pollAt.set(id, now + delay);
       }
       loaded = next;
       setDetails(next);
+      return libraryChanged;
+    }
+
+    function notifyLibrary() {
+      if (request.signal.aborted) return;
+      notifyingLibrary = true;
+      try {
+        requestPlaylistSyncDataRefresh();
+      } finally {
+        notifyingLibrary = false;
+      }
     }
 
     async function load() {
@@ -132,46 +190,51 @@ export function useOverviewPlaylistSync(playlists: MusicLibraryPlaylist[]) {
       loading = true;
       const refreshAll = refreshRequested;
       refreshRequested = false;
+      let libraryChanged = false;
       try {
         const updatedStatus = await syncApi.getSyncStatus(undefined, request.signal).catch(() => null);
         if (request.signal.aborted) return;
+        nextSummaryAt = Date.now() + overviewSummaryPollDelay;
+        const library = getPlaylists();
+        let changed: ReadonlySet<string> | undefined;
         if (updatedStatus) {
+          ({ changed, libraryChanged } = overviewSummaryChanges(status?.playlists ?? libraryLinkStatuses(library), updatedStatus.playlists));
           status = updatedStatus;
           setSyncStatus(status);
         }
-        const requested = requestedDetails(refreshAll);
+        const requested = requestedDetails(refreshAll, changed, library);
+        const libraryPlaylists = new Map(library.map((playlist) => [playlist.id, playlist]));
         for (let start = 0; start < requested.length; start += 4) {
           if (request.signal.aborted || !isVisible()) return;
-          await loadBatch(requested.slice(start, start + 4));
+          if (await loadBatch(requested.slice(start, start + 4), libraryPlaylists)) libraryChanged = true;
         }
       } finally {
+        if (libraryChanged) notifyLibrary();
         loading = false;
         schedule();
       }
     }
 
     function requestRefresh() {
+      if (notifyingLibrary) return;
       refreshRequested = true;
       schedule();
     }
     function onVisibilityChange() {
-      if (isVisible()) requestRefresh();
-      else window.clearTimeout(timer);
+      if (isVisible()) nextSummaryAt = 0;
+      schedule();
     }
 
-    refresh.current = requestRefresh;
     window.addEventListener(playlistSyncDataRefreshEventName, requestRefresh);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    schedule();
     return () => {
       request.abort();
       window.clearTimeout(timer);
-      refresh.current = null;
       window.removeEventListener(playlistSyncDataRefreshEventName, requestRefresh);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);
-
-  useEffect(() => { refresh.current?.(); }, [playlists]);
 
   const latestStatuses = useMemo(() => currentPlaylistStatuses(playlists, syncStatus?.playlists), [playlists, syncStatus]);
   return { syncStatus, latestStatuses, details };

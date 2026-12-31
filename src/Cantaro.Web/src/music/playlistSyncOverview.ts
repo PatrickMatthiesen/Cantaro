@@ -11,13 +11,18 @@ const statesByStatus = new Map<string, 'waiting' | 'working' | 'synced' | 'first
   ['success', 'synced'], ['awaiting_first_sync', 'firstSync'], ['', 'firstSync'],
 ] as const);
 
+type PlaylistService = MusicLibraryPlaylist['services'][number];
+
+export function playlistOverviewLinkKey(playlistId: string, link: Pick<PlaylistService, 'service' | 'servicePlaylistId'>) {
+  return JSON.stringify([playlistId, link.service, link.servicePlaylistId]);
+}
+
 export function currentPlaylistStatuses(playlists: MusicLibraryPlaylist[], statuses: PlaylistSyncInfo[] | undefined) {
   if (!statuses?.length) return playlists;
-  const key = (playlistId: string, service: string, externalId: string) => JSON.stringify([playlistId, service, externalId]);
-  const byLink = new Map(statuses.map((status) => [key(status.playlistId, status.service, status.servicePlaylistId), status]));
+  const byLink = new Map(statuses.map((status) => [playlistOverviewLinkKey(status.playlistId, status), status]));
   const updated = playlists.map((playlist) => {
     const services = playlist.services.map((service) => {
-      const current = byLink.get(key(playlist.id, service.service, service.servicePlaylistId));
+      const current = byLink.get(playlistOverviewLinkKey(playlist.id, service));
       if (!current) return service;
       const lastSyncedAt = current.lastSyncedAt ?? undefined;
       const lastSyncStatus = current.lastSyncStatus ?? undefined;
@@ -36,7 +41,7 @@ function mappingState(link: Parameters<typeof playlistLinkResultLabel>[0], retry
   return link.state === 'active' || state === 'working' || state === 'waiting' ? state : 'attention';
 }
 
-function overviewMapping(service: MusicLibraryPlaylist['services'][number], detail: PlaylistSyncLink | undefined) {
+function overviewMapping(service: PlaylistService, detail: PlaylistSyncLink | undefined) {
   const link = detail ?? {
     service: service.service, state: 'active', lastSyncStatus: service.lastSyncStatus ?? null,
     lastSyncedAt: service.lastSyncedAt ?? null, nextAttemptAt: null, unresolvedCount: 0,
@@ -65,15 +70,28 @@ function overviewMapping(service: MusicLibraryPlaylist['services'][number], deta
 
 export type PlaylistOverviewMapping = ReturnType<typeof overviewMapping>;
 
+function matchingDetailLink(service: PlaylistService, details: PlaylistSyncDetails | undefined) {
+  return details?.links.find((link) => link.service === service.service && link.servicePlaylistId === service.servicePlaylistId);
+}
+
+export function overviewDetailEntryCount(playlist: MusicLibraryPlaylist, details: PlaylistSyncDetails | undefined) {
+  if (details?.playlistId !== playlist.id) return undefined;
+  for (const service of playlist.services) {
+    const count = matchingDetailLink(service, details)?.totalCount;
+    if (count != null) return count;
+  }
+}
+
 export function playlistSyncOverview(playlists: MusicLibraryPlaylist[], details: ReadonlyMap<string, PlaylistSyncDetails>) {
-  return playlists.filter((playlist) => playlist.services.length > 0).map((playlist) => ({
-    id: playlist.id,
-    name: playlist.name,
-    entryCount: playlist.entryCount,
-    services: playlist.services.map((service) => overviewMapping(service, details.get(playlist.id)?.links.find(
-      (link) => link.service === service.service && link.servicePlaylistId === service.servicePlaylistId,
-    ))),
-  }));
+  return playlists.filter((playlist) => playlist.services.length > 0).map((playlist) => {
+    const detail = details.get(playlist.id);
+    return {
+      id: playlist.id,
+      name: playlist.name,
+      entryCount: overviewDetailEntryCount(playlist, detail) ?? playlist.entryCount,
+      services: playlist.services.map((service) => overviewMapping(service, matchingDetailLink(service, detail))),
+    };
+  });
 }
 
 export type PlaylistOverview = ReturnType<typeof playlistSyncOverview>[number];
