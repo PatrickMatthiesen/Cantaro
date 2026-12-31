@@ -7,9 +7,11 @@ Back up the volume and its credentials together before upgrading Garage.
 
 ## Upgrade with the existing shared key
 
-Cantaro sets `UseLegacySharedKey = true`. The provisioner expects the original
-owner key on an existing bucket. It cannot replace a lost key. Keep all four
-values from the same installation. Local Aspire runs reuse the AppHost's
+Cantaro sets `UseLegacySharedKey = true`. If the bucket already has grants,
+the provisioner requires the original owner key. If the bucket has no grants,
+the provisioner grants ownership to the configured shared key.
+
+Keep all four values from the same installation. Local Aspire runs reuse the AppHost's
 persisted user secrets. When moving a volume to another checkout or machine,
 make sure the matching parameters are available before starting it.
 
