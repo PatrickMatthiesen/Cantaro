@@ -95,7 +95,7 @@ public sealed partial class PlaylistSyncCoordinator
     private async Task<AdditionPlan?> MatchAdditionsAsync(Playlist playlist, LinkRead read,
         HashSet<Guid> protectedEntries, List<PlaylistEntry> candidates, Dictionary<Guid, PlaylistMatchingResult> progress,
         bool limited, CancellationToken ct, IReadOnlyList<PlaylistEntry>? spotifyPriorityEntries = null,
-        bool verifiedOnly = false)
+        bool verifiedOnly = false, bool keepNoMatches = false)
     {
         if (candidates.Count == 0) return new([], 0, false);
         var link = read.Link;
@@ -197,7 +197,9 @@ public sealed partial class PlaylistSyncCoordinator
                 throw;
             }
         }
-        if (limited && !more && ready.Count <= limit)
+        // Keep negative results through the follow-up move batch after a Spotify addition.
+        if (limited && !keepNoMatches && !more && ready.Count <= limit
+            && (spotifyPriorityEntries is null || ready.Count == 0))
             link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(progress
                 .Where(pair => pair.Value.ExternalId is not null || protectedEntries.Contains(pair.Key)).ToDictionary());
         return new(ready.Take(limit).ToList(), unresolved, more || ready.Count > limit);

@@ -531,6 +531,10 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
         public List<string> CatalogRequests { get; } = [];
         public List<HttpMethod> PlaylistWrites { get; } = [];
         public List<int> ReorderLengths { get; } = [];
+        public List<string> SearchQueries { get; } = [];
+        public (string Id, string Title)? SearchResult { get; set; }
+        public Func<CancellationToken, Task>? BeforeSearchReturns { get; set; }
+        public bool RejectAppendAfterReplacement { get; set; }
         public List<(string? Revision, string[]? Ids)> PlaylistReadsAfterWrite { get; } = [];
         public HttpStatusCode? CatalogFailure { get; set; }
         public Func<CancellationToken, Task>? BeforeWriteMetadataReturns { get; set; }
@@ -541,6 +545,14 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
             var path = request.RequestUri!.AbsolutePath;
             if (path == "/api/token")
                 return Reply(new { access_token = "application-token", expires_in = 3600, token_type = "Bearer" });
+            if (path == "/v1/search")
+            {
+                Assert.Equal("application-token", request.Headers.Authorization?.Parameter);
+                SearchQueries.Add(request.RequestUri.Query);
+                if (BeforeSearchReturns is not null) await BeforeSearchReturns(ct);
+                var matches = SearchResult is { } result ? new[] { Track(result.Id, result.Title) } : [];
+                return Reply(new { tracks = new { items = matches } });
+            }
             if (path.StartsWith("/v1/tracks/", StringComparison.Ordinal))
             {
                 Assert.Equal("application-token", request.Headers.Authorization?.Parameter);
@@ -557,6 +569,15 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests : PlaylistUnmat
             Assert.Equal("account-read-token", request.Headers.Authorization?.Parameter);
             if (request.Method != HttpMethod.Get)
             {
+                if (RejectAppendAfterReplacement && request.Method == HttpMethod.Post
+                    && PlaylistWrites.Contains(HttpMethod.Put) && ReorderLengths.Count == 0)
+                    return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                    {
+                        Content = JsonContent.Create(new
+                        {
+                            error = new { status = 429, reason = "QUOTA_EXCEEDED", message = "Simulated quota" }
+                        })
+                    };
                 PlaylistWrites.Add(request.Method);
                 Assert.Equal($"/v1/playlists/{playlistId}/items", path);
                 var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);

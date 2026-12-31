@@ -296,9 +296,7 @@ public sealed partial class PlaylistSyncCoordinator
         // the projection from the resulting membership in its current order.
         var matchedRevision = playlist.SyncRevision;
         if (searched > 0 || checkedManualChoice)
-            entries = await db.PlaylistEntries.AsNoTracking().Where(item => item.PlaylistId == playlist.Id)
-                .Include(item => item.TrackObservation).ThenInclude(observation => observation!.ProviderCatalogItem)
-                .OrderBy(item => item.Position).ToListAsync(ct);
+            entries = await LoadForMergeAsync(playlist, ct);
         var destinations = new List<MatchedDestination>(entries.Count);
         var unresolved = 0;
         foreach (var entry in entries)
