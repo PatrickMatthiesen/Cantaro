@@ -339,7 +339,7 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
   let activeRequest = 0;
   let lastVideoId: string | null = null;
   let lastSearch: LyricsSearch | undefined;
-  let searchHintsApplied = false;
+  let appliedHints: LyricsSearch | undefined;
   let view: LyricsView = { kind: 'idle' };
   let panelWidth = 380;
   let panelHeight = 520;
@@ -367,14 +367,15 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
   };
 
   const fillSearchHints = () => {
-    if (searchHintsApplied) return;
+    if (lastSearch || searchForm.title.value !== (appliedHints?.title ?? '')
+      || searchForm.artist.value !== (appliedHints?.artist ?? '')) return;
     const hints = view.kind === 'matched' && view.response.song
       ? { title: suggestedSongTitle(view.response.song.title), artist: view.response.song.artist ?? '' }
       : options.getSearchHints?.();
     if (!hints) return;
-    if (!searchForm.title.value) searchForm.title.value = hints.title;
-    if (!searchForm.artist.value) searchForm.artist.value = hints.artist;
-    searchHintsApplied = true;
+    searchForm.title.value = hints.title;
+    searchForm.artist.value = hints.artist;
+    appliedHints = hints;
   };
 
   const render = () => {
@@ -538,10 +539,15 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
     refreshForCurrentVideo() {
       if (disposed) return;
       const nextVideoId = options.getCurrentVideoId();
-      if (nextVideoId === lastVideoId) return;
+      if (nextVideoId === lastVideoId) {
+        // The tab title can catch up after the library lookup has finished.
+        if (open && !searchForm.form.hidden && view.kind !== 'matched') fillSearchHints();
+        return;
+      }
       lastVideoId = nextVideoId;
       lastSearch = undefined;
-      searchHintsApplied = false;
+      appliedHints = undefined;
+      body.scrollTop = 0;
       searchForm.title.value = '';
       searchForm.artist.value = '';
       searchForm.form.hidden = true;

@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "roboto",
+        "files": [
+          "src/Cantaro.BrowserExtension/features/music/youtube/drawer.ts"
+        ],
+        "createdAt": "2027-01-01T22:21:14.509Z",
+        "reason": "Codex review: the existing YouTube lyrics drawer uses Roboto alongside YouTube theme variables to match the host page."
+      }
+    ]
+  }
+}
