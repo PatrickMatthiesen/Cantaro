@@ -67,13 +67,15 @@ describe('YouTube lyrics content entrypoint', () => {
   it('follows autoplay and late title updates without overwriting manual edits', async () => {
     vi.useFakeTimers();
     const page = setupPage('https://www.youtube.com/watch?v=abcdefghijk',
-      '<html><head><title>First - One - YouTube</title></head><body></body></html>');
+      '<html><head><title>Previous - Old - YouTube</title></head><body></body></html>');
+    const disconnect = vi.spyOn(page.window.MutationObserver.prototype, 'disconnect');
+    const removeListener = vi.spyOn(page.document, 'removeEventListener');
     consentMocks.getRuntimeConsentStatus.mockResolvedValue(consent(true, true));
     consentMocks.subscribeRuntimeConsent.mockReturnValue(() => undefined);
     const sendMessage = vi.fn(async ({ payload }: YouTubeLyricsRequest) => ({
       ok: true,
       value: payload.videoId === 'abcdefghijk'
-        ? { song: { title: 'One' }, lyrics: { state: 'available', plainLyrics: 'First text' } }
+        ? { song: { title: 'One', artist: 'First' }, lyrics: { state: 'available', plainLyrics: 'First text' } }
         : { song: null, lyrics: null },
     }));
     vi.stubGlobal('browser', { runtime: { sendMessage } });
@@ -82,14 +84,19 @@ describe('YouTube lyrics content entrypoint', () => {
     await vi.advanceTimersByTimeAsync(0);
     const root = page.document.querySelector('[data-cantaro-youtube-lyrics]')!.shadowRoot!;
     root.querySelector('.launcher')!.dispatchEvent(new page.window.Event('click'));
+    root.querySelector('[aria-label="Search lyrics"]')!.dispatchEvent(new page.window.Event('click'));
+    const title = root.querySelector<HTMLInputElement>('input[aria-label="Song title"]')!;
+    const artist = root.querySelector<HTMLInputElement>('input[aria-label="Artist"]')!;
+    expect(title.value).toBe('Old');
     await vi.advanceTimersByTimeAsync(0);
     expect(root.querySelector('pre')?.textContent).toBe('First text');
+    expect(title.value).toBe('One');
+    expect(artist.value).toBe('First');
 
     page.setUrl('https://www.youtube.com/watch?v=lmnopqrstuv');
     page.document.title = 'Second - Two - YouTube';
     await vi.advanceTimersByTimeAsync(0);
     expect(root.querySelector('pre')).toBeNull();
-    const title = root.querySelector<HTMLInputElement>('input[aria-label="Song title"]')!;
     expect(title.value).toBe('Two');
 
     page.setUrl('https://www.youtube.com/watch?v=zyxwvutsrqp');
@@ -99,19 +106,19 @@ describe('YouTube lyrics content entrypoint', () => {
     page.document.title = 'Third - Three - YouTube';
     await vi.advanceTimersByTimeAsync(0);
     expect(title.value).toBe('Three');
-    expect(root.querySelector<HTMLInputElement>('input[aria-label="Artist"]')!.value).toBe('Third');
+    expect(artist.value).toBe('Third');
     title.value = 'My edit';
     title.dispatchEvent(new page.window.Event('input', { bubbles: true }));
-    page.document.title = 'Third - Updated - YouTube';
+    page.document.title = 'Corrected artist - Updated - YouTube';
     await vi.advanceTimersByTimeAsync(0);
     expect(title.value).toBe('My edit');
+    expect(artist.value).toBe('Corrected artist');
     expect(sendMessage).toHaveBeenCalledTimes(3);
     ctx.invalidate();
-    const reads = page.reads;
-    page.document.title = 'Another video';
-    page.document.dispatchEvent(new page.window.Event('loadedmetadata'));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(page.reads).toBe(reads);
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(removeListener).toHaveBeenCalledWith('loadedmetadata', expect.any(Function), true);
+    disconnect.mockRestore();
+    removeListener.mockRestore();
   });
 
   it('mounts after authenticated consent, reuses the host across Mix videos, and stops on revocation', async () => {
