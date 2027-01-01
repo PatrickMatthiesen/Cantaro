@@ -112,9 +112,9 @@ public sealed partial class PlaylistSyncCoordinator
         // An actual edit against a saved local order was excluded above.
         var acknowledged = youtube.Acknowledged!;
         var remoteOrder = acknowledged.Select(item => item.ExternalId!).ToArray();
-        // Preserve unavailable positions among the untouched survivors. A
-        // folded entry takes its new local position even across a hidden slot.
-        var priorOrder = (youtube.YouTubeLocalOrder ?? remoteOrder).Where(id => !foldedVideos.Contains(id)).ToArray();
+        // Preserve unavailable positions among untouched survivors only if
+        // we know their prior local order. YouTube may sort them differently.
+        var priorOrder = youtube.YouTubeLocalOrder?.Where(id => !foldedVideos.Contains(id)).ToArray();
         var order = CaptureYouTubeLocalOrder(current, acknowledged, priorOrder, youtube.Deferred);
         youtube.YouTubeLocalOrder = order.SequenceEqual(remoteOrder) ? null : order;
 
