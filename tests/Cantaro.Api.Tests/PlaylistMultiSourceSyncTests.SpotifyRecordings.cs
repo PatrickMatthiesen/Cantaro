@@ -173,9 +173,12 @@ public sealed partial class PlaylistMultiSourceSyncTests
         else Assert.Null(initialYouTube.YouTubeLocalOrder);
         Assert.False(youtubeVideos.SequenceEqual(localVideos));
 
+        var folded = peers.Where(pair => !heldEntries.Contains(pair.Key)).Select(pair => videoByEntry[pair.Value]).ToHashSet();
+        var prior = (initialYouTube.YouTubeLocalOrder ?? youtubeVideos).Where(id => !folded.Contains(id)).ToArray();
         long? reconciledRevision = null;
         for (var pass = 0; pass < 2; pass++)
         {
+            if (pass == 1 && hasLocalOrder) youtube.DelayedSnapshot = null;
             await scenario.RunAsync();
             var entries = await scenario.EntriesAsync();
             Assert.Equal(expected, entries.Select(entry => entry.Id));
@@ -198,7 +201,7 @@ public sealed partial class PlaylistMultiSourceSyncTests
             Assert.Equal(heldEntries.Select(id => ((Guid?)id, PlaylistSyncIssue.RecordingConflict)),
                 spotifySlots.Where(slot => slot.IssueCode is not null).Select(slot => (slot.EntryId, slot.IssueCode!)));
             var youtubeSlots = await scenario.OccurrencesAsync(youtube);
-            Assert.Equal(youtubeBefore.Tracks.Select(SlotIdentity), youtubeSlots.Select(slot => slot.Identity));
+            Assert.Equal((youtube.DelayedSnapshot ?? youtubeRemote).Tracks.Select(SlotIdentity), youtubeSlots.Select(slot => slot.Identity));
             Assert.DoesNotContain(youtubeSlots, slot => slot.EntryId == omitted.Id || slot.IssueCode is not null);
 
             var receipt = await scenario.ReceiptAsync(await scenario.MappingAsync(youtube));
@@ -209,9 +212,10 @@ public sealed partial class PlaylistMultiSourceSyncTests
             foreach (var separate in separateReceipts) Assert.Contains(separate, receipt.Items);
             var order = Assert.IsType<string[]>(receipt.YouTubeLocalOrder);
             Assert.Equal(localVideos.Except(unavailable), order.Except(unavailable));
-            var prior = initialYouTube.YouTubeLocalOrder ?? youtubeVideos;
+            var untouched = order.Where(id => !folded.Contains(id)).ToArray();
             Assert.Equal(unavailable.Select(id => Array.IndexOf(prior, id)),
-                unavailable.Select(id => Array.IndexOf(order, id)));
+                unavailable.Select(id => Array.IndexOf(untouched, id)));
+            if (hasLocalOrder) Assert.Equal(localVideos, order);
 
             await using var db = scenario.Scope.NewContext();
             if (acceptedCandidates.Length > 0) await AssertAcceptedSpotifyCandidatesAsync(db, acceptedCandidates);

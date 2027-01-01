@@ -149,7 +149,10 @@ public sealed partial class PlaylistSyncCoordinator
                         progress.Remove(entry.Id);
                         manualChoice = false;
                     }
-                    var occurrence = TakeOccurrence(manualChoice, confirmedId);
+                    // A blocked replacement must not remove the video already
+                    // in the playlist or overwrite the owner's saved choice.
+                    var blockedChoice = confirmedId is not null && absentProtectedYouTubeVideos.Contains(confirmedId);
+                    var occurrence = TakeOccurrence(manualChoice && !blockedChoice, confirmedId);
                     if (deferMatch && exportEligible && occurrence is null)
                     {
                         resolutions[entry.Id] = null;
@@ -169,7 +172,7 @@ public sealed partial class PlaylistSyncCoordinator
                         continue;
                     }
                     if (!exportEligible || occurrence?.ExternalId is { } occurrenceId
-                        && PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, occurrenceId, entry.TrackId))
+                        && (blockedChoice || PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, occurrenceId, entry.TrackId)))
                     {
                         // Keep an observed occurrence, but do not derive fresh
                         // matching permission or export provenance from it.

@@ -68,6 +68,7 @@ public sealed partial class PlaylistSyncCoordinator
             excluded.UnionWith(entries.Where(e => protectedTracks.Contains(e.TrackId)
                 || e.TrackObservationId is { } id && guarded.Contains(id)).Select(e => e.Id));
         }
+        var foldedVideos = new HashSet<string>(StringComparer.Ordinal);
         var replacements = new Dictionary<Guid, PlaylistSyncItem>();
         var receipts = new Dictionary<string, PlaylistSyncItem>(StringComparer.Ordinal);
         var now = clock.GetUtcNow();
@@ -83,6 +84,7 @@ public sealed partial class PlaylistSyncCoordinator
                 || !HasSingleOccurrence(spotify, old, peer) || !HasSingleOccurrence(youtube, peer, old)
                 || manual.Any(m => m.ExternalId == (m.Service == "spotify" ? id : peer.TrackObservation!.ExternalId))) continue;
 
+            foldedVideos.Add(peer.TrackObservation!.ExternalId);
             replacements.Add(old.Id, PlaylistSyncItem.From(peer) with { LocalEntryId = peer.Id, PreserveLocalEntry = true });
             receipts.Add(id, prior with { TrackId = peer.TrackId, ObservationId = peer.TrackObservationId,
                 DestinationBinding = PlaylistDestinationBinding.From(spotify.Link, peer), ReadScope = null });
@@ -110,7 +112,10 @@ public sealed partial class PlaylistSyncCoordinator
         // An actual edit against a saved local order was excluded above.
         var acknowledged = youtube.Acknowledged!;
         var remoteOrder = acknowledged.Select(item => item.ExternalId!).ToArray();
-        var order = CaptureYouTubeLocalOrder(current, acknowledged, youtube.YouTubeLocalOrder ?? remoteOrder, youtube.Deferred);
+        // Preserve unavailable positions among the untouched survivors. A
+        // folded entry takes its new local position even across a hidden slot.
+        var priorOrder = (youtube.YouTubeLocalOrder ?? remoteOrder).Where(id => !foldedVideos.Contains(id)).ToArray();
+        var order = CaptureYouTubeLocalOrder(current, acknowledged, priorOrder, youtube.Deferred);
         youtube.YouTubeLocalOrder = order.SequenceEqual(remoteOrder) ? null : order;
 
         reads[reads.IndexOf(spotify)] = RebindSpotifyReceipts(spotify, receipts);
