@@ -17,8 +17,10 @@ public sealed partial class PlaylistSyncCoordinator
             || reads.Any(r => r.Link.SyncMode != "bidirectional" || r.Link.PendingWriteJson is not null
                 || r.Source?.Capture is null || r.AmbiguousWrite || r.OrderConflict || r.Previous is null
                 || r.DeferredRemovals is { Count: > 0 } || r.PreserveRepeatedItems || r.ReplaceReviewedRepeats)
-            || spotify.DeferSpotifyOrder || youtube.YouTubeRecovery != YouTubeRecoveryMode.None
-            || youtube.LocalReordered || youtube.ProtectedYouTubeObservations is { Count: > 0 }) return;
+            || spotify.DeferSpotifyOrder || youtube.StartingYouTubeRecovery
+            || youtube.YouTubeRecovery is not (YouTubeRecoveryMode.None or YouTubeRecoveryMode.KeepOrder)
+            || youtube.LocalReordered && (youtube.YouTubeRecovery != YouTubeRecoveryMode.KeepOrder
+                || youtube.YouTubeLocalOrder is not null)) return;
 
         var present = current.ToLookup(item => item.TrackId);
         var candidates = spotify.HeldMatches.Where(h => h.Reason == PlaylistSyncIssue.RecordingConflict
@@ -27,6 +29,11 @@ public sealed partial class PlaylistSyncCoordinator
             .GroupBy(h => h.CandidateTrackId).Where(g => g.Count() == 1).Select(g => g.Single()).ToArray();
         if (candidates.Length == 0) return;
         var tracks = candidates.SelectMany(h => new[] { h.Receipt.TrackId, h.CandidateTrackId }).Distinct().ToArray();
+
+        // KeepOrder rebases Previous by video ID. Only the original receipt can
+        // prove this is still the same occurrence and the same recording.
+        var youtubeReceipts = (await PlaylistReceiptStore.ReadAsync(db, youtube.Link, ct))?.Items;
+        if (youtubeReceipts is null) return;
 
         // Matching can change the playlist outside the sync lease. Recheck
         // both sides inside the same transaction that stores the new receipts.
@@ -39,16 +46,29 @@ public sealed partial class PlaylistSyncCoordinator
             if (locked != 1) throw PlaylistWritePreflight.RemoteChanged();
         }
         var entries = await MatchingEntries(playlist).Where(e => tracks.Contains(e.TrackId))
+            .Include(e => e.TrackObservation).ThenInclude(o => o!.Candidates.Where(c => c.IsAccepted))
             .AsNoTrackingWithIdentityResolution().AsSplitQuery().ToListAsync(ct);
         var byTrack = entries.ToLookup(e => e.TrackId);
         var entryIds = entries.Select(e => e.Id).ToArray();
-        var reviewed = (await db.PlaylistRecordingDecisions.AsNoTracking().Where(d => entryIds.Contains(d.EntryId))
+        var excluded = (await db.PlaylistRecordingDecisions.AsNoTracking().Where(d => entryIds.Contains(d.EntryId))
             .Select(d => d.EntryId).ToArrayAsync(ct)).ToHashSet();
         var choices = reads.Select(r => (r.Link, Progress: PlaylistMatchingProgress.Read(r.Link.MatchingProgressJson))).ToArray();
         if (choices.Any(c => c.Progress.Count == 0 && c.Link.MatchingProgressJson is not (null or "{}"))) return;
         var manual = choices.SelectMany(c => c.Progress.Where(p => p.Value.ManualConfirmation)
             .Select(p => (p.Key, c.Link.Service, p.Value.ExternalId))).ToArray();
-        reviewed.UnionWith(manual.Select(m => m.Key));
+        excluded.UnionWith(manual.Select(m => m.Key));
+        if (youtube.ProtectedYouTubeObservations is { Count: > 0 } guarded)
+        {
+            // A protected video can already have a match while its playlist
+            // entry is still unresolved. Exclude either side of that match.
+            var protectedTracks = await db.TrackObservations.Where(o => o.OwnerUserId == playlist.UserId
+                    && guarded.Contains(o.Id) && o.SourceType == "youtube")
+                .Select(o => o.TrackId).ToListAsync(ct);
+            if (protectedTracks.Count != guarded.Count) return;
+            excluded.UnionWith(entries.Where(e => protectedTracks.Contains(e.TrackId)
+                || e.TrackObservationId is { } id && guarded.Contains(id)).Select(e => e.Id));
+        }
+        var foldedVideos = new HashSet<string>(StringComparer.Ordinal);
         var replacements = new Dictionary<Guid, PlaylistSyncItem>();
         var receipts = new Dictionary<string, PlaylistSyncItem>(StringComparer.Ordinal);
         var now = clock.GetUtcNow();
@@ -57,13 +77,14 @@ public sealed partial class PlaylistSyncCoordinator
             var prior = held.Receipt;
             var id = prior.ExternalId!;
             if (byTrack[prior.TrackId].ToArray() is not [var old] || byTrack[held.CandidateTrackId].ToArray() is not [var peer]
-                || reviewed.Contains(old.Id) || reviewed.Contains(peer.Id)
+                || excluded.Contains(old.Id) || excluded.Contains(peer.Id)
                 || !SameRecording(old, peer, id, now)
                 || prior.DestinationBinding != PlaylistDestinationBinding.From(spotify.Link, old)
                 || prior.ObservationId != old.TrackObservationId
                 || !HasSingleOccurrence(spotify, old, peer) || !HasSingleOccurrence(youtube, peer, old)
                 || manual.Any(m => m.ExternalId == (m.Service == "spotify" ? id : peer.TrackObservation!.ExternalId))) continue;
 
+            foldedVideos.Add(peer.TrackObservation!.ExternalId);
             replacements.Add(old.Id, PlaylistSyncItem.From(peer) with { LocalEntryId = peer.Id, PreserveLocalEntry = true });
             receipts.Add(id, prior with { TrackId = peer.TrackId, ObservationId = peer.TrackObservationId,
                 DestinationBinding = PlaylistDestinationBinding.From(spotify.Link, peer), ReadScope = null });
@@ -86,9 +107,16 @@ public sealed partial class PlaylistSyncCoordinator
             if (progress.Count != before) link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(progress);
         }
 
+        // A fold moves the surviving local entry to Spotify's position. Save
+        // both orders so that finishing recovery cannot export that move.
+        // An actual edit against a saved local order was excluded above.
         var acknowledged = youtube.Acknowledged!;
-        var order = CaptureYouTubeLocalOrder(current, acknowledged, youtube.YouTubeLocalOrder, youtube.Deferred);
-        youtube.YouTubeLocalOrder = order.SequenceEqual(acknowledged.Select(item => item.ExternalId)) ? null : order;
+        var remoteOrder = acknowledged.Select(item => item.ExternalId!).ToArray();
+        // Preserve unavailable positions among untouched survivors only if
+        // we know their prior local order. YouTube may sort them differently.
+        var priorOrder = youtube.YouTubeLocalOrder?.Where(id => !foldedVideos.Contains(id)).ToArray();
+        var order = CaptureYouTubeLocalOrder(current, acknowledged, priorOrder, youtube.Deferred);
+        youtube.YouTubeLocalOrder = order.SequenceEqual(remoteOrder) ? null : order;
 
         reads[reads.IndexOf(spotify)] = RebindSpotifyReceipts(spotify, receipts);
 
@@ -100,7 +128,7 @@ public sealed partial class PlaylistSyncCoordinator
                 || read.Snapshot.Tracks.Where(s => s.ExternalId == id).ToArray() is not [{ IsAvailable: true } slot]
                 || read.Link.Service == "youtube" && (!IsStableYouTubeItemId(slot.RemoteItemId)
                     || read.Snapshot.Tracks.Count(s => s.RemoteItemId == slot.RemoteItemId) != 1)) return false;
-            return Exact(read.Previous!) && Exact(read.Acknowledged!);
+            return Exact(read.Link.Service == "youtube" ? youtubeReceipts : read.Previous!) && Exact(read.Acknowledged!);
 
             bool Exact(List<PlaylistSyncItem> items) => items.Where(i => i.ExternalId == id
                     || i.TrackId == entry.TrackId || i.TrackId == other.TrackId
@@ -133,7 +161,7 @@ public sealed partial class PlaylistSyncCoordinator
                 ProviderCatalogItem: { AssociationMethod: "provider_origin" } source } original
             || original.ExternalId != id || source.SourceType != "spotify" || source.ExternalId != id
             || peer.TrackObservation is not { SourceType: "youtube" } video
-            || !Automatic(old, original) || !Automatic(peer, video)
+            || !Automatic(old, original) || !Automatic(peer, video, source)
             || video.ProviderCatalogItem is { } publicVideo
                 && (publicVideo.AssociationState == RecordingAssociationState.Conflicted
                     || publicVideo.VisibilityState == CatalogVisibility.Withdrawn
@@ -152,10 +180,22 @@ public sealed partial class PlaylistSyncCoordinator
             && (previous.MbidRecording is null || candidate.MbidRecording is null
                 || string.Equals(previous.MbidRecording, candidate.MbidRecording, StringComparison.OrdinalIgnoreCase));
 
-        static bool Automatic(PlaylistEntry entry, TrackObservation observation) =>
-            observation.OwnerUserId == entry.OwnerUserId && observation.TrackId == entry.TrackId
-            && observation.MatchStatus == TrackMatchingStatuses.Matched && observation.AcceptedCandidateId is null
-            && (observation.MatchProvenanceJson is null || ObservationInput.ReadMatchProvenance(observation)
-                is { Kind: not (ObservationMatchKind.Manual or ObservationMatchKind.Invalidated) });
+        static bool Automatic(PlaylistEntry entry, TrackObservation observation, ProviderCatalogItem? spotify = null)
+        {
+            if (observation.OwnerUserId != entry.OwnerUserId || observation.TrackId != entry.TrackId
+                || observation.MatchStatus != TrackMatchingStatuses.Matched) return false;
+            var provenance = ObservationInput.ReadMatchProvenance(observation);
+            if (observation.AcceptedCandidateId is not { } accepted)
+                return observation.MatchProvenanceJson is null
+                    || provenance is { Kind: ObservationMatchKind.ExactProvider or ObservationMatchKind.OwnerSource or ObservationMatchKind.LocalMetadata };
+
+            // Both the matcher and the owner can accept candidates. Only trust
+            // an automatic video match to this exact verified Spotify revision.
+            return spotify is not null && provenance?.Kind == ObservationMatchKind.Candidate
+                && observation.Candidates.ToArray() is [var match] && match.Id == accepted && match.IsAccepted
+                && match.TrackObservationId == observation.Id && match.CandidateSource == "spotify"
+                && match.ExternalId == spotify.ExternalId && match.ProviderCatalogItemId == spotify.Id
+                && match.ProviderCatalogRevision == spotify.Revision;
+        }
     }
 }

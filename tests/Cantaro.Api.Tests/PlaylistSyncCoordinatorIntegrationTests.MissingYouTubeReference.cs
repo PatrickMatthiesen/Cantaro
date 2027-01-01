@@ -267,6 +267,38 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Fact]
+    public async Task LegacyYouTubeRetry_LeavesProtectedVideoUnresolvedWhileAddingAnotherSong()
+    {
+        await using var scenario = await CreateMissingYouTubeReferenceScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        var other = scenario.AddTrack("other");
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = 42, PlaylistId = scenario.Playlist.Id, Position = 6, TrackId = other
+        });
+        // The owner also chose the protected target for a song already on YouTube.
+        // Leave its existing video in place while the choice is pending.
+        var saved = await scenario.Db.PlaylistEntries.Include(entry => entry.Track)
+            .SingleAsync(entry => entry.TrackId == scenario.TrackId("retained"));
+        var manual = PlaylistMatchingProgress.Create(link, saved, "missing", manualConfirmation: true);
+        link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(new() { [saved.Id] = manual });
+        youtube.OnResolve = (entry, _) => Task.FromResult(entry.TrackId == other || entry.Id == saved.Id ? "missing" : null);
+        await scenario.SaveAsync();
+
+        for (var pass = 0; pass < 2; pass++)
+        {
+            await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+            Assert.Equal("partial", link.LastSyncStatus);
+            Assert.Equal(2, link.UnresolvedCount);
+            Assert.Equal(manual, PlaylistMatchingProgress.Read(link.MatchingProgressJson)[saved.Id]);
+            Assert.Null(link.PendingWriteJson);
+            Assert.Equal(1, scenario.Writer("youtube").ReconcileCount);
+            Assert.Equal(["D", "E", "A", "retained", "local-only", "B", "C"], youtube.Items);
+        }
+    }
+
+    [Fact]
     public async Task LegacyYouTubeRetry_ImportsIndependentAdditionsAndKeepsMissingReferenceAcrossRetry()
     {
         await using var scenario = await CreateMissingYouTubeReferenceScenarioAsync();

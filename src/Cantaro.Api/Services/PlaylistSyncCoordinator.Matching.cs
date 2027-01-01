@@ -15,6 +15,14 @@ public sealed partial class PlaylistSyncCoordinator
         Dictionary<Guid, PlaylistSyncItem> RetainedScopedYouTube, HashSet<string> AbsentProtectedYouTubeVideos,
         bool ResolvedTracks);
 
+    private static IEnumerable<string> ProtectedYouTubeVideos(LinkRead read, List<PlaylistEntry> entries)
+        => read.ProtectedYouTubeObservations is { Count: > 0 } guarded
+            ? entries.Where(entry => read.YouTubeRecovery != YouTubeRecoveryMode.None || entry.TrackId is null)
+                .Select(entry => entry.TrackObservation).OfType<TrackObservation>()
+                .Where(source => source.SourceType == "youtube" && guarded.Contains(source.Id))
+                .Select(source => source.ExternalId)
+            : [];
+
     // Search in bounded batches and checkpoint the results. Only a complete
     // projection can reach a writer. This phase performs no playlist writes.
     private async Task<MatchedPlaylist?> MatchPlaylistAsync(Playlist playlist, LinkRead read, List<PlaylistEntry> entries, CancellationToken ct)
@@ -30,14 +38,9 @@ public sealed partial class PlaylistSyncCoordinator
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
         var entriesById = entries.ToDictionary(entry => entry.Id);
         var unavailable = read.Link.Service == "youtube" ? UnavailableTrackIds(read.Snapshot).ToHashSet(StringComparer.Ordinal) : [];
-        HashSet<string> absentProtectedYouTubeVideos = [];
-        if (read.YouTubeRecovery != YouTubeRecoveryMode.None && read.ProtectedYouTubeObservations is { Count: > 0 } guardedObservations)
-        {
-            absentProtectedYouTubeVideos = entries.Select(entry => entry.TrackObservation)
-                .OfType<TrackObservation>().Where(source => source.SourceType == "youtube" && guardedObservations.Contains(source.Id))
-                .Select(source => source.ExternalId).ToHashSet(StringComparer.Ordinal);
+        var absentProtectedYouTubeVideos = ProtectedYouTubeVideos(read, entries).ToHashSet(StringComparer.Ordinal);
+        if (absentProtectedYouTubeVideos.Count > 0)
             absentProtectedYouTubeVideos.ExceptWith(read.Snapshot.Tracks.Select(item => item.ExternalId));
-        }
         var protectedEntries = UnavailableEntries(read, entries, unavailable, out var exactUnavailableEntries);
         protectedEntries.UnionWith(entries.Where(entry => progress.TryGetValue(entry.Id, out var saved)
             && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
@@ -146,7 +149,10 @@ public sealed partial class PlaylistSyncCoordinator
                         progress.Remove(entry.Id);
                         manualChoice = false;
                     }
-                    var occurrence = TakeOccurrence(manualChoice, confirmedId);
+                    // A blocked replacement must not remove the video already
+                    // in the playlist or overwrite the owner's saved choice.
+                    var blockedChoice = confirmedId is not null && absentProtectedYouTubeVideos.Contains(confirmedId);
+                    var occurrence = TakeOccurrence(manualChoice && !blockedChoice, confirmedId);
                     if (deferMatch && exportEligible && occurrence is null)
                     {
                         resolutions[entry.Id] = null;
@@ -166,7 +172,7 @@ public sealed partial class PlaylistSyncCoordinator
                         continue;
                     }
                     if (!exportEligible || occurrence?.ExternalId is { } occurrenceId
-                        && PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, occurrenceId, entry.TrackId))
+                        && (blockedChoice || PlaylistDestinationIdentityEvidence.IsRestricted(restrictions, occurrenceId, entry.TrackId)))
                     {
                         // Keep an observed occurrence, but do not derive fresh
                         // matching permission or export provenance from it.
@@ -225,9 +231,12 @@ public sealed partial class PlaylistSyncCoordinator
                     }
                 }
                 catch (PlatformApiException ex) when (ex.Code is "no_match" or "ambiguous_match") { id = null; }
-                if (id is not null && unavailable.Contains(id) && !retainedScopedYouTube.ContainsKey(entry.Id))
+                // Another row can resolve to the missing video through its catalog,
+                // a saved choice or a search. Keep the choice for a later sync.
+                if (id is not null && (absentProtectedYouTubeVideos.Contains(id)
+                    || unavailable.Contains(id) && !retainedScopedYouTube.ContainsKey(entry.Id)))
                 {
-                    deferredEntries.Add(entry.Id);
+                    if (unavailable.Contains(id)) deferredEntries.Add(entry.Id);
                     resolutions[entry.Id] = null;
                     completed.Add(entry.Id);
                     link.MatchingProcessedCount = completed.Count;
