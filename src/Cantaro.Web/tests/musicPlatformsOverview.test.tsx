@@ -80,7 +80,7 @@ const noop = async () => {};
 
 function OverviewProviders({ children }: { children: ReactNode }) {
   return <RouterContextProvider router={makeRouter()}>
-    <AuthContext.Provider value={{ user: null, isAuthenticated: true, isLoading: false, login: noop,
+    <AuthContext.Provider value={{ user: null, status: 'signedOut', retrySession: noop, login: noop,
       register: noop, logout: noop, logoutError: null, setProfile: () => {} }}>
       <ConnectedMusicPlatformsContext.Provider value={{ connectedPlatformIds: ['youtube', 'spotify'],
         isCheckingConnectedAccounts: false, ensureLoaded: () => {} }}>

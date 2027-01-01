@@ -1,16 +1,18 @@
 import { createContext, useContext } from 'react';
 import type { User, RegisterRequest, LoginRequest } from '@cantaro/client-shared/auth';
 
-export interface AuthContextType {
-  user: User | null;
-  isAuthenticated: boolean;
-  isLoading: boolean;
+export type SessionState =
+  | { status: 'checking' | 'unavailable' | 'signedOut'; user: null }
+  | { status: 'signedIn'; user: User };
+
+export type AuthContextType = SessionState & {
+  retrySession: () => Promise<void>;
   login: (request: LoginRequest) => Promise<void>;
   register: (request: RegisterRequest) => Promise<void>;
   logout: () => Promise<void>;
   logoutError: string | null;
   setProfile: (user: User) => void;
-}
+};
 
 export const AuthContext = createContext<AuthContextType | undefined>(undefined);
 

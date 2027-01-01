@@ -1,6 +1,5 @@
 import { useMemo } from 'react';
 import { useRouterState } from '@tanstack/react-router';
-import { RequireAuth } from '../components/AppShell';
 import { MediaProvidersPage } from '../pages/MediaProvidersPage';
 import { useStaticMediaHeading } from './mediaShellContext';
 
@@ -13,9 +12,5 @@ export function MediaProvidersRoutePage() {
   }), []);
   useStaticMediaHeading(heading);
 
-  return (
-    <RequireAuth>
-      <MediaProvidersPage hash={hash} />
-    </RequireAuth>
-  );
+  return <MediaProvidersPage hash={hash} />;
 }

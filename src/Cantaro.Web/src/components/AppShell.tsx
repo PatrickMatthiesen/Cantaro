@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { ActionButton } from '@cantaro/client-shared/ui';
 import { LoginForm } from './LoginForm';
 import { RegisterForm } from './RegisterForm';
 import { SignInOptions } from './SignInOptions';
@@ -16,7 +17,7 @@ function AppLoadingState() {
     <div className="flex min-h-screen items-center justify-center bg-canvas text-content">
       <div className="flex items-center gap-3 border-y border-border-subtle px-6 py-4">
         <span className="h-3 w-3 animate-pulse rounded-full bg-personal-accent" aria-hidden />
-        <p className="text-sm font-medium">Loading…</p>
+        <p role="status" className="text-sm font-medium">Loading…</p>
       </div>
     </div>
   );
@@ -69,13 +70,24 @@ function LandingPage() {
 }
 
 export function RequireAuth({ children }: { children: ReactNode }) {
-  const { isAuthenticated, isLoading } = useAuth();
+  const { status, retrySession } = useAuth();
 
-  if (isLoading) {
+  if (status === 'checking') {
     return <AppLoadingState />;
   }
 
-  if (!isAuthenticated) {
+  if (status === 'unavailable') {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-canvas text-content">
+        <div className="flex flex-col items-center gap-3 px-6 py-4">
+          <p role="alert" className="text-sm font-medium">Could not verify your session.</p>
+          <ActionButton type="button" tone="secondary" onClick={() => void retrySession()}>Try again</ActionButton>
+        </div>
+      </main>
+    );
+  }
+
+  if (status === 'signedOut') {
     return <LandingPage />;
   }
 

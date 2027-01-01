@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { authApi } from '@cantaro/client-shared/auth';
+import { authApi, AuthApiError } from '@cantaro/client-shared/auth';
 import type { User, RegisterRequest, LoginRequest, ThemePreference } from '@cantaro/client-shared/auth';
 import { platformManager } from '@cantaro/client-shared/music';
 import { clearProviderTitleDetailsCache } from '@cantaro/client-shared/media';
 import { AuthContext } from './AuthContext';
-import type { AuthContextType } from './AuthContext';
+import type { AuthContextType, SessionState } from './AuthContext';
 
 interface AuthProviderProps {
   children: ReactNode;
@@ -18,27 +18,31 @@ function clearAccountCaches() {
 }
 
 export const AuthProvider = ({ children, invalidateRoutes }: AuthProviderProps) => {
-  const [user, setUser] = useState<User | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [session, setSession] = useState<SessionState>({ status: 'checking', user: null });
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const profileRequest = useRef(0);
 
-  useEffect(() => {
+  const verifySession = useCallback(async () => {
     const request = ++profileRequest.current;
-    const loadUser = async () => {
-      try {
-        const currentUser = await authApi.getCurrentUser();
-        if (request === profileRequest.current) setUser(currentUser);
-      } catch {
-        // User is not authenticated or session expired
-        console.log('No active session');
-      }
-      if (request === profileRequest.current) setIsLoading(false);
-    };
-
-    loadUser();
-    return () => { profileRequest.current += 1; };
+    let result: SessionState;
+    try {
+      result = { status: 'signedIn', user: await authApi.getCurrentUser() };
+    } catch (error) {
+      const status = error instanceof AuthApiError && error.status === 401 ? 'signedOut' : 'unavailable';
+      result = { status, user: null };
+    }
+    if (request === profileRequest.current) setSession(result);
   }, []);
+
+  useEffect(() => {
+    void verifySession();
+    return () => { profileRequest.current += 1; };
+  }, [verifySession]);
+
+  const retrySession = useCallback(() => {
+    setSession({ status: 'checking', user: null });
+    return verifySession();
+  }, [verifySession]);
 
   const login = useCallback(async (request: LoginRequest) => {
     await authApi.login(request);
@@ -46,8 +50,7 @@ export const AuthProvider = ({ children, invalidateRoutes }: AuthProviderProps) 
     clearAccountCaches();
     const currentUser = await authApi.getCurrentUser();
     if (currentRequest !== profileRequest.current) return;
-    setUser(currentUser);
-    setIsLoading(false);
+    setSession({ status: 'signedIn', user: currentUser });
     await invalidateRoutes();
   }, [invalidateRoutes]);
 
@@ -65,17 +68,17 @@ export const AuthProvider = ({ children, invalidateRoutes }: AuthProviderProps) 
     }
     profileRequest.current += 1;
     clearAccountCaches();
-    setUser(null);
-    setIsLoading(false);
+    setSession({ status: 'signedOut', user: null });
     await invalidateRoutes();
   }, [invalidateRoutes]);
 
   const setProfile = useCallback((profile: User) => {
-    setUser((current) => current?.id === profile.id ? profile : current);
+    setSession((current) => current.user?.id === profile.id ? { status: 'signedIn', user: profile } : current);
   }, []);
 
+  const themePreference = session.user?.preferences.theme;
   useEffect(() => {
-    const theme = user?.preferences.theme ?? (localStorage.getItem('cantaro-theme') as ThemePreference | null) ?? 'system';
+    const theme = themePreference ?? (localStorage.getItem('cantaro-theme') as ThemePreference | null) ?? 'system';
     localStorage.setItem('cantaro-theme', theme);
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const applyTheme = () => {
@@ -86,18 +89,17 @@ export const AuthProvider = ({ children, invalidateRoutes }: AuthProviderProps) 
     applyTheme();
     media.addEventListener('change', applyTheme);
     return () => media.removeEventListener('change', applyTheme);
-  }, [user?.preferences.theme]);
+  }, [themePreference]);
 
   const value = useMemo<AuthContextType>(() => ({
-    user,
-    isAuthenticated: !!user,
-    isLoading,
+    ...session,
+    retrySession,
     login,
     register,
     logout,
     logoutError,
     setProfile,
-  }), [user, isLoading, login, register, logout, logoutError, setProfile]);
+  }), [session, retrySession, login, register, logout, logoutError, setProfile]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
