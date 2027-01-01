@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { createFileRoute } from '@tanstack/react-router';
+import { createFileRoute, useRouter } from '@tanstack/react-router';
 import { connectedMediaProviderIds, mediaApi } from '@cantaro/client-shared/media';
 
 export const Route = createFileRoute('/media/')({
@@ -8,13 +8,14 @@ export const Route = createFileRoute('/media/')({
 
 function MediaIndexRedirect() {
   const navigate = Route.useNavigate();
+  const router = useRouter();
   useEffect(() => {
     let active = true;
     const openMediaHome = async () => {
       const hasConnectedProvider = await mediaApi.getProviderStatuses()
         .then(({ statuses }) => connectedMediaProviderIds(statuses).length > 0)
         .catch(() => false);
-      if (active) {
+      if (active && router.latestLocation.pathname.replace(/\/$/, '') === '/media') {
         void navigate({
           to: hasConnectedProvider ? '/media/library' : '/media/providers',
           replace: true,
@@ -23,7 +24,7 @@ function MediaIndexRedirect() {
     };
     void openMediaHome();
     return () => { active = false; };
-  }, [navigate]);
+  }, [navigate, router]);
 
   return null;
 }

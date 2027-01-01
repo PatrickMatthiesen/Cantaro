@@ -119,10 +119,17 @@ test('a profile 401 opens the sign-in options', async () => {
   }
 });
 
-test('the media index waits for a verified session before checking providers or redirecting', async () => {
+test('the media index waits for verification and respects a newer pending navigation', async () => {
   const { root, container, cleanup } = createAuthRoot(new URL('https://cantaro.example/media#watch'));
   const history = createMemoryHistory({ initialEntries: ['/media#watch'] });
   const router = createRouter({ routeTree, history });
+  const settings = router.routesById['/settings'];
+  const originalLoader = settings.options.loader;
+  const loading = Promise.withResolvers<void>();
+  settings.options.loader = () => loading.promise;
+  const originalComponent = settings.options.component;
+  settings.update({ component: () => null });
+  let navigation: Promise<void> | undefined;
   const statuses = Promise.withResolvers<Awaited<ReturnType<typeof media.mediaApi.getProviderStatuses>>>();
   const checkProviders = spyOn(media.mediaApi, 'getProviderStatuses').mockReturnValue(statuses.promise);
   const request = spyOn(globalThis, 'fetch')
@@ -146,8 +153,20 @@ test('the media index waits for a verified session before checking providers or 
     expect(checkProviders).toHaveBeenCalledTimes(1);
     expect(container.querySelector('nav')).not.toBeNull();
     expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/profile', '/api/profile']);
+
+    await act(async () => { navigation = router.navigate({ to: '/settings', resetScroll: false }); });
+    expect(history.location.href).toBe('/settings');
+    expect(router.state.isLoading).toBe(true);
+    await act(async () => statuses.resolve({ statuses: [], failedProviderIds: [] }));
+    expect(history.location.href).toBe('/settings');
   } finally {
+    await act(async () => {
+      loading.resolve();
+      await navigation;
+    });
     await cleanup();
+    settings.options.loader = originalLoader;
+    settings.update({ component: originalComponent });
     statuses.resolve({ statuses: [], failedProviderIds: [] });
     checkProviders.mockRestore();
     request.mockRestore();
