@@ -1,6 +1,5 @@
 import { useMemo } from 'react';
 import { MediaObservationReviewPage } from './MediaObservationReviewPage';
-import { RequireAuth } from '../components/AppShell';
 import { useStaticMediaHeading } from './mediaShellContext';
 
 export function MediaReviewRoutePage() {
@@ -10,9 +9,5 @@ export function MediaReviewRoutePage() {
   }), []);
   useStaticMediaHeading(heading);
 
-  return (
-    <RequireAuth>
-      <MediaObservationReviewPage />
-    </RequireAuth>
-  );
+  return <MediaObservationReviewPage />;
 }

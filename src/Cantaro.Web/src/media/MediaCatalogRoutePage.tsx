@@ -1,7 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { MediaCatalogDetailPage } from './MediaCatalogDetailPage';
-import { RequireAuth } from '../components/AppShell';
 import { useStaticMediaHeading } from './mediaShellContext';
 
 export function MediaCatalogRoutePage({ providerId, providerMediaId }: { providerId: string; providerMediaId: string }) {
@@ -19,14 +18,12 @@ export function MediaCatalogRoutePage({ providerId, providerMediaId }: { provide
   }), [navigate]);
 
   return (
-    <RequireAuth>
-      <MediaCatalogDetailPage
-        key={JSON.stringify([providerId, providerMediaId])}
-        providerId={providerId}
-        providerMediaId={providerMediaId}
-        onNavigateBack={openLibrary}
-        onNavigateTitle={openTitle}
-      />
-    </RequireAuth>
+    <MediaCatalogDetailPage
+      key={JSON.stringify([providerId, providerMediaId])}
+      providerId={providerId}
+      providerMediaId={providerMediaId}
+      onNavigateBack={openLibrary}
+      onNavigateTitle={openTitle}
+    />
   );
 }

@@ -245,7 +245,7 @@ public sealed class GoogleAuthService
         var existingLogin = await _userManager.FindByLoginAsync(Provider, externalLogin.ProviderKey);
         if (existingLogin is not null)
         {
-            await _signInManager.SignInAsync(existingLogin, isPersistent: false, authenticationMethod: Provider);
+            await _signInManager.SignInAsync(existingLogin, isPersistent: true, authenticationMethod: Provider);
             return GoogleAuthCallbackResult.Success(GoogleAuthOperation.Login, returnUrl);
         }
 
@@ -280,7 +280,7 @@ public sealed class GoogleAuthService
             return GoogleAuthCallbackResult.Failure("google_account_link_failed", "Cantaro could not link the Google account.", returnUrl);
         }
 
-        await _signInManager.SignInAsync(user, isPersistent: false, authenticationMethod: Provider);
+        await _signInManager.SignInAsync(user, isPersistent: true, authenticationMethod: Provider);
         return GoogleAuthCallbackResult.Success(GoogleAuthOperation.Login, returnUrl);
     }
 
@@ -335,10 +335,11 @@ public sealed class GoogleAuthService
             return GoogleAuthCallbackResult.Failure("google_reauth_mismatch", "The Google account does not match the signed-in Cantaro account.", returnUrl);
         }
 
+        var session = await _signInManager.Context.AuthenticateAsync(IdentityConstants.ApplicationScheme);
         var timestamp = _timeProvider.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
         await _signInManager.SignInWithClaimsAsync(
             currentUser,
-            isPersistent: false,
+            isPersistent: session.Properties?.IsPersistent == true,
             new[] { new Claim(GoogleReauthenticatedAtClaim, timestamp) });
         return GoogleAuthCallbackResult.Reauthenticated(returnUrl, timestamp);
     }

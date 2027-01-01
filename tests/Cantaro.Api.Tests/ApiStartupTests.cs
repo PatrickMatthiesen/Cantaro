@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -19,7 +20,7 @@ using Xunit;
 
 namespace Cantaro.Api.Tests;
 
-public sealed class ApiStartupTests
+public sealed partial class ApiStartupTests
 {
     private const string ApiOrigin = "https://cantaro.test";
     private const string FrontendOrigin = "https://frontend.cantaro.test";
@@ -60,7 +61,7 @@ public sealed class ApiStartupTests
         var connectionString = $"Data Source=cantaro-startup-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
         await using var sentinel = new SqliteConnection(connectionString);
         await sentinel.OpenAsync();
-        await using var factory = new PortableApiFactory(connectionString);
+        await using var factory = new PortableApiFactory(options => options.UseSqlite(connectionString));
         using var client = CreateClient(factory);
 
         await using (var scope = factory.Services.CreateAsyncScope())
@@ -134,7 +135,10 @@ public sealed class ApiStartupTests
         }
     }
 
-    private sealed class PortableApiFactory(string sqliteConnectionString) : WebApplicationFactory<Program>
+    private sealed class PortableApiFactory(
+        Action<DbContextOptionsBuilder> configureDatabase,
+        string authenticationMode = "Local",
+        Action<IServiceCollection>? configureServices = null) : WebApplicationFactory<Program>
     {
         protected override IHost CreateHost(IHostBuilder builder)
         {
@@ -146,7 +150,9 @@ public sealed class ApiStartupTests
                     ["Frontend:HttpsBaseUrl"] = ApiOrigin,
                     ["Frontend:BaseUrl"] = FrontendOrigin,
                     ["Frontend:TrustedOrigins:0"] = FrontendOrigin,
-                    ["Authentication:Mode"] = "Local",
+                    ["Authentication:Mode"] = authenticationMode,
+                    ["Authentication:Google:ClientId"] = "test-client",
+                    ["Authentication:Google:ClientSecret"] = "test-secret",
                     ["ExtensionAuth:JwtSigningKey"] = "cantaro-startup-fixture-key-32-bytes",
                     ["Turnstile:Mode"] = "Disabled"
                 }));
@@ -159,10 +165,12 @@ public sealed class ApiStartupTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.RemoveAll<IDbContextOptionsConfiguration<ApplicationDbContext>>();
                 services.RemoveAll<DbContextOptions<ApplicationDbContext>>();
                 services.RemoveAll<ApplicationDbContext>();
-                services.AddDbContext<ApplicationDbContext>(options => options.UseSqlite(sqliteConnectionString));
+                services.AddDbContext<ApplicationDbContext>(configureDatabase);
                 services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                configureServices?.Invoke(services);
             });
         }
     }

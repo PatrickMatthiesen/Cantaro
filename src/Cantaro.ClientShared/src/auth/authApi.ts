@@ -37,7 +37,17 @@ export interface LoginRequest {
 
 async function readApiError(response: Response, fallbackMessage: string): Promise<string> {
   const error = await response.json().catch(() => ({ message: fallbackMessage }));
-  return error.error || error.message || fallbackMessage;
+  return error?.error || error?.message || fallbackMessage;
+}
+
+export class AuthApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'AuthApiError';
+    this.status = status;
+  }
 }
 
 interface AuthRequestOptions {
@@ -62,7 +72,7 @@ class AuthApiClient {
     });
 
     if (!response.ok) {
-      throw new Error(await readApiError(response, fallbackMessage));
+      throw new AuthApiError(await readApiError(response, fallbackMessage), response.status);
     }
 
     return response;
@@ -98,7 +108,11 @@ class AuthApiClient {
       fallbackMessage: 'Failed to fetch user',
     });
 
-    return response.json();
+    const profile: User | null = await response.json();
+    if (typeof profile?.id !== 'number' || !profile.preferences) {
+      throw new Error('Invalid profile response');
+    }
+    return profile;
   }
 
   async updateProfile(displayName: string): Promise<User> {
@@ -116,7 +130,7 @@ class AuthApiClient {
     const extension = avatar.type === 'image/jpeg' ? 'jpg' : avatar.type === 'image/png' ? 'png' : 'webp';
     form.append('avatar', avatar, `avatar.${extension}`);
     const response = await fetch('/api/profile/avatar', { method: 'POST', credentials: 'include', body: form });
-    if (!response.ok) throw new Error(await readApiError(response, 'Failed to upload avatar'));
+    if (!response.ok) throw new AuthApiError(await readApiError(response, 'Failed to upload avatar'), response.status);
     return response.json();
   }
 
