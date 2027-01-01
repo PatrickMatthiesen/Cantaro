@@ -19,6 +19,7 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
   let drawer: YouTubeLyricsDrawer | null = null;
   let listeningToNavigation = false;
   let sidePanelObserver: MutationObserver | null = null;
+  let titleObserver: MutationObserver | null = null;
 
   const stopSidePanelObserver = () => {
     sidePanelObserver?.disconnect();
@@ -42,6 +43,13 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
       window.addEventListener(event, handleLocationChange, true);
     }
     window.navigation?.addEventListener('currententrychange', handleLocationChange);
+    // Autoplay can change the watch URL without a navigation event.
+    document.addEventListener('loadedmetadata', handleLocationChange, true);
+    const title = document.querySelector('title');
+    if (title && typeof MutationObserver !== 'undefined') {
+      titleObserver = new MutationObserver(handleLocationChange);
+      titleObserver.observe(title, { childList: true, characterData: true, subtree: true });
+    }
   };
 
   const stopPageListeners = () => {
@@ -52,6 +60,9 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
       window.removeEventListener(event, handleLocationChange, true);
     }
     window.navigation?.removeEventListener('currententrychange', handleLocationChange);
+    document.removeEventListener('loadedmetadata', handleLocationChange, true);
+    titleObserver?.disconnect();
+    titleObserver = null;
   };
 
   const removeDrawer = () => {
@@ -92,10 +103,8 @@ export function startYouTubeLyrics(ctx: ContentContext): void {
       return;
     }
     drawer.placeIn(container);
-    if (activeVideoId !== nextVideoId) {
-      activeVideoId = nextVideoId;
-      drawer.refreshForCurrentVideo();
-    }
+    activeVideoId = nextVideoId;
+    drawer.refreshForCurrentVideo();
   };
 
   function handleLocationChange() {

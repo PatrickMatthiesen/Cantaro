@@ -339,7 +339,7 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
   let activeRequest = 0;
   let lastVideoId: string | null = null;
   let lastSearch: LyricsSearch | undefined;
-  let searchHintsApplied = false;
+  let appliedHints: LyricsSearch = { title: '', artist: '' };
   let view: LyricsView = { kind: 'idle' };
   let panelWidth = 380;
   let panelHeight = 520;
@@ -367,14 +367,16 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
   };
 
   const fillSearchHints = () => {
-    if (searchHintsApplied) return;
+    if (lastSearch) return;
     const hints = view.kind === 'matched' && view.response.song
       ? { title: suggestedSongTitle(view.response.song.title), artist: view.response.song.artist ?? '' }
       : options.getSearchHints?.();
     if (!hints) return;
-    if (!searchForm.title.value) searchForm.title.value = hints.title;
-    if (!searchForm.artist.value) searchForm.artist.value = hints.artist;
-    searchHintsApplied = true;
+    for (const field of ['title', 'artist'] as const) {
+      if (searchForm[field].value !== appliedHints[field]) continue;
+      searchForm[field].value = hints[field];
+      appliedHints[field] = hints[field];
+    }
   };
 
   const render = () => {
@@ -384,10 +386,8 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
     title.textContent = 'Lyrics';
     body.replaceChildren();
     subtitle.textContent = '';
-    if (view.kind === 'unmatched') {
-      searchForm.form.hidden = false;
-      fillSearchHints();
-    }
+    if (view.kind === 'unmatched') searchForm.form.hidden = false;
+    if (!searchForm.form.hidden && (view.kind === 'matched' || view.kind === 'unmatched')) fillSearchHints();
     searchToggle.setAttribute('aria-expanded', String(!searchForm.form.hidden));
     searchForm.button.disabled = view.kind === 'loading';
     searchForm.button.textContent = view.kind === 'loading' ? 'Searching…' : 'Search LRCLIB';
@@ -538,10 +538,15 @@ export function mountYouTubeLyricsDrawer(options: DrawerOptions): YouTubeLyricsD
     refreshForCurrentVideo() {
       if (disposed) return;
       const nextVideoId = options.getCurrentVideoId();
-      if (nextVideoId === lastVideoId) return;
+      if (nextVideoId === lastVideoId) {
+        // The tab title can catch up after the library lookup has finished.
+        if (open && !searchForm.form.hidden && view.kind !== 'matched') fillSearchHints();
+        return;
+      }
       lastVideoId = nextVideoId;
       lastSearch = undefined;
-      searchHintsApplied = false;
+      appliedHints = { title: '', artist: '' };
+      body.scrollTop = 0;
       searchForm.title.value = '';
       searchForm.artist.value = '';
       searchForm.form.hidden = true;
