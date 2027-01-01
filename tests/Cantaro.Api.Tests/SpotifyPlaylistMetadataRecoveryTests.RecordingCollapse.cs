@@ -10,6 +10,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
 {
     [Theory]
     [InlineData("same recording", true)]
+    [InlineData("recovery without local order", true)]
     [InlineData("different version", false)]
     [InlineData("manual destination", false)]
     [InlineData("verified old source", false)]
@@ -60,9 +61,18 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         };
         db.ServicePlaylistMappings.Add(youtubeLink);
         var videos = new[] { "first-video", "middle-video", videoId };
+        var videoEntries = new[] { before[0], before[2], peer };
+        var legacyOrder = evidence == "recovery without local order";
+        if (legacyOrder)
+        {
+            // The first two videos already differed. Folding the final pair
+            // also moves the third video locally. Neither change may be sent.
+            Array.Reverse(videos, 0, 2);
+            Array.Reverse(videoEntries, 0, 2);
+        }
         using var youtube = new ProductionYouTubeReadHandler(scope.Playlist.Name) { RemoteIds = [.. videos] };
         var youtubeReceipts = new List<PlaylistSyncItem>();
-        foreach (var (entry, id) in new[] { before[0], before[2], peer }.Zip(videos))
+        foreach (var (entry, id) in videoEntries.Zip(videos))
         {
             var catalog = AddVerifiedSource("youtube", id, entry.TrackId);
             if (entry == peer)
@@ -80,8 +90,8 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
             : youtubeReceipts;
         youtubeLink.BaselineJson = (new PlaylistSyncBaseline(previous, youtube.Revision)
         {
-            YouTubeRecovery = replaced ? YouTubeRecoveryMode.KeepOrder : YouTubeRecoveryMode.None,
-            YouTubeLocalOrder = videos
+            YouTubeRecovery = replaced || legacyOrder ? YouTubeRecoveryMode.KeepOrder : YouTubeRecoveryMode.None,
+            YouTubeLocalOrder = legacyOrder ? null : videos
         }).Serialize();
         await db.SaveChangesAsync();
         var originalEntries = await ReadEntryState(db).ToArrayAsync();
@@ -130,12 +140,12 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         {
             await RunAsync();
 
-            Assert.Equal(pass, youtube.VideoReads);
             Assert.Equal(spotify.Ids, spotify.RemoteIds);
             Assert.Equal(videos, youtube.RemoteIds);
             Assert.Empty(spotify.PlaylistWrites);
             Assert.Equal(0, youtubeWriter.Writes);
             Assert.Empty(youtubeWriter.Appends);
+            Assert.Equal(pass, youtube.VideoReads);
             var links = await db.ServicePlaylistMappings.AsNoTracking().OrderBy(link => link.Service).ToArrayAsync();
             var (savedSpotify, savedYouTube) = (links[0], links[1]);
             Assert.All(links, link => Assert.Null(link.PendingWriteJson));

@@ -162,6 +162,8 @@ public sealed partial class PlaylistMultiSourceSyncTests
         Assert.Equal(omitted.TrackObservationId!.Value, Assert.Single(initialYouTube.ProtectedYouTubeObservations!));
         var videoByEntry = initialYouTube.Items.Where(item => item.DestinationBinding is not null)
             .ToDictionary(item => item.DestinationBinding!.EntryId, item => item.ExternalId!);
+        foreach (var index in DisagreementPositions)
+            videoByEntry[peers[scenario.OriginalEntries[index].Id]] = ExternalId("youtube", index);
         var localVideos = expected.Where(videoByEntry.ContainsKey).Select(id => videoByEntry[id]).ToArray();
         var separateReceipts = separatelyAcknowledged
             .Select(index => initialYouTube.Items.Single(item => item.ExternalId == ExtraYouTubeVideo(index))).ToArray();
@@ -205,14 +207,11 @@ public sealed partial class PlaylistMultiSourceSyncTests
             Assert.Equal(omitted.TrackObservationId.Value, Assert.Single(receipt.ProtectedYouTubeObservations!));
             Assert.Equal(youtubeVideos, receipt.Items.Select(item => item.ExternalId));
             foreach (var separate in separateReceipts) Assert.Contains(separate, receipt.Items);
-            if (hasLocalOrder)
-            {
-                var order = Assert.IsType<string[]>(receipt.YouTubeLocalOrder);
-                Assert.Equal(localVideos.Except(unavailable), order.Except(unavailable));
-                Assert.Equal(unavailable.Select(id => Array.IndexOf(initialYouTube.YouTubeLocalOrder!, id)),
-                    unavailable.Select(id => Array.IndexOf(order, id)));
-            }
-            else Assert.Null(receipt.YouTubeLocalOrder);
+            var order = Assert.IsType<string[]>(receipt.YouTubeLocalOrder);
+            Assert.Equal(localVideos.Except(unavailable), order.Except(unavailable));
+            var prior = initialYouTube.YouTubeLocalOrder ?? youtubeVideos;
+            Assert.Equal(unavailable.Select(id => Array.IndexOf(prior, id)),
+                unavailable.Select(id => Array.IndexOf(order, id)));
 
             await using var db = scenario.Scope.NewContext();
             if (acceptedCandidates.Length > 0) await AssertAcceptedSpotifyCandidatesAsync(db, acceptedCandidates);

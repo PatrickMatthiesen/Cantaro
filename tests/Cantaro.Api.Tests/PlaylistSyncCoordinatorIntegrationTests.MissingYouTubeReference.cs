@@ -267,6 +267,31 @@ public sealed partial class PlaylistSyncCoordinatorIntegrationTests
     }
 
     [Fact]
+    public async Task LegacyYouTubeRetry_LeavesProtectedVideoUnresolvedWhileAddingAnotherSong()
+    {
+        await using var scenario = await CreateMissingYouTubeReferenceScenarioAsync();
+        var youtube = scenario.Provider("youtube");
+        var link = scenario.Mapping("youtube");
+        var other = scenario.AddTrack("other");
+        scenario.Db.PlaylistEntries.Add(new PlaylistEntry
+        {
+            Id = Guid.NewGuid(), OwnerUserId = 42, PlaylistId = scenario.Playlist.Id, Position = 6, TrackId = other
+        });
+        youtube.OnResolve = (entry, _) => Task.FromResult(entry.TrackId == other ? "missing" : null);
+        await scenario.SaveAsync();
+
+        for (var pass = 0; pass < 2; pass++)
+        {
+            await scenario.Coordinator.RunAsync(42, scenario.Playlist.Id, "youtube", default);
+            Assert.Equal("partial", link.LastSyncStatus);
+            Assert.Equal(2, link.UnresolvedCount);
+            Assert.Null(link.PendingWriteJson);
+            Assert.Equal(1, scenario.Writer("youtube").ReconcileCount);
+            Assert.Equal(["D", "E", "A", "retained", "local-only", "B", "C"], youtube.Items);
+        }
+    }
+
+    [Fact]
     public async Task LegacyYouTubeRetry_ImportsIndependentAdditionsAndKeepsMissingReferenceAcrossRetry()
     {
         await using var scenario = await CreateMissingYouTubeReferenceScenarioAsync();

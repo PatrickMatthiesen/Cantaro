@@ -105,14 +105,13 @@ public sealed partial class PlaylistSyncCoordinator
             if (progress.Count != before) link.MatchingProgressJson = PlaylistMatchingProgress.Serialize(progress);
         }
 
-        // Legacy KeepOrder receipts lack a local baseline. A difference from
-        // YouTube might be a pending local move. Never acknowledge it here.
-        if (!youtube.LocalReordered)
-        {
-            var acknowledged = youtube.Acknowledged!;
-            var order = CaptureYouTubeLocalOrder(current, acknowledged, youtube.YouTubeLocalOrder, youtube.Deferred);
-            youtube.YouTubeLocalOrder = order.SequenceEqual(acknowledged.Select(item => item.ExternalId)) ? null : order;
-        }
+        // A fold moves the surviving local entry to Spotify's position. Save
+        // both orders so that finishing recovery cannot export that move.
+        // An actual edit against a saved local order was excluded above.
+        var acknowledged = youtube.Acknowledged!;
+        var remoteOrder = acknowledged.Select(item => item.ExternalId!).ToArray();
+        var order = CaptureYouTubeLocalOrder(current, acknowledged, youtube.YouTubeLocalOrder ?? remoteOrder, youtube.Deferred);
+        youtube.YouTubeLocalOrder = order.SequenceEqual(remoteOrder) ? null : order;
 
         reads[reads.IndexOf(spotify)] = RebindSpotifyReceipts(spotify, receipts);
 

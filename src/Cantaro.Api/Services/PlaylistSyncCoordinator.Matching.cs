@@ -16,8 +16,9 @@ public sealed partial class PlaylistSyncCoordinator
         bool ResolvedTracks);
 
     private static IEnumerable<string> ProtectedYouTubeVideos(LinkRead read, List<PlaylistEntry> entries)
-        => read.YouTubeRecovery != YouTubeRecoveryMode.None && read.ProtectedYouTubeObservations is { Count: > 0 } guarded
-            ? entries.Select(entry => entry.TrackObservation).OfType<TrackObservation>()
+        => read.ProtectedYouTubeObservations is { Count: > 0 } guarded
+            ? entries.Where(entry => read.YouTubeRecovery != YouTubeRecoveryMode.None || entry.TrackId is null)
+                .Select(entry => entry.TrackObservation).OfType<TrackObservation>()
                 .Where(source => source.SourceType == "youtube" && guarded.Contains(source.Id))
                 .Select(source => source.ExternalId)
             : [];
@@ -227,9 +228,12 @@ public sealed partial class PlaylistSyncCoordinator
                     }
                 }
                 catch (PlatformApiException ex) when (ex.Code is "no_match" or "ambiguous_match") { id = null; }
-                if (id is not null && unavailable.Contains(id) && !retainedScopedYouTube.ContainsKey(entry.Id))
+                // Another row can resolve to the missing video through its catalog,
+                // a saved choice or a search. Keep the choice for a later sync.
+                if (id is not null && (absentProtectedYouTubeVideos.Contains(id)
+                    || unavailable.Contains(id) && !retainedScopedYouTube.ContainsKey(entry.Id)))
                 {
-                    deferredEntries.Add(entry.Id);
+                    if (unavailable.Contains(id)) deferredEntries.Add(entry.Id);
                     resolutions[entry.Id] = null;
                     completed.Add(entry.Id);
                     link.MatchingProcessedCount = completed.Count;
