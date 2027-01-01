@@ -13,6 +13,7 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
     [InlineData("different version", false)]
     [InlineData("manual destination", false)]
     [InlineData("verified old source", false)]
+    [InlineData("replaced occurrence", false)]
     public async Task Sync_ResolvesOnlyUnambiguousSpotifyRecordingConflictsWithYouTube(string evidence, bool resolves)
     {
         const string isrc = "USABC2400001";
@@ -73,8 +74,13 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
             youtubeReceipts.Add(new(entry.TrackId, entry.TrackObservationId, id, "youtube",
                 PlaylistDestinationBinding.From(youtubeLink, entry)) { RemoteItemId = $"item-{youtubeReceipts.Count}" });
         }
-        youtubeLink.BaselineJson = (new PlaylistSyncBaseline(youtubeReceipts, youtube.Revision)
+        var replaced = evidence == "replaced occurrence";
+        var previous = replaced
+            ? youtubeReceipts.Select(item => item.ExternalId == videoId ? item with { RemoteItemId = "old-item" } : item).ToList()
+            : youtubeReceipts;
+        youtubeLink.BaselineJson = (new PlaylistSyncBaseline(previous, youtube.Revision)
         {
+            YouTubeRecovery = replaced ? YouTubeRecoveryMode.KeepOrder : YouTubeRecoveryMode.None,
             YouTubeLocalOrder = videos
         }).Serialize();
         await db.SaveChangesAsync();
@@ -117,10 +123,9 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
         }
         await db.SaveChangesAsync();
 
-        var expectedEntries = resolves
-            ? new[] { originalEntries[0], originalEntries[3] with { Position = old.Position }, originalEntries[2] }
-            : originalEntries;
+        var mergedEntries = new[] { originalEntries[0], originalEntries[3] with { Position = old.Position }, originalEntries[2] };
         long? reconciledRevision = null;
+        // A replaced occurrence needs another independent read before it can qualify.
         for (var pass = 1; pass <= 2; pass++)
         {
             await RunAsync();
@@ -141,9 +146,10 @@ public sealed partial class SpotifyPlaylistMetadataRecoveryTests
             Assert.Equal(youtubeReceipts.Select(item => item.RemoteItemId), youtubeBaseline.Items.Select(item => item.RemoteItemId));
             Assert.False(spotifyBaseline.OrderConflict);
             Assert.False(youtubeBaseline.OrderConflict);
-            Assert.Equal(expectedEntries, await ReadEntryState(db).ToArrayAsync());
+            var merged = resolves || replaced && pass == 2;
+            Assert.Equal(merged ? mergedEntries : originalEntries, await ReadEntryState(db).ToArrayAsync());
 
-            if (resolves)
+            if (merged)
             {
                 Assert.All(links, link =>
                 {

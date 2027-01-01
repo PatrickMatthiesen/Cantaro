@@ -165,7 +165,8 @@ public sealed partial class PlaylistSyncCoordinator
         if (candidates is not null)
         {
             if (slots?.More == true) return new(slots, new([], 0, true), limited);
-            var additions = await MatchAdditionsAsync(playlist, read, protectedEntries, candidates, progress, limited, ct);
+            var additions = await MatchAdditionsAsync(playlist, read, protectedEntries, candidates, progress, limited, ct,
+                protectedVideos: ProtectedYouTubeVideos(read, entries));
             if (additions is not null)
                 return new(slots, additions with { InsertAt = insertAt, More = additions.More || laterGaps }, limited,
                     DeferredRepeatedEdit: deferredRepeatedRemoval || deferredRepeatedAddition);

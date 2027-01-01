@@ -95,7 +95,7 @@ public sealed partial class PlaylistSyncCoordinator
     private async Task<AdditionPlan?> MatchAdditionsAsync(Playlist playlist, LinkRead read,
         HashSet<Guid> protectedEntries, List<PlaylistEntry> candidates, Dictionary<Guid, PlaylistMatchingResult> progress,
         bool limited, CancellationToken ct, IReadOnlyList<PlaylistEntry>? spotifyPriorityEntries = null,
-        bool verifiedOnly = false, bool keepNoMatches = false)
+        bool verifiedOnly = false, bool keepNoMatches = false, IEnumerable<string>? protectedVideos = null)
     {
         if (candidates.Count == 0) return new([], 0, false);
         var link = read.Link;
@@ -105,6 +105,8 @@ public sealed partial class PlaylistSyncCoordinator
         var acknowledged = read.Acknowledged ?? read.Items;
         var reserved = read.Snapshot.Tracks.Select(item => item.ExternalId)
             .Concat(acknowledged.Select(item => item.ExternalId).OfType<string>()).ToHashSet(StringComparer.Ordinal);
+        // A different local row can resolve to the same missing, protected video.
+        if (protectedVideos is not null) reserved.UnionWith(protectedVideos);
         var choices = await PlaylistDestinationIdentityEvidence.FindManyAsync(db, read.Account, link.Service,
             candidates, link, ct, progress);
         var associations = limited ? await LoadExportEvidenceAsync(playlist, candidates, ct) : null;

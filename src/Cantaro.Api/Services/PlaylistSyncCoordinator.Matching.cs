@@ -15,6 +15,13 @@ public sealed partial class PlaylistSyncCoordinator
         Dictionary<Guid, PlaylistSyncItem> RetainedScopedYouTube, HashSet<string> AbsentProtectedYouTubeVideos,
         bool ResolvedTracks);
 
+    private static IEnumerable<string> ProtectedYouTubeVideos(LinkRead read, List<PlaylistEntry> entries)
+        => read.YouTubeRecovery != YouTubeRecoveryMode.None && read.ProtectedYouTubeObservations is { Count: > 0 } guarded
+            ? entries.Select(entry => entry.TrackObservation).OfType<TrackObservation>()
+                .Where(source => source.SourceType == "youtube" && guarded.Contains(source.Id))
+                .Select(source => source.ExternalId)
+            : [];
+
     // Search in bounded batches and checkpoint the results. Only a complete
     // projection can reach a writer. This phase performs no playlist writes.
     private async Task<MatchedPlaylist?> MatchPlaylistAsync(Playlist playlist, LinkRead read, List<PlaylistEntry> entries, CancellationToken ct)
@@ -30,14 +37,9 @@ public sealed partial class PlaylistSyncCoordinator
         var progress = PlaylistMatchingProgress.Read(link.MatchingProgressJson);
         var entriesById = entries.ToDictionary(entry => entry.Id);
         var unavailable = read.Link.Service == "youtube" ? UnavailableTrackIds(read.Snapshot).ToHashSet(StringComparer.Ordinal) : [];
-        HashSet<string> absentProtectedYouTubeVideos = [];
-        if (read.YouTubeRecovery != YouTubeRecoveryMode.None && read.ProtectedYouTubeObservations is { Count: > 0 } guardedObservations)
-        {
-            absentProtectedYouTubeVideos = entries.Select(entry => entry.TrackObservation)
-                .OfType<TrackObservation>().Where(source => source.SourceType == "youtube" && guardedObservations.Contains(source.Id))
-                .Select(source => source.ExternalId).ToHashSet(StringComparer.Ordinal);
+        var absentProtectedYouTubeVideos = ProtectedYouTubeVideos(read, entries).ToHashSet(StringComparer.Ordinal);
+        if (absentProtectedYouTubeVideos.Count > 0)
             absentProtectedYouTubeVideos.ExceptWith(read.Snapshot.Tracks.Select(item => item.ExternalId));
-        }
         var protectedEntries = UnavailableEntries(read, entries, unavailable, out var exactUnavailableEntries);
         protectedEntries.UnionWith(entries.Where(entry => progress.TryGetValue(entry.Id, out var saved)
             && saved.ProofVersion == PlaylistMatchingProgress.CurrentProofVersion
